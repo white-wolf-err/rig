@@ -41,7 +41,7 @@ impl From<CliIcons> for IconMode {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Run an arbitrary command inside the unified PTY + VT exec screen (M1 verification)
+    /// Run an arbitrary command inside the unified PTY + VT exec screen
     Exec {
         /// Forward keyboard input directly to the PTY from start
         #[arg(long)]
@@ -49,6 +49,50 @@ pub enum Commands {
         /// Command and arguments to execute
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
+    },
+    /// Search available and installed packages using nucleo + inline filter DSL
+    Search {
+        /// Free text and/or filter tokens (repo:, is:, size:)
+        #[arg(required = true)]
+        query: Vec<String>,
+    },
+    /// Show detailed metadata for a package (`pkg` or `repo/pkg`)
+    Info {
+        /// Package name or `repo/name`
+        package: String,
+    },
+    /// Plan and install packages via dry-run preview + unified PTY engine
+    Install {
+        /// Preview dry-run plan without modifying the system
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip non-protected confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Packages (`name` or `repo/name`) to install
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
+    /// Plan and remove installed packages (protected targets require exact CONFIRM)
+    Remove {
+        /// Preview dry-run plan without modifying the system
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip non-protected confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Packages to remove
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
+    /// Run a full system upgrade (dry-run plan shown first; never partial -Sy)
+    Update {
+        /// Preview dry-run plan without modifying the system
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip non-protected confirmation prompt
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -71,6 +115,10 @@ pub struct Cli {
     /// Override configured theme (tokyo-night, catppuccin-mocha, gruvbox-dark, nord, rose-pine, kanagawa-wave, terminal)
     #[arg(long)]
     pub theme: Option<String>,
+
+    /// Select a specific backend (`pacman`)
+    #[arg(long)]
+    pub backend: Option<String>,
 
     /// Disable spinners and animations
     #[arg(long)]

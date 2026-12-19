@@ -1,3 +1,4 @@
+mod catalog_service;
 mod cli;
 mod config_io;
 mod paths;
@@ -8,20 +9,25 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use clap::Parser;
-use rig_backends::BackendRegistry;
-use rig_core::ThemeId;
+use rig_backends::ArchBackend;
+use rig_core::{ThemeId, TxRequest};
 use rig_exec::{InstanceLock, PtyCommandSpec, run_askpass_client};
 use rig_tui::{AppState, ColorEnv, detect_color_depth, detect_icon_mode, resolve_theme};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
+use crate::catalog_service::{
+    CliTxOpts, build_registry, resolve_pkg_keys, run_cli_info, run_cli_search, run_cli_tx,
+};
 use crate::cli::{Cli, Commands};
 use crate::config_io::load_config;
 use crate::paths::{detect_distro_id, resolve_app_paths};
-use crate::runtime::InitialExec;
+use crate::runtime::{InitialExec, RuntimeContext};
 use crate::terminal_guard::{TerminalSession, install_panic_hook};
 
 fn init_file_tracing(log_path: Option<&Path>) -> Option<WorkerGuard> {
@@ -75,27 +81,39 @@ async fn main() -> color_eyre::Result<()> {
         return Ok(());
     }
 
-    let registry = BackendRegistry::new();
+    let arch = Arc::new(ArchBackend::default());
+    let registry = build_registry(&arch);
+
+    if let Some(filter) = &cli.backend
+        && !filter.eq_ignore_ascii_case("pacman")
+        && !filter.eq_ignore_ascii_case("arch")
+    {
+        eprintln!(
+            "Unknown or unavailable backend '{filter}' in this milestone (supported: pacman)"
+        );
+        std::process::exit(1);
+    }
 
     if cli.backends {
-        let backends = registry.list();
-        if backends.is_empty() {
-            println!(
-                "0 backends registered (M1 exec engine active; package backends arrive in M2-M5)"
-            );
-        } else {
-            for b in backends {
-                println!("{}", b.id());
-            }
+        let cancel = CancellationToken::new();
+        for b in registry.list() {
+            let det = b.detect(&cancel).await;
+            let status = if det.available {
+                det.version
+                    .as_deref()
+                    .map_or_else(|| "available".to_owned(), |v| format!("available ({v})"))
+            } else {
+                "unavailable".to_owned()
+            };
+            println!("{}: {}", b.id(), status);
         }
         return Ok(());
     }
 
-    let app_paths = resolve_app_paths(cli.config);
+    let distro = detect_distro_id();
+    let app_paths = resolve_app_paths(cli.config, &distro);
     let log_path = app_paths.state_dir.as_ref().map(|d| d.join("rig.log"));
     let _log_guard = init_file_tracing(log_path.as_deref());
-
-    install_panic_hook(log_path)?;
 
     let cfg_outcome = load_config(app_paths.config_file.as_deref());
     let mut cfg = cfg_outcome.config;
@@ -111,12 +129,6 @@ async fn main() -> color_eyre::Result<()> {
     }
 
     let term = non_empty_env("TERM");
-    let reduced_motion = cli.reduced_motion
-        || cfg.general.reduced_motion
-        || env_truthy("NO_MOTION")
-        || env_truthy("REDUCED_MOTION")
-        || term.as_deref() == Some("dumb");
-
     let color_env = ColorEnv {
         cli_color: cli.color.map(Into::into).unwrap_or_default(),
         config_color: cfg.general.color,
@@ -129,6 +141,175 @@ async fn main() -> color_eyre::Result<()> {
     let color_depth = detect_color_depth(&color_env);
     let theme = resolve_theme(&cfg.general.theme, color_depth);
 
+    // Handle headless CLI subcommands before taking terminal raw mode or instance lock if read-only.
+    match cli.command {
+        Some(Commands::Search { query }) => {
+            let joined = query.join(" ");
+            run_cli_search(&arch, app_paths.cache_file.as_deref(), &distro, &joined).await?;
+            return Ok(());
+        }
+        Some(Commands::Info { package }) => {
+            run_cli_info(&arch, app_paths.cache_file.as_deref(), &distro, &package).await?;
+            return Ok(());
+        }
+        Some(Commands::Install {
+            dry_run,
+            yes,
+            packages,
+        }) => {
+            let _lock = match (!dry_run)
+                .then_some(app_paths.lock_file.as_deref())
+                .flatten()
+            {
+                Some(path) => Some(InstanceLock::try_acquire(path)?),
+                None => None,
+            };
+            let code = run_cli_tx(
+                &arch,
+                app_paths.cache_file.as_deref(),
+                &distro,
+                &cfg,
+                |cat| TxRequest {
+                    install: resolve_pkg_keys(cat, &packages, false),
+                    remove: Vec::new(),
+                    upgrade: false,
+                },
+                CliTxOpts {
+                    dry_run,
+                    yes,
+                    no_color: theme.monochrome,
+                },
+            )
+            .await?;
+            std::process::exit(code);
+        }
+        Some(Commands::Remove {
+            dry_run,
+            yes,
+            packages,
+        }) => {
+            let _lock = match (!dry_run)
+                .then_some(app_paths.lock_file.as_deref())
+                .flatten()
+            {
+                Some(path) => Some(InstanceLock::try_acquire(path)?),
+                None => None,
+            };
+            let code = run_cli_tx(
+                &arch,
+                app_paths.cache_file.as_deref(),
+                &distro,
+                &cfg,
+                |cat| TxRequest {
+                    install: Vec::new(),
+                    remove: resolve_pkg_keys(cat, &packages, true),
+                    upgrade: false,
+                },
+                CliTxOpts {
+                    dry_run,
+                    yes,
+                    no_color: theme.monochrome,
+                },
+            )
+            .await?;
+            std::process::exit(code);
+        }
+        Some(Commands::Update { dry_run, yes }) => {
+            let _lock = match (!dry_run)
+                .then_some(app_paths.lock_file.as_deref())
+                .flatten()
+            {
+                Some(path) => Some(InstanceLock::try_acquire(path)?),
+                None => None,
+            };
+            let code = run_cli_tx(
+                &arch,
+                app_paths.cache_file.as_deref(),
+                &distro,
+                &cfg,
+                |_| TxRequest {
+                    install: Vec::new(),
+                    remove: Vec::new(),
+                    upgrade: true,
+                },
+                CliTxOpts {
+                    dry_run,
+                    yes,
+                    no_color: theme.monochrome,
+                },
+            )
+            .await?;
+            std::process::exit(code);
+        }
+        Some(Commands::Exec { interactive, cmd }) => {
+            let _instance_lock = match app_paths.lock_file.as_deref() {
+                Some(path) => Some(InstanceLock::try_acquire(path)?),
+                None => None,
+            };
+            install_panic_hook(log_path)?;
+            let reduced_motion = cli.reduced_motion
+                || cfg.general.reduced_motion
+                || env_truthy("NO_MOTION")
+                || env_truthy("REDUCED_MOTION")
+                || term.as_deref() == Some("dumb");
+            let lc_all = non_empty_env("LC_ALL");
+            let lang = non_empty_env("LANG");
+            let icons = detect_icon_mode(
+                cfg.general.icons,
+                term.as_deref(),
+                lc_all.as_deref(),
+                lang.as_deref(),
+            );
+            let program = cmd[0].clone();
+            let args = cmd[1..].to_vec();
+            let label = cmd.join(" ");
+            let mut spec = PtyCommandSpec::new(program).args(args);
+            spec.no_color = theme.monochrome;
+            spec.scrollback_rows = cfg.general.scrollback_rows;
+
+            let mut state = AppState::new(
+                distro.clone(),
+                "pacman",
+                theme,
+                color_depth,
+                icons,
+                reduced_motion,
+            );
+            let _session = TerminalSession::enter()?;
+            let (msg_tx, mut msg_rx) = mpsc::channel(128);
+            runtime::run_event_loop(
+                &mut state,
+                msg_tx,
+                &mut msg_rx,
+                RuntimeContext {
+                    arch,
+                    cfg,
+                    cache_file: app_paths.cache_file,
+                    distro_id: distro,
+                    initial_exec: Some(InitialExec {
+                        spec,
+                        interactive,
+                        label,
+                    }),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        None => {}
+    }
+
+    install_panic_hook(log_path)?;
+    let _instance_lock = match app_paths.lock_file.as_deref() {
+        Some(path) => Some(InstanceLock::try_acquire(path)?),
+        None => None,
+    };
+
+    let reduced_motion = cli.reduced_motion
+        || cfg.general.reduced_motion
+        || env_truthy("NO_MOTION")
+        || env_truthy("REDUCED_MOTION")
+        || term.as_deref() == Some("dumb");
     let lc_all = non_empty_env("LC_ALL");
     let lang = non_empty_env("LANG");
     let icons = detect_icon_mode(
@@ -138,12 +319,6 @@ async fn main() -> color_eyre::Result<()> {
         lang.as_deref(),
     );
 
-    let _instance_lock = match app_paths.lock_file.as_deref() {
-        Some(path) => Some(InstanceLock::try_acquire(path)?),
-        None => None,
-    };
-
-    let distro = detect_distro_id();
     tracing::info!(
         distro = %distro,
         theme = %theme.id,
@@ -152,27 +327,9 @@ async fn main() -> color_eyre::Result<()> {
         "starting rig TUI"
     );
 
-    let initial_exec = match cli.command {
-        Some(Commands::Exec { interactive, cmd }) => {
-            let program = cmd[0].clone();
-            let args = cmd[1..].to_vec();
-            let label = cmd.join(" ");
-            let mut spec = PtyCommandSpec::new(program).args(args);
-            spec.no_color = theme.monochrome;
-            spec.scrollback_rows = cfg.general.scrollback_rows;
-            Some(InitialExec {
-                spec,
-                interactive,
-                label,
-            })
-        }
-        None => None,
-    };
-
-    let backends_label = format!("{} backends (M1 exec)", registry.list().len());
     let mut state = AppState::new(
-        distro,
-        backends_label,
+        distro.clone(),
+        "detecting backends...",
         theme,
         color_depth,
         icons,
@@ -183,8 +340,20 @@ async fn main() -> color_eyre::Result<()> {
     }
 
     let _session = TerminalSession::enter()?;
-    let (msg_tx, mut msg_rx) = mpsc::channel(64);
-    runtime::run_event_loop(&mut state, msg_tx, &mut msg_rx, initial_exec).await?;
+    let (msg_tx, mut msg_rx) = mpsc::channel(128);
+    runtime::run_event_loop(
+        &mut state,
+        msg_tx,
+        &mut msg_rx,
+        RuntimeContext {
+            arch,
+            cfg,
+            cache_file: app_paths.cache_file,
+            distro_id: distro,
+            initial_exec: None,
+        },
+    )
+    .await?;
 
     Ok(())
 }

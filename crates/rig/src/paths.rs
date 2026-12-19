@@ -6,14 +6,18 @@ use xdg::BaseDirectories;
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub config_file: Option<PathBuf>,
+    pub cache_file: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub lock_file: Option<PathBuf>,
 }
 
 #[must_use]
-pub fn resolve_app_paths(explicit_config: Option<PathBuf>) -> AppPaths {
+pub fn resolve_app_paths(explicit_config: Option<PathBuf>, distro_id: &str) -> AppPaths {
     let xdg = BaseDirectories::with_prefix("rig");
     let config_file = explicit_config.or_else(|| xdg.get_config_file("config.toml"));
+    let cache_file = xdg
+        .get_cache_home()
+        .map(|d| d.join(format!("catalog-{distro_id}.rkyv")));
     let state_dir = xdg.get_state_home();
     let lock_file = xdg
         .get_runtime_file("rig.lock")
@@ -22,6 +26,7 @@ pub fn resolve_app_paths(explicit_config: Option<PathBuf>) -> AppPaths {
 
     AppPaths {
         config_file,
+        cache_file,
         state_dir,
         lock_file,
     }

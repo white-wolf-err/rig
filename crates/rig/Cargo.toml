@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 clap.workspace = true
 color-eyre.workspace = true
+compact_str.workspace = true
 crossterm.workspace = true
 futures-core.workspace = true
 ratatui.workspace = true
@@ -18,6 +19,8 @@ rig-backends.workspace = true
 rig-core.workspace = true
 rig-exec.workspace = true
 rig-tui.workspace = true
+rustix.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -26,6 +29,7 @@ tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 xdg.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
