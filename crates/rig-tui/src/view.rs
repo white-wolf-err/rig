@@ -12,6 +12,7 @@ use rig_core::Tab;
 use unicode_width::UnicodeWidthStr;
 
 use crate::keymap::{footer_hints, help_sections};
+use crate::progress_view::render_exec_modal;
 use crate::state::{AppState, FocusPane, ModalState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +62,7 @@ pub fn view(state: &AppState, frame: &mut Frame<'_>) {
     render_body(state, bp, rows[2], frame.buffer_mut());
     render_footer(state, bp, rows[3], frame.buffer_mut());
 
-    if let Some(modal) = state.modal {
+    if let Some(modal) = &state.modal {
         match modal {
             ModalState::Help => render_help_modal(state, rows[2], frame.buffer_mut()),
             ModalState::DetailOverlay => {
@@ -69,6 +70,14 @@ pub fn view(state: &AppState, frame: &mut Frame<'_>) {
                     render_detail_overlay(state, rows[2], frame.buffer_mut());
                 }
             }
+            ModalState::Exec(exec) => render_exec_modal(
+                exec,
+                &state.theme,
+                &state.icons,
+                state.reduced_motion,
+                area,
+                frame.buffer_mut(),
+            ),
         }
     }
 }

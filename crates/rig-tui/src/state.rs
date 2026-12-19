@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use rig_core::{Catalog, PkgKey, QueryAst, RepoSummary, Tab};
+use rig_core::{Catalog, PkgKey, ProgressState, QueryAst, RepoSummary, Tab, TermSnapshot};
 use tui_input::Input;
 
 use crate::theme::{BUILTIN_THEMES, ColorDepth, IconSet, ResolvedTheme, resolve_theme};
@@ -13,10 +13,54 @@ pub enum FocusPane {
     Search,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecCompletion {
+    pub exit_code: Option<i32>,
+    pub interrupted: bool,
+    pub success: bool,
+    pub tail_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecModalState {
+    pub command_label: String,
+    pub running: bool,
+    pub interactive: bool,
+    pub term_expanded: bool,
+    pub scroll_offset: usize,
+    pub spinner_frame: usize,
+    pub progress: ProgressState,
+    pub term_snapshot: Option<Arc<TermSnapshot>>,
+    pub completion: Option<ExecCompletion>,
+}
+
+impl ExecModalState {
+    #[must_use]
+    pub fn new(command_label: String, interactive: bool) -> Self {
+        let mut progress = ProgressState::new(None);
+        progress.phases[0].status =
+            rig_core::PhaseStatus::Active(rig_core::ProgressSignal::Indeterminate {
+                label: CompactString::from("Running in PTY (indeterminate)"),
+            });
+        Self {
+            command_label,
+            running: true,
+            interactive,
+            term_expanded: true,
+            scroll_offset: 0,
+            spinner_frame: 0,
+            progress,
+            term_snapshot: None,
+            completion: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
     DetailOverlay,
+    Exec(Box<ExecModalState>),
 }
 
 /// Single source of truth for the TEA UI state.
@@ -86,5 +130,10 @@ impl AppState {
         self.theme_index = (self.theme_index + 1) % BUILTIN_THEMES.len();
         let next_id = rig_core::ThemeId::parse(BUILTIN_THEMES[self.theme_index]);
         self.theme = resolve_theme(&next_id, self.color_depth);
+    }
+
+    #[must_use]
+    pub fn has_running_exec(&self) -> bool {
+        matches!(&self.modal, Some(ModalState::Exec(e)) if e.running)
     }
 }

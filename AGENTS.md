@@ -68,4 +68,5 @@ cargo deny check
 
 - **Phase R:** Complete (`docs/phase-r/`).
 - **M0 (Skeleton):** Workspace scaffold, `rig-core` foundational types/parsers, `rig-exec` instance `flock`, `rig-backends` `rkyv` header/validation, `rig-tui` theme system + 3-tab responsive shell + single-source keymap/help, `rig` CLI + 60 fps zero-idle-timer loop + panic hook, CI gates.
-- **M1–M6:** Pending subsequent milestones (exec PTY+VT engine, pacman, AUR, apt, dnf, Remove/Updates polish).
+- **M1 (Exec engine):** Single PTY+VT engine (`avt` + `pty-process` behind `TerminalEmulator`), coalesced `watch` snapshot publishing, `TermPaneWidget`, sub-cell progress bars, `/proc` & `fcntl(F_GETLK)` lock detection, Unix-socket `SUDO_ASKPASS` (`SecretString`, `doas` PTY fallback), real `pacman -Si bash` fixture replay, and release overhead verification (`<= 5%`).
+- **M2–M6:** Pending subsequent milestones (pacman, AUR, apt, dnf, Remove/Updates polish).

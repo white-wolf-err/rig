@@ -12,15 +12,16 @@ use std::path::Path;
 use clap::Parser;
 use rig_backends::BackendRegistry;
 use rig_core::ThemeId;
-use rig_exec::InstanceLock;
+use rig_exec::{InstanceLock, PtyCommandSpec, run_askpass_client};
 use rig_tui::{AppState, ColorEnv, detect_color_depth, detect_icon_mode, resolve_theme};
 use tokio::sync::mpsc;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Commands};
 use crate::config_io::load_config;
 use crate::paths::{detect_distro_id, resolve_app_paths};
+use crate::runtime::InitialExec;
 use crate::terminal_guard::{TerminalSession, install_panic_hook};
 
 fn init_file_tracing(log_path: Option<&Path>) -> Option<WorkerGuard> {
@@ -68,12 +69,20 @@ fn env_truthy(key: &str) -> bool {
 #[tokio::main]
 async fn main() -> color_eyre::Result<()> {
     let cli = Cli::parse();
+
+    if let Some(sock_path) = cli.askpass_client {
+        run_askpass_client(&sock_path)?;
+        return Ok(());
+    }
+
     let registry = BackendRegistry::new();
 
     if cli.backends {
         let backends = registry.list();
         if backends.is_empty() {
-            println!("0 backends registered (M0 skeleton; backends arrive in M2-M5)");
+            println!(
+                "0 backends registered (M1 exec engine active; package backends arrive in M2-M5)"
+            );
         } else {
             for b in backends {
                 println!("{}", b.id());
@@ -86,8 +95,6 @@ async fn main() -> color_eyre::Result<()> {
     let log_path = app_paths.state_dir.as_ref().map(|d| d.join("rig.log"));
     let _log_guard = init_file_tracing(log_path.as_deref());
 
-    // Install panic hook before entering alternate screen so `panic = "abort"`
-    // still restores raw mode, alternate screen, mouse capture, and DEC ?2026.
     install_panic_hook(log_path)?;
 
     let cfg_outcome = load_config(app_paths.config_file.as_deref());
@@ -142,9 +149,27 @@ async fn main() -> color_eyre::Result<()> {
         theme = %theme.id,
         color_depth = ?color_depth,
         reduced_motion,
-        "starting rig M0 TUI"
+        "starting rig TUI"
     );
-    let backends_label = format!("{} backends (M0 shell)", registry.list().len());
+
+    let initial_exec = match cli.command {
+        Some(Commands::Exec { interactive, cmd }) => {
+            let program = cmd[0].clone();
+            let args = cmd[1..].to_vec();
+            let label = cmd.join(" ");
+            let mut spec = PtyCommandSpec::new(program).args(args);
+            spec.no_color = theme.monochrome;
+            spec.scrollback_rows = cfg.general.scrollback_rows;
+            Some(InitialExec {
+                spec,
+                interactive,
+                label,
+            })
+        }
+        None => None,
+    };
+
+    let backends_label = format!("{} backends (M1 exec)", registry.list().len());
     let mut state = AppState::new(
         distro,
         backends_label,
@@ -158,8 +183,8 @@ async fn main() -> color_eyre::Result<()> {
     }
 
     let _session = TerminalSession::enter()?;
-    let (_msg_tx, mut msg_rx) = mpsc::channel(64);
-    runtime::run_event_loop(&mut state, &mut msg_rx).await?;
+    let (msg_tx, mut msg_rx) = mpsc::channel(64);
+    runtime::run_event_loop(&mut state, msg_tx, &mut msg_rx, initial_exec).await?;
 
     Ok(())
 }

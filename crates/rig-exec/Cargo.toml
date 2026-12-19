@@ -9,8 +9,18 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+avt.workspace = true
+compact_str.workspace = true
+parking_lot.workspace = true
+pty-process.workspace = true
+rig-core.workspace = true
 rustix.workspace = true
+secrecy.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+utf8parse.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

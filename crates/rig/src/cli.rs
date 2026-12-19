@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use rig_core::{ColorMode, IconMode};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -39,6 +39,19 @@ impl From<CliIcons> for IconMode {
     }
 }
 
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Run an arbitrary command inside the unified PTY + VT exec screen (M1 verification)
+    Exec {
+        /// Forward keyboard input directly to the PTY from start
+        #[arg(long)]
+        interactive: bool,
+        /// Command and arguments to execute
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+}
+
 /// rig v2 — cross-distro package manager TUI
 #[derive(Debug, Parser)]
 #[command(
@@ -70,4 +83,11 @@ pub struct Cli {
     /// Print detected/registered backend status and exit
     #[arg(long)]
     pub backends: bool,
+
+    /// Internal askpass socket client invoked by SUDO_ASKPASS
+    #[arg(long, hide = true)]
+    pub askpass_client: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Option<Commands>,
 }

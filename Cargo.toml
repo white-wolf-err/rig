@@ -36,7 +36,7 @@ tui-input = { version = "0.15.6", default-features = false }
 unicode-width = "0.2.3"
 
 # Async & cancellation
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "signal", "fs"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "signal", "fs", "process"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 async-trait = "0.1.92"
 
@@ -48,8 +48,16 @@ xdg = "3.0.0"
 rkyv = { version = "0.8.18", features = ["bytecheck"] }
 compact_str = { version = "0.9.1", features = ["rkyv", "serde"] }
 
+# PTY, VT & execution
+avt = "0.21.0"
+pty-process = { version = "0.5.4", features = ["async"] }
+utf8parse = "0.2.2"
+parking_lot = "0.12.5"
+secrecy = "0.10.3"
+zeroize = "1.9.2"
+
 # Syscalls, errors, diagnostics
-rustix = { version = "1.1.6", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "pipe", "process", "pty", "termios"] }
 thiserror = "2.0.21"
 color-eyre = "0.6.5"
 tracing = "0.1.45"

@@ -1,5 +1,6 @@
 use std::io::{self, BufWriter, Write};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -13,21 +14,74 @@ use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use futures_core::Stream;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use rig_core::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use rig_tui::{AppState, Effect, Msg, update, view};
+use rig_core::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, TermSnapshot,
+};
+use rig_exec::{PtyCommandSpec, PtyController, PtyHandle};
+use rig_tui::{AppState, Effect, Msg, exec_term_inner_size, update, view};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
+const EXEC_TICK_INTERVAL: Duration = Duration::from_millis(100);
+
+pub struct InitialExec {
+    pub spec: PtyCommandSpec,
+    pub interactive: bool,
+    pub label: String,
+}
+
+struct ActiveExec {
+    ctrl: PtyController,
+    term_rx: watch::Receiver<Arc<TermSnapshot>>,
+    started_at: Instant,
+}
+
+/// Frame-rate limiter helper tested directly for 60 fps cap + trailing flush (`RT-13`).
+#[derive(Debug, Default)]
+pub struct FrameGate {
+    last_draw: Option<Instant>,
+}
+
+impl FrameGate {
+    #[must_use]
+    pub fn should_draw_now(&self, dirty: bool, now: Instant) -> bool {
+        if !dirty {
+            return false;
+        }
+        match self.last_draw {
+            Some(prev) => now.saturating_duration_since(prev) >= FRAME_BUDGET,
+            None => true,
+        }
+    }
+
+    #[must_use]
+    pub fn next_deadline(&self, dirty: bool, now: Instant) -> Option<Duration> {
+        if !dirty {
+            return None;
+        }
+        let rem = match self.last_draw {
+            Some(prev) => FRAME_BUDGET.saturating_sub(now.saturating_duration_since(prev)),
+            None => Duration::ZERO,
+        };
+        Some(rem)
+    }
+
+    pub fn mark_drawn(&mut self, now: Instant) {
+        self.last_draw = Some(now);
+    }
+}
 
 /// Pure event-driven runtime loop (`DESIGN.md` §1.3):
 /// - Zero active timers when idle (~0% idle CPU, `RT-14`)
 /// - Drains all ready events before drawing (`coalescing`)
-/// - Capped at 60 fps (`16.67 ms`) with trailing flush
+/// - Capped at 60 fps (`16.67 ms`) with trailing flush (`RT-13`)
 /// - Wraps every frame in `DEC ?2026` (`BeginSynchronizedUpdate` / `EndSynchronizedUpdate`)
 pub async fn run_event_loop(
     state: &mut AppState,
+    msg_tx: mpsc::Sender<Msg>,
     msg_rx: &mut mpsc::Receiver<Msg>,
+    initial_exec: Option<InitialExec>,
 ) -> io::Result<()> {
     let stdout = io::stdout();
     let backend = CrosstermBackend::new(BufWriter::new(stdout));
@@ -38,29 +92,77 @@ pub async fn run_event_loop(
         let _ = update(state, Msg::Resize(cols, rows));
     }
 
+    let mut active_exec: Option<ActiveExec> = None;
+    if let Some(mut init) = initial_exec {
+        let (tcols, trows) = exec_term_inner_size(state.viewport);
+        init.spec = init.spec.size(tcols, trows);
+        match PtyHandle::spawn(init.spec) {
+            Ok(handle) => {
+                let ctrl = handle.controller();
+                let term_rx = handle.subscribe_snapshots();
+                let _ = update(
+                    state,
+                    Msg::ExecStarted {
+                        command_label: init.label,
+                        interactive: init.interactive,
+                    },
+                );
+                let initial_snap = ctrl.latest_snapshot();
+                let _ = update(state, Msg::TermSnapshotReady(initial_snap));
+                active_exec = Some(ActiveExec {
+                    ctrl,
+                    term_rx,
+                    started_at: Instant::now(),
+                });
+
+                let tx = msg_tx.clone();
+                tokio::task::spawn_blocking(move || match handle.wait() {
+                    Ok(done) => {
+                        let _ = tx.blocking_send(Msg::ExecFinished {
+                            exit_code: done.exit_status.code(),
+                            interrupted: done.interrupted,
+                            success: done.exit_status.success() && !done.interrupted,
+                            tail_lines: done.tail_lines,
+                            applied: Vec::new(),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.blocking_send(Msg::ExecFinished {
+                            exit_code: None,
+                            interrupted: false,
+                            success: false,
+                            tail_lines: vec![err.to_string()],
+                            applied: Vec::new(),
+                        });
+                    }
+                });
+            }
+            Err(err) => {
+                let _ = update(state, Msg::StatusNotice(format!("Exec failed: {err}")));
+            }
+        }
+    }
+
     let mut events = event::EventStream::new();
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
-    let mut last_draw: Option<Instant>;
+    let mut gate = FrameGate::default();
 
     // Paint initial frame immediately so first-frame latency is minimal.
     draw_synchronized(&mut terminal, state)?;
     state.dirty = false;
-    last_draw = Some(Instant::now());
+    gate.mark_drawn(Instant::now());
 
     loop {
         if state.should_quit {
             break;
         }
 
-        // Only arm a frame-cap timer when `dirty` is queued behind the 60 fps cap.
-        // When idle (`!state.dirty`), NO timer is scheduled => ~0% CPU.
-        let frame_sleep = if state.dirty {
-            let remaining = match last_draw {
-                Some(prev) => FRAME_BUDGET.saturating_sub(prev.elapsed()),
-                None => Duration::ZERO,
-            };
-            Some(tokio::time::sleep(remaining))
+        let now = Instant::now();
+        let frame_sleep = gate.next_deadline(state.dirty, now).map(tokio::time::sleep);
+        let exec_running = state.has_running_exec() && active_exec.is_some();
+        let exec_sleep = if exec_running {
+            Some(tokio::time::sleep(EXEC_TICK_INTERVAL))
         } else {
             None
         };
@@ -68,6 +170,9 @@ pub async fn run_event_loop(
         tokio::select! {
             biased;
             _ = sigint.recv() => {
+                if let Some(exec) = &active_exec && state.has_running_exec() {
+                    let _ = exec.ctrl.interrupt();
+                }
                 let _ = update(state, Msg::Quit);
             }
             _ = sigterm.recv() => {
@@ -77,13 +182,12 @@ pub async fn run_event_loop(
                 match maybe_ct {
                     Some(Ok(ev)) => {
                         if let Some(msg) = map_crossterm_event(ev) {
-                            handle_msg(state, msg);
+                            handle_msg(state, msg, active_exec.as_ref());
                         }
-                        // Coalesce all immediately buffered terminal events before drawing.
                         while !state.should_quit && event::poll(Duration::ZERO)? {
                             let ev = event::read()?;
                             if let Some(msg) = map_crossterm_event(ev) {
-                                handle_msg(state, msg);
+                                handle_msg(state, msg, active_exec.as_ref());
                             }
                         }
                     }
@@ -91,13 +195,40 @@ pub async fn run_event_loop(
                     None => break,
                 }
             }
+            res = async {
+                if let Some(exec) = &mut active_exec {
+                    exec.term_rx.changed().await
+                } else {
+                    std::future::pending().await
+                }
+            }, if active_exec.is_some() => {
+                if res.is_ok()
+                    && let Some(exec) = &active_exec
+                {
+                    let snap = exec.term_rx.borrow().clone();
+                    handle_msg(state, Msg::TermSnapshotReady(snap), active_exec.as_ref());
+                }
+            }
             Some(msg) = msg_rx.recv() => {
-                handle_msg(state, msg);
+                handle_msg(state, msg, active_exec.as_ref());
                 while !state.should_quit {
                     match msg_rx.try_recv() {
-                        Ok(extra) => handle_msg(state, extra),
+                        Ok(extra) => handle_msg(state, extra, active_exec.as_ref()),
                         Err(_) => break,
                     }
+                }
+            }
+            _ = async {
+                if let Some(sleep) = exec_sleep {
+                    sleep.await;
+                }
+            }, if exec_running => {
+                if let Some(exec) = &active_exec {
+                    handle_msg(
+                        state,
+                        Msg::ExecTick { elapsed: exec.started_at.elapsed() },
+                        active_exec.as_ref(),
+                    );
                 }
             }
             _ = async {
@@ -111,30 +242,51 @@ pub async fn run_event_loop(
             break;
         }
 
-        if state.dirty {
-            let can_draw_now = match last_draw {
-                Some(prev) => prev.elapsed() >= FRAME_BUDGET,
-                None => true,
-            };
-            if can_draw_now {
-                draw_synchronized(&mut terminal, state)?;
-                state.dirty = false;
-                last_draw = Some(Instant::now());
-            }
+        if !state.has_running_exec() && active_exec.as_ref().is_some_and(|e| e.ctrl.has_exited()) {
+            // Keep final snapshot rendered; clear active_exec only after completion settled.
+            active_exec = None;
+        }
+
+        let now = Instant::now();
+        if gate.should_draw_now(state.dirty, now) {
+            draw_synchronized(&mut terminal, state)?;
+            state.dirty = false;
+            gate.mark_drawn(now);
         }
     }
 
     Ok(())
 }
 
-fn handle_msg(state: &mut AppState, msg: Msg) {
+fn handle_msg(state: &mut AppState, msg: Msg, active_exec: Option<&ActiveExec>) {
     for effect in update(state, msg) {
         match effect {
             Effect::Exit => {
                 state.should_quit = true;
             }
-            Effect::SaveTheme(_theme_id) => {
-                // Config persistence is deferred until settings UX is wired in later milestones.
+            Effect::SaveTheme(_theme_id) => {}
+            Effect::TermWrite(bytes) => {
+                if let Some(exec) = active_exec {
+                    let _ = exec.ctrl.write_input(&bytes);
+                }
+            }
+            Effect::TermResize { cols, rows } => {
+                if let Some(exec) = active_exec {
+                    let _ = exec.ctrl.resize(cols, rows);
+                }
+            }
+            Effect::TermScroll(offset) => {
+                if let Some(exec) = active_exec {
+                    exec.ctrl.set_scroll_offset(offset);
+                }
+            }
+            Effect::CancelExec => {
+                if let Some(exec) = active_exec {
+                    let ctrl = exec.ctrl.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = ctrl.cancel_with_escalation();
+                    });
+                }
             }
         }
     }
@@ -172,7 +324,6 @@ fn map_crossterm_event(ev: CrosstermEvent) -> Option<Msg> {
 }
 
 fn map_key_event(key: CtKeyEvent) -> Option<KeyEvent> {
-    // Filter strictly to KeyEventKind::Press to avoid duplicate press/release events.
     if key.kind != KeyEventKind::Press {
         return None;
     }
@@ -217,4 +368,45 @@ fn map_mouse_event(mouse: CtMouseEvent) -> Option<MouseEvent> {
         column: mouse.column,
         row: mouse.row,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rt13_frame_gate_caps_1000_chunks_over_100ms_to_60fps_with_trailing_flush() {
+        let mut gate = FrameGate::default();
+        let start = Instant::now();
+        let mut dirty = false;
+        let mut draws = 0_usize;
+
+        // Pump 1,000 events across 100 ms (0.1 ms apart).
+        for step in 0..1_000 {
+            let now = start + Duration::from_micros(step * 100);
+            dirty = true;
+            if gate.should_draw_now(dirty, now) {
+                draws += 1;
+                dirty = false;
+                gate.mark_drawn(now);
+            }
+        }
+        // Trailing flush once frame budget elapses
+        if dirty {
+            let flush_at = start + Duration::from_millis(120);
+            if gate.should_draw_now(dirty, flush_at) {
+                draws += 1;
+                gate.mark_drawn(flush_at);
+            }
+        }
+
+        assert!(
+            draws <= 7,
+            "expected <= 7 draws in 100ms (60fps), got {draws}"
+        );
+        assert!(
+            draws >= 6,
+            "expected trailing flush + ~6 draws, got {draws}"
+        );
+    }
 }

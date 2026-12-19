@@ -1,8 +1,11 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use insta::assert_snapshot;
 use ratatui_core::backend::TestBackend;
 use ratatui_core::style::Color;
 use ratatui_core::terminal::Terminal;
-use rig_core::{IconMode, KeyCode, KeyEvent, ThemeId};
+use rig_core::{IconMode, KeyCode, KeyEvent, TermCell, TermSnapshot, ThemeId};
 use rig_tui::{
     AppState, ColorDepth, KEYBINDINGS, Msg, detect_icon_mode, resolve_theme, update, view,
 };
@@ -75,6 +78,49 @@ fn snapshot_help_and_detail_overlays() {
 fn snapshot_narrow_64x20() {
     let state = make_state(ThemeId::TokyoNight, ColorDepth::Truecolor);
     assert_snapshot!("tokyo_night_narrow_64x20", render_to_string(&state, 64, 20));
+}
+
+#[test]
+fn snapshot_exec_modal_indeterminate_and_finished() {
+    let mut state = make_state(ThemeId::TokyoNight, ColorDepth::Truecolor);
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "sh -c echo-check".into(),
+            interactive: false,
+        },
+    );
+    let mut snap = TermSnapshot::empty(96, 20);
+    for (i, ch) in "line 1: working in real PTY...".chars().enumerate() {
+        snap.cells[i] = TermCell {
+            ch,
+            width: 1,
+            ..Default::default()
+        };
+    }
+    update(&mut state, Msg::TermSnapshotReady(Arc::new(snap)));
+    update(
+        &mut state,
+        Msg::ExecTick {
+            elapsed: Duration::from_secs(4),
+        },
+    );
+    assert_snapshot!(
+        "exec_modal_running_120x40",
+        render_to_string(&state, 120, 40)
+    );
+
+    update(
+        &mut state,
+        Msg::ExecFinished {
+            exit_code: Some(0),
+            interrupted: false,
+            success: true,
+            tail_lines: vec!["line 1: working in real PTY...".into()],
+            applied: Vec::new(),
+        },
+    );
+    assert_snapshot!("exec_modal_done_120x40", render_to_string(&state, 120, 40));
 }
 
 #[test]
