@@ -1,0 +1,99 @@
+use insta::assert_snapshot;
+use ratatui_core::backend::TestBackend;
+use ratatui_core::style::Color;
+use ratatui_core::terminal::Terminal;
+use rig_core::{IconMode, KeyCode, KeyEvent, ThemeId};
+use rig_tui::{
+    AppState, ColorDepth, KEYBINDINGS, Msg, detect_icon_mode, resolve_theme, update, view,
+};
+
+fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| view(state, frame)).unwrap();
+    terminal.backend().to_string()
+}
+
+fn make_state(theme_id: ThemeId, depth: ColorDepth) -> AppState {
+    let theme = resolve_theme(&theme_id, depth);
+    let icons = detect_icon_mode(
+        IconMode::Unicode,
+        Some("xterm-256color"),
+        Some("en_US.UTF-8"),
+        None,
+    );
+    AppState::new(
+        "cachyos",
+        "0 backends (M0 shell)",
+        theme,
+        depth,
+        icons,
+        false,
+    )
+}
+
+#[test]
+fn snapshot_tokyo_night_three_breakpoints() {
+    let state = make_state(ThemeId::TokyoNight, ColorDepth::Truecolor);
+    assert_snapshot!("tokyo_night_80x24", render_to_string(&state, 80, 24));
+    assert_snapshot!("tokyo_night_120x40", render_to_string(&state, 120, 40));
+    assert_snapshot!("tokyo_night_200x60", render_to_string(&state, 200, 60));
+}
+
+#[test]
+fn snapshot_terminal_ansi_three_breakpoints() {
+    let state = make_state(ThemeId::Terminal, ColorDepth::Ansi16);
+    assert_snapshot!("terminal_ansi_80x24", render_to_string(&state, 80, 24));
+    assert_snapshot!("terminal_ansi_120x40", render_to_string(&state, 120, 40));
+    assert_snapshot!("terminal_ansi_200x60", render_to_string(&state, 200, 60));
+}
+
+#[test]
+fn snapshot_help_and_detail_overlays() {
+    let mut state = make_state(ThemeId::TokyoNight, ColorDepth::Truecolor);
+    update(&mut state, Msg::Key(KeyEvent::ch('?')));
+    let help_rendered = render_to_string(&state, 120, 40);
+    assert_snapshot!("tokyo_night_help_120x40", help_rendered);
+
+    // RT-30: Every keybinding in the single registry appears in the ? help modal.
+    for binding in KEYBINDINGS {
+        assert!(
+            help_rendered.contains(binding.keys_label),
+            "Help modal omitted keybinding '{}'",
+            binding.keys_label
+        );
+    }
+
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    update(&mut state, Msg::Key(KeyEvent::ch('d')));
+    assert_snapshot!(
+        "tokyo_night_detail_overlay_100x30",
+        render_to_string(&state, 100, 30)
+    );
+}
+
+#[test]
+fn snapshot_narrow_64x20() {
+    let state = make_state(ThemeId::TokyoNight, ColorDepth::Truecolor);
+    assert_snapshot!("tokyo_night_narrow_64x20", render_to_string(&state, 64, 20));
+}
+
+#[test]
+fn buffer_styles_match_truecolor_vs_ansi_vs_monochrome() {
+    let tn = make_state(ThemeId::TokyoNight, ColorDepth::Truecolor);
+    let mut term_tn = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term_tn.draw(|f| view(&tn, f)).unwrap();
+    assert_eq!(
+        term_tn.backend().buffer()[(5, 10)].bg,
+        Color::Rgb(0x1a, 0x1b, 0x26)
+    );
+
+    let ansi = make_state(ThemeId::Terminal, ColorDepth::Ansi16);
+    let mut term_ansi = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term_ansi.draw(|f| view(&ansi, f)).unwrap();
+    assert_eq!(term_ansi.backend().buffer()[(5, 10)].bg, Color::Reset);
+
+    let mono = make_state(ThemeId::TokyoNight, ColorDepth::Monochrome);
+    let mut term_mono = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term_mono.draw(|f| view(&mono, f)).unwrap();
+    assert_eq!(term_mono.backend().buffer()[(5, 10)].bg, Color::Reset);
+}

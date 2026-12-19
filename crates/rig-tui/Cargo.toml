@@ -1,0 +1,21 @@
+[package]
+name = "rig-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+compact_str.workspace = true
+ratatui-core.workspace = true
+ratatui-widgets.workspace = true
+rig-core.workspace = true
+tui-input.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true

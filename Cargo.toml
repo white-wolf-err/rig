@@ -1,0 +1,68 @@
+[workspace]
+members = [
+    "crates/rig-core",
+    "crates/rig-exec",
+    "crates/rig-backends",
+    "crates/rig-tui",
+    "crates/rig",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+rig-core = { path = "crates/rig-core" }
+rig-exec = { path = "crates/rig-exec" }
+rig-backends = { path = "crates/rig-backends" }
+rig-tui = { path = "crates/rig-tui" }
+
+# TUI & terminal
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "macros", "underline-color"] }
+ratatui-core = { version = "0.1.2", default-features = false, features = ["std", "layout-cache", "underline-color"] }
+ratatui-widgets = { version = "0.3.2", default-features = false, features = ["std"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+futures-core = "0.3.34"
+tui-input = { version = "0.15.6", default-features = false }
+unicode-width = "0.2.3"
+
+# Async & cancellation
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "signal", "fs"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+async-trait = "0.1.92"
+
+# CLI, config, serialization
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+xdg = "3.0.0"
+rkyv = { version = "0.8.18", features = ["bytecheck"] }
+compact_str = { version = "0.9.1", features = ["rkyv", "serde"] }
+
+# Syscalls, errors, diagnostics
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+thiserror = "2.0.21"
+color-eyre = "0.6.5"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2.6"
+
+# Dev / test / bench
+tempfile = "3.27.0"
+insta = "1.49.0"
+proptest = "1.12.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

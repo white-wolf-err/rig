@@ -1,0 +1,805 @@
+use ratatui_core::style::{Color, Modifier, Style};
+use rig_core::{ColorMode, IconMode, ThemeId};
+
+/// Detected terminal color depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorDepth {
+    Monochrome,
+    Ansi16,
+    Xterm256,
+    Truecolor,
+}
+
+/// Pure environment snapshot passed in from `rig` binary so `rig-tui` avoids `std::env`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColorEnv {
+    pub cli_color: ColorMode,
+    pub config_color: ColorMode,
+    pub clicolor_force: Option<String>,
+    pub no_color: Option<String>,
+    pub clicolor: Option<String>,
+    pub term: Option<String>,
+    pub colorterm: Option<String>,
+}
+
+/// Color-mode precedence (`DESIGN.md` §3.1):
+/// CLI `--color` > config `color` > `CLICOLOR_FORCE` > `NO_COLOR` > `TERM=dumb`/unset > `CLICOLOR=0` > auto-detect.
+#[must_use]
+pub fn detect_color_depth(env: &ColorEnv) -> ColorDepth {
+    let forced = match env.cli_color {
+        ColorMode::Never => return ColorDepth::Monochrome,
+        ColorMode::Always => true,
+        ColorMode::Auto => match env.config_color {
+            ColorMode::Never => return ColorDepth::Monochrome,
+            ColorMode::Always => true,
+            ColorMode::Auto => false,
+        },
+    };
+
+    if !forced {
+        let force_env = env
+            .clicolor_force
+            .as_deref()
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        if !force_env {
+            if env.no_color.as_deref().is_some_and(|v| !v.is_empty()) {
+                return ColorDepth::Monochrome;
+            }
+            match env.term.as_deref() {
+                None | Some("") | Some("dumb") => return ColorDepth::Monochrome,
+                _ => {}
+            }
+            if env.clicolor.as_deref() == Some("0") {
+                return ColorDepth::Monochrome;
+            }
+        }
+    }
+
+    if let Some(ct) = env.colorterm.as_deref() {
+        let lower = ct.to_ascii_lowercase();
+        if lower == "truecolor" || lower == "24bit" {
+            return ColorDepth::Truecolor;
+        }
+    }
+
+    if let Some(term) = env.term.as_deref()
+        && (term.contains("256color") || term.contains("direct"))
+    {
+        return ColorDepth::Xterm256;
+    }
+
+    ColorDepth::Ansi16
+}
+
+/// Conservative icon set (`nerd` is explicit opt-in only per `DESIGN.md` §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IconSet {
+    pub kind: IconMode,
+    pub installed: &'static str,
+    pub upgradable: &'static str,
+    pub warning: &'static str,
+    pub failed: &'static str,
+    pub locked: &'static str,
+    pub pending: &'static str,
+    pub selected_marker: &'static str,
+    pub bar_chars: [&'static str; 8],
+    pub spark_chars: [&'static str; 8],
+    pub spinner_frames: &'static [&'static str],
+    pub reduced_motion_busy: &'static str,
+}
+
+const ASCII_SPINNER: &[&str] = &["|", "/", "-", "\\"];
+const UNICODE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+impl IconSet {
+    pub const ASCII: Self = Self {
+        kind: IconMode::Ascii,
+        installed: "+",
+        upgradable: "^",
+        warning: "!",
+        failed: "x",
+        locked: "*",
+        pending: "o",
+        selected_marker: ">",
+        bar_chars: ["#", "#", "#", "#", "#", "#", "#", "#"],
+        spark_chars: [".", "_", "-", ":", "=", "+", "*", "#"],
+        spinner_frames: ASCII_SPINNER,
+        reduced_motion_busy: "[busy]",
+    };
+
+    pub const UNICODE: Self = Self {
+        kind: IconMode::Unicode,
+        installed: "✓",
+        upgradable: "↑",
+        warning: "▲",
+        failed: "✗",
+        locked: "●",
+        pending: "○",
+        selected_marker: "▸",
+        bar_chars: ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"],
+        spark_chars: ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"],
+        spinner_frames: UNICODE_SPINNER,
+        reduced_motion_busy: "[busy]",
+    };
+
+    pub const NERD: Self = Self {
+        kind: IconMode::Nerd,
+        installed: "󰄬",
+        upgradable: "󰚰",
+        warning: "",
+        failed: "󰅖",
+        locked: "",
+        pending: "○",
+        selected_marker: "▸",
+        bar_chars: ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"],
+        spark_chars: ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"],
+        spinner_frames: UNICODE_SPINNER,
+        reduced_motion_busy: "[busy]",
+    };
+}
+
+/// Auto-detect chooses strictly between `Ascii` and `Unicode`; `Nerd` requires explicit opt-in.
+#[must_use]
+pub fn detect_icon_mode(
+    mode: IconMode,
+    term: Option<&str>,
+    lc_all: Option<&str>,
+    lang: Option<&str>,
+) -> IconSet {
+    match mode {
+        IconMode::Ascii => IconSet::ASCII,
+        IconMode::Unicode => IconSet::UNICODE,
+        IconMode::Nerd => IconSet::NERD,
+        IconMode::Auto => {
+            if matches!(term, Some("linux" | "dumb") | None) {
+                return IconSet::ASCII;
+            }
+            let locale = lc_all.or(lang).unwrap_or("");
+            let upper = locale.to_ascii_uppercase();
+            if upper.contains("UTF-8") || upper.contains("UTF8") {
+                IconSet::UNICODE
+            } else {
+                IconSet::ASCII
+            }
+        }
+    }
+}
+
+/// Truecolor RGB paired with hand-pinned collision-free `xterm-256` index (`DESIGN.md` §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeColor {
+    pub rgb: (u8, u8, u8),
+    pub x256: u8,
+}
+
+impl ThemeColor {
+    #[must_use]
+    pub const fn new(r: u8, g: u8, b: u8, x256: u8) -> Self {
+        Self {
+            rgb: (r, g, b),
+            x256,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_color(self, depth: ColorDepth) -> Color {
+        match depth {
+            ColorDepth::Truecolor => Color::Rgb(self.rgb.0, self.rgb.1, self.rgb.2),
+            ColorDepth::Xterm256 => Color::Indexed(self.x256),
+            ColorDepth::Ansi16 | ColorDepth::Monochrome => Color::Reset,
+        }
+    }
+}
+
+/// Complete WCAG 2.1 AA-verified semantic color specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub surface: ThemeColor,
+    pub bg: ThemeColor,
+    pub surface_alt: ThemeColor,
+    pub selection_bg: ThemeColor,
+    pub selection_fg: ThemeColor,
+    pub text: ThemeColor,
+    pub text_muted: ThemeColor,
+    pub accent: ThemeColor,
+    pub accent_alt: ThemeColor,
+    pub success: ThemeColor,
+    pub warning: ThemeColor,
+    pub danger: ThemeColor,
+    pub info: ThemeColor,
+    pub border: ThemeColor,
+    pub border_ui: ThemeColor,
+    pub border_focus: ThemeColor,
+    pub repo_core: ThemeColor,
+    pub repo_extra: ThemeColor,
+    pub repo_multilib: ThemeColor,
+    pub repo_aur: ThemeColor,
+    pub repo_thirdparty: ThemeColor,
+}
+
+pub const TOKYO_NIGHT: PaletteSpec = PaletteSpec {
+    id: "tokyo-night",
+    display_name: "Tokyo Night",
+    surface: ThemeColor::new(0x16, 0x16, 0x1e, 233),
+    bg: ThemeColor::new(0x1a, 0x1b, 0x26, 234),
+    surface_alt: ThemeColor::new(0x29, 0x2e, 0x42, 236),
+    selection_bg: ThemeColor::new(0x29, 0x2e, 0x42, 236),
+    selection_fg: ThemeColor::new(0xc0, 0xca, 0xf5, 189),
+    text: ThemeColor::new(0xc0, 0xca, 0xf5, 189),
+    text_muted: ThemeColor::new(0x7b, 0x81, 0xa7, 103),
+    accent: ThemeColor::new(0x7a, 0xa2, 0xf7, 111),
+    accent_alt: ThemeColor::new(0xbb, 0x9a, 0xf7, 141),
+    success: ThemeColor::new(0x73, 0xda, 0xca, 80),
+    warning: ThemeColor::new(0xe0, 0xaf, 0x68, 179),
+    danger: ThemeColor::new(0xf7, 0x76, 0x8e, 204),
+    info: ThemeColor::new(0x7d, 0xcf, 0xff, 117),
+    border: ThemeColor::new(0x3b, 0x42, 0x61, 238),
+    border_ui: ThemeColor::new(0x5a, 0x65, 0x94, 242),
+    border_focus: ThemeColor::new(0x7a, 0xa2, 0xf7, 111),
+    repo_core: ThemeColor::new(0x7a, 0xa2, 0xf7, 111),
+    repo_extra: ThemeColor::new(0x9e, 0xce, 0x6a, 150),
+    repo_multilib: ThemeColor::new(0xff, 0x9e, 0x64, 216),
+    repo_aur: ThemeColor::new(0xbb, 0x9a, 0xf7, 141),
+    repo_thirdparty: ThemeColor::new(0x7d, 0xcf, 0xff, 117),
+};
+
+pub const CATPPUCCIN_MOCHA: PaletteSpec = PaletteSpec {
+    id: "catppuccin-mocha",
+    display_name: "Catppuccin Mocha",
+    surface: ThemeColor::new(0x18, 0x18, 0x25, 234),
+    bg: ThemeColor::new(0x1e, 0x1e, 0x2e, 235),
+    surface_alt: ThemeColor::new(0x31, 0x32, 0x44, 237),
+    selection_bg: ThemeColor::new(0x31, 0x32, 0x44, 237),
+    selection_fg: ThemeColor::new(0xcd, 0xd6, 0xf4, 189),
+    text: ThemeColor::new(0xcd, 0xd6, 0xf4, 189),
+    text_muted: ThemeColor::new(0x93, 0x99, 0xb2, 146),
+    accent: ThemeColor::new(0x89, 0xb4, 0xfa, 111),
+    accent_alt: ThemeColor::new(0xcb, 0xa6, 0xf7, 183),
+    success: ThemeColor::new(0x94, 0xe2, 0xd5, 116),
+    warning: ThemeColor::new(0xf9, 0xe2, 0xaf, 222),
+    danger: ThemeColor::new(0xf3, 0x8b, 0xa8, 211),
+    info: ThemeColor::new(0x89, 0xb4, 0xfa, 111),
+    border: ThemeColor::new(0x45, 0x47, 0x5a, 238),
+    border_ui: ThemeColor::new(0x6c, 0x70, 0x86, 243),
+    border_focus: ThemeColor::new(0xb4, 0xbe, 0xfe, 147),
+    repo_core: ThemeColor::new(0x89, 0xb4, 0xfa, 111),
+    repo_extra: ThemeColor::new(0xa6, 0xe3, 0xa1, 114),
+    repo_multilib: ThemeColor::new(0xfa, 0xb3, 0x87, 216),
+    repo_aur: ThemeColor::new(0xcb, 0xa6, 0xf7, 183),
+    repo_thirdparty: ThemeColor::new(0x89, 0xdc, 0xeb, 116),
+};
+
+pub const GRUVBOX_DARK: PaletteSpec = PaletteSpec {
+    id: "gruvbox-dark",
+    display_name: "Gruvbox Dark",
+    surface: ThemeColor::new(0x1d, 0x20, 0x21, 234),
+    bg: ThemeColor::new(0x28, 0x28, 0x28, 235),
+    surface_alt: ThemeColor::new(0x3c, 0x38, 0x36, 237),
+    selection_bg: ThemeColor::new(0x3c, 0x38, 0x36, 237),
+    selection_fg: ThemeColor::new(0xfb, 0xf1, 0xc7, 230),
+    text: ThemeColor::new(0xeb, 0xdb, 0xb2, 187),
+    text_muted: ThemeColor::new(0xa8, 0x99, 0x84, 137),
+    accent: ThemeColor::new(0x88, 0xa9, 0x9c, 109),
+    accent_alt: ThemeColor::new(0xd5, 0x8d, 0xa1, 181),
+    success: ThemeColor::new(0xb8, 0xbb, 0x26, 142),
+    warning: ThemeColor::new(0xfa, 0xbd, 0x2f, 214),
+    danger: ThemeColor::new(0xfc, 0x7b, 0x6b, 209),
+    info: ThemeColor::new(0x8e, 0xc0, 0x7c, 107),
+    border: ThemeColor::new(0x50, 0x49, 0x45, 239),
+    border_ui: ThemeColor::new(0x92, 0x83, 0x74, 244),
+    border_focus: ThemeColor::new(0xfa, 0xbd, 0x2f, 214),
+    repo_core: ThemeColor::new(0x88, 0xa9, 0x9c, 109),
+    repo_extra: ThemeColor::new(0xb8, 0xbb, 0x26, 142),
+    repo_multilib: ThemeColor::new(0xfe, 0x80, 0x19, 208),
+    repo_aur: ThemeColor::new(0xd5, 0x8d, 0xa1, 181),
+    repo_thirdparty: ThemeColor::new(0x8e, 0xc0, 0x7c, 107),
+};
+
+pub const NORD: PaletteSpec = PaletteSpec {
+    id: "nord",
+    display_name: "Nord",
+    surface: ThemeColor::new(0x3b, 0x42, 0x52, 238),
+    bg: ThemeColor::new(0x2e, 0x34, 0x40, 236),
+    surface_alt: ThemeColor::new(0x43, 0x4c, 0x5e, 239),
+    selection_bg: ThemeColor::new(0x43, 0x4c, 0x5e, 239),
+    selection_fg: ThemeColor::new(0xec, 0xef, 0xf4, 255),
+    text: ThemeColor::new(0xd8, 0xde, 0xe9, 253),
+    text_muted: ThemeColor::new(0xa5, 0xae, 0xbe, 146),
+    accent: ThemeColor::new(0x8f, 0xc4, 0xd3, 152),
+    accent_alt: ThemeColor::new(0xcd, 0xb4, 0xc8, 183),
+    success: ThemeColor::new(0xab, 0xc3, 0x95, 151),
+    warning: ThemeColor::new(0xeb, 0xcb, 0x8b, 222),
+    danger: ThemeColor::new(0xdf, 0xb0, 0xb4, 217),
+    info: ThemeColor::new(0xa7, 0xbe, 0xd4, 153),
+    border: ThemeColor::new(0x4c, 0x56, 0x6a, 240),
+    border_ui: ThemeColor::new(0x81, 0x8d, 0xa4, 109),
+    border_focus: ThemeColor::new(0x88, 0xc0, 0xd0, 116),
+    repo_core: ThemeColor::new(0xa7, 0xbe, 0xd4, 153),
+    repo_extra: ThemeColor::new(0xab, 0xc3, 0x95, 151),
+    repo_multilib: ThemeColor::new(0xe0, 0xb1, 0xa1, 216),
+    repo_aur: ThemeColor::new(0xcd, 0xb4, 0xc8, 183),
+    repo_thirdparty: ThemeColor::new(0x9a, 0xc3, 0xc2, 152),
+};
+
+pub const ROSE_PINE: PaletteSpec = PaletteSpec {
+    id: "rose-pine",
+    display_name: "Rosé Pine",
+    surface: ThemeColor::new(0x1f, 0x1d, 0x2e, 235),
+    bg: ThemeColor::new(0x19, 0x17, 0x24, 234),
+    surface_alt: ThemeColor::new(0x26, 0x23, 0x3a, 236),
+    selection_bg: ThemeColor::new(0x26, 0x23, 0x3a, 236),
+    selection_fg: ThemeColor::new(0xe0, 0xde, 0xf4, 189),
+    text: ThemeColor::new(0xe0, 0xde, 0xf4, 189),
+    text_muted: ThemeColor::new(0x90, 0x8c, 0xaa, 146),
+    accent: ThemeColor::new(0xc4, 0xa7, 0xe7, 183),
+    accent_alt: ThemeColor::new(0xeb, 0xbc, 0xba, 181),
+    success: ThemeColor::new(0x9c, 0xcf, 0xd8, 152),
+    warning: ThemeColor::new(0xf6, 0xc1, 0x77, 222),
+    danger: ThemeColor::new(0xeb, 0x6f, 0x92, 204),
+    info: ThemeColor::new(0x3f, 0x96, 0xb8, 74),
+    border: ThemeColor::new(0x6e, 0x6a, 0x86, 60),
+    border_ui: ThemeColor::new(0x6e, 0x6a, 0x86, 243),
+    border_focus: ThemeColor::new(0xc4, 0xa7, 0xe7, 183),
+    repo_core: ThemeColor::new(0x3f, 0x96, 0xb8, 74),
+    repo_extra: ThemeColor::new(0x9c, 0xcf, 0xd8, 152),
+    repo_multilib: ThemeColor::new(0xf6, 0xc1, 0x77, 222),
+    repo_aur: ThemeColor::new(0xc4, 0xa7, 0xe7, 183),
+    repo_thirdparty: ThemeColor::new(0xeb, 0xbc, 0xba, 181),
+};
+
+pub const KANAGAWA_WAVE: PaletteSpec = PaletteSpec {
+    id: "kanagawa-wave",
+    display_name: "Kanagawa Wave",
+    surface: ThemeColor::new(0x18, 0x18, 0x20, 234),
+    bg: ThemeColor::new(0x1f, 0x1f, 0x28, 235),
+    surface_alt: ThemeColor::new(0x2a, 0x2a, 0x37, 236),
+    selection_bg: ThemeColor::new(0x22, 0x32, 0x49, 237),
+    selection_fg: ThemeColor::new(0xdc, 0xd7, 0xba, 187),
+    text: ThemeColor::new(0xdc, 0xd7, 0xba, 187),
+    text_muted: ThemeColor::new(0x7d, 0x89, 0x89, 246),
+    accent: ThemeColor::new(0x7e, 0x9c, 0xd8, 110),
+    accent_alt: ThemeColor::new(0xa3, 0x90, 0xc1, 183),
+    success: ThemeColor::new(0x98, 0xbb, 0x6c, 107),
+    warning: ThemeColor::new(0xff, 0x9e, 0x3b, 215),
+    danger: ThemeColor::new(0xff, 0x65, 0x69, 209),
+    info: ThemeColor::new(0x7f, 0xb4, 0xca, 74),
+    border: ThemeColor::new(0x54, 0x54, 0x6d, 59),
+    border_ui: ThemeColor::new(0x67, 0x67, 0x85, 243),
+    border_focus: ThemeColor::new(0x7e, 0x9c, 0xd8, 110),
+    repo_core: ThemeColor::new(0x7e, 0x9c, 0xd8, 110),
+    repo_extra: ThemeColor::new(0x98, 0xbb, 0x6c, 107),
+    repo_multilib: ThemeColor::new(0xff, 0xa0, 0x66, 216),
+    repo_aur: ThemeColor::new(0xa3, 0x90, 0xc1, 183),
+    repo_thirdparty: ThemeColor::new(0x7f, 0xb4, 0xca, 74),
+};
+
+pub const BUILTIN_THEMES: [&str; 7] = [
+    "tokyo-night",
+    "catppuccin-mocha",
+    "gruvbox-dark",
+    "nord",
+    "rose-pine",
+    "kanagawa-wave",
+    "terminal",
+];
+
+/// Resolved runtime theme ready for zero-allocation widget styling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTheme {
+    pub id: String,
+    pub display_name: String,
+    pub depth: ColorDepth,
+    pub monochrome: bool,
+    pub bg: Color,
+    pub surface: Color,
+    pub surface_alt: Color,
+    pub selection_bg: Color,
+    pub selection_fg: Color,
+    pub selection_modifiers: Modifier,
+    pub text: Color,
+    pub text_muted: Color,
+    pub accent: Color,
+    pub accent_alt: Color,
+    pub success: Color,
+    pub warning: Color,
+    pub danger: Color,
+    pub info: Color,
+    pub border: Color,
+    pub border_ui: Color,
+    pub border_focus: Color,
+    pub focus_modifiers: Modifier,
+    pub repo_core: Color,
+    pub repo_extra: Color,
+    pub repo_multilib: Color,
+    pub repo_aur: Color,
+    pub repo_thirdparty: Color,
+}
+
+impl ResolvedTheme {
+    #[must_use]
+    pub fn from_palette(palette: &PaletteSpec, depth: ColorDepth) -> Self {
+        match depth {
+            ColorDepth::Monochrome => Self::monochrome(),
+            ColorDepth::Ansi16 => Self::ansi_terminal(),
+            ColorDepth::Truecolor | ColorDepth::Xterm256 => Self {
+                id: palette.id.to_owned(),
+                display_name: palette.display_name.to_owned(),
+                depth,
+                monochrome: false,
+                bg: palette.bg.to_color(depth),
+                surface: palette.surface.to_color(depth),
+                surface_alt: palette.surface_alt.to_color(depth),
+                selection_bg: palette.selection_bg.to_color(depth),
+                selection_fg: palette.selection_fg.to_color(depth),
+                selection_modifiers: Modifier::BOLD,
+                text: palette.text.to_color(depth),
+                text_muted: palette.text_muted.to_color(depth),
+                accent: palette.accent.to_color(depth),
+                accent_alt: palette.accent_alt.to_color(depth),
+                success: palette.success.to_color(depth),
+                warning: palette.warning.to_color(depth),
+                danger: palette.danger.to_color(depth),
+                info: palette.info.to_color(depth),
+                border: palette.border.to_color(depth),
+                border_ui: palette.border_ui.to_color(depth),
+                border_focus: palette.border_focus.to_color(depth),
+                focus_modifiers: Modifier::empty(),
+                repo_core: palette.repo_core.to_color(depth),
+                repo_extra: palette.repo_extra.to_color(depth),
+                repo_multilib: palette.repo_multilib.to_color(depth),
+                repo_aur: palette.repo_aur.to_color(depth),
+                repo_thirdparty: palette.repo_thirdparty.to_color(depth),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn ansi_terminal() -> Self {
+        Self {
+            id: "terminal".to_owned(),
+            display_name: "Terminal (ANSI-16)".to_owned(),
+            depth: ColorDepth::Ansi16,
+            monochrome: false,
+            bg: Color::Reset,
+            surface: Color::Reset,
+            surface_alt: Color::Reset,
+            selection_bg: Color::Reset,
+            selection_fg: Color::Reset,
+            selection_modifiers: Modifier::REVERSED | Modifier::BOLD,
+            text: Color::Reset,
+            text_muted: Color::DarkGray,
+            accent: Color::Blue,
+            accent_alt: Color::Magenta,
+            success: Color::Green,
+            warning: Color::Yellow,
+            danger: Color::Red,
+            info: Color::Cyan,
+            border: Color::DarkGray,
+            border_ui: Color::Gray,
+            border_focus: Color::Blue,
+            focus_modifiers: Modifier::BOLD,
+            repo_core: Color::Blue,
+            repo_extra: Color::Green,
+            repo_multilib: Color::Yellow,
+            repo_aur: Color::Magenta,
+            repo_thirdparty: Color::Cyan,
+        }
+    }
+
+    #[must_use]
+    pub fn monochrome() -> Self {
+        Self {
+            id: "monochrome".to_owned(),
+            display_name: "Monochrome (NO_COLOR)".to_owned(),
+            depth: ColorDepth::Monochrome,
+            monochrome: true,
+            bg: Color::Reset,
+            surface: Color::Reset,
+            surface_alt: Color::Reset,
+            selection_bg: Color::Reset,
+            selection_fg: Color::Reset,
+            selection_modifiers: Modifier::REVERSED | Modifier::BOLD,
+            text: Color::Reset,
+            text_muted: Color::Reset,
+            accent: Color::Reset,
+            accent_alt: Color::Reset,
+            success: Color::Reset,
+            warning: Color::Reset,
+            danger: Color::Reset,
+            info: Color::Reset,
+            border: Color::Reset,
+            border_ui: Color::Reset,
+            border_focus: Color::Reset,
+            focus_modifiers: Modifier::BOLD,
+            repo_core: Color::Reset,
+            repo_extra: Color::Reset,
+            repo_multilib: Color::Reset,
+            repo_aur: Color::Reset,
+            repo_thirdparty: Color::Reset,
+        }
+    }
+
+    #[must_use]
+    pub fn bg_style(&self) -> Style {
+        Style::default().fg(self.text).bg(self.bg)
+    }
+
+    #[must_use]
+    pub fn surface_style(&self) -> Style {
+        Style::default().fg(self.text).bg(self.surface)
+    }
+
+    #[must_use]
+    pub fn muted_style(&self) -> Style {
+        if self.monochrome {
+            Style::default().fg(self.text).add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(self.text_muted)
+        }
+    }
+
+    #[must_use]
+    pub fn border_style(&self, focused: bool) -> Style {
+        if focused {
+            Style::default()
+                .fg(self.border_focus)
+                .add_modifier(self.focus_modifiers)
+        } else {
+            Style::default().fg(self.border_ui)
+        }
+    }
+
+    #[must_use]
+    pub fn tab_style(&self, active: bool) -> Style {
+        if active {
+            if self.monochrome || self.depth == ColorDepth::Ansi16 {
+                Style::default()
+                    .fg(self.accent)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(self.surface)
+                    .bg(self.accent)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            self.muted_style()
+        }
+    }
+
+    #[must_use]
+    pub fn selection_style(&self) -> Style {
+        Style::default()
+            .fg(self.selection_fg)
+            .bg(self.selection_bg)
+            .add_modifier(self.selection_modifiers)
+    }
+}
+
+/// Resolves a `ThemeId` + detected `ColorDepth` into a `ResolvedTheme`.
+#[must_use]
+pub fn resolve_theme(id: &ThemeId, depth: ColorDepth) -> ResolvedTheme {
+    if depth == ColorDepth::Monochrome {
+        return ResolvedTheme::monochrome();
+    }
+    match id {
+        ThemeId::Terminal => ResolvedTheme::ansi_terminal(),
+        ThemeId::TokyoNight => ResolvedTheme::from_palette(&TOKYO_NIGHT, depth),
+        ThemeId::CatppuccinMocha => ResolvedTheme::from_palette(&CATPPUCCIN_MOCHA, depth),
+        ThemeId::GruvboxDark => ResolvedTheme::from_palette(&GRUVBOX_DARK, depth),
+        ThemeId::Nord => ResolvedTheme::from_palette(&NORD, depth),
+        ThemeId::RosePine => ResolvedTheme::from_palette(&ROSE_PINE, depth),
+        ThemeId::KanagawaWave => ResolvedTheme::from_palette(&KANAGAWA_WAVE, depth),
+        ThemeId::Custom(name) => match name.as_str() {
+            "tokyo-night" => ResolvedTheme::from_palette(&TOKYO_NIGHT, depth),
+            "catppuccin-mocha" => ResolvedTheme::from_palette(&CATPPUCCIN_MOCHA, depth),
+            "gruvbox-dark" => ResolvedTheme::from_palette(&GRUVBOX_DARK, depth),
+            "nord" => ResolvedTheme::from_palette(&NORD, depth),
+            "rose-pine" => ResolvedTheme::from_palette(&ROSE_PINE, depth),
+            "kanagawa-wave" => ResolvedTheme::from_palette(&KANAGAWA_WAVE, depth),
+            "terminal" => ResolvedTheme::ansi_terminal(),
+            _ => ResolvedTheme::from_palette(&TOKYO_NIGHT, depth),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn srgb_channel(c: u8) -> f64 {
+        let v = f64::from(c) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn rel_luminance(rgb: (u8, u8, u8)) -> f64 {
+        0.2126 * srgb_channel(rgb.0) + 0.7152 * srgb_channel(rgb.1) + 0.0722 * srgb_channel(rgb.2)
+    }
+
+    fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+        let la = rel_luminance(a);
+        let lb = rel_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn xterm256_rgb(idx: u8) -> (u8, u8, u8) {
+        assert!(
+            idx >= 16,
+            "xterm-256 pinned colors must not rely on ANSI 0..15"
+        );
+        if idx < 232 {
+            let n = idx - 16;
+            let r = n / 36;
+            let g = (n % 36) / 6;
+            let b = n % 6;
+            let conv = |c: u8| if c == 0 { 0 } else { c * 40 + 55 };
+            (conv(r), conv(g), conv(b))
+        } else {
+            let v = 8 + 10 * (idx - 232);
+            (v, v, v)
+        }
+    }
+
+    const ALL_TRUECOLOR_PALETTES: [PaletteSpec; 6] = [
+        TOKYO_NIGHT,
+        CATPPUCCIN_MOCHA,
+        GRUVBOX_DARK,
+        NORD,
+        ROSE_PINE,
+        KANAGAWA_WAVE,
+    ];
+
+    #[test]
+    fn rt29_all_palettes_meet_wcag_aa_and_safe_xterm256_pinning() {
+        for p in ALL_TRUECOLOR_PALETTES {
+            // Check surface vs bg collision in 256-color mode
+            assert_ne!(
+                p.surface.x256, p.bg.x256,
+                "{}: surface and bg collide on x256 {}",
+                p.id, p.bg.x256
+            );
+            assert_ne!(
+                p.bg.x256, p.surface_alt.x256,
+                "{}: bg and surface_alt collide on x256 {}",
+                p.id, p.bg.x256
+            );
+            assert_ne!(
+                p.danger.x256, 196,
+                "{}: danger must not snap to glaring x256 196",
+                p.id
+            );
+
+            // Text / status / badge foreground roles >= 4.5:1 against bg, surface, and selection_bg
+            let strict_fg = [
+                ("text", p.text),
+                ("accent", p.accent),
+                ("accent_alt", p.accent_alt),
+                ("success", p.success),
+                ("warning", p.warning),
+                ("danger", p.danger),
+                ("info", p.info),
+                ("selection_fg", p.selection_fg),
+                ("repo_core", p.repo_core),
+                ("repo_extra", p.repo_extra),
+                ("repo_multilib", p.repo_multilib),
+                ("repo_aur", p.repo_aur),
+                ("repo_thirdparty", p.repo_thirdparty),
+            ];
+            for (role, fg) in strict_fg {
+                for (bg_name, bg) in [
+                    ("bg", p.bg),
+                    ("surface", p.surface),
+                    ("selection_bg", p.selection_bg),
+                ] {
+                    let ratio = contrast_ratio(fg.rgb, bg.rgb);
+                    assert!(
+                        ratio >= 4.5,
+                        "{}: {role} on {bg_name} truecolor contrast {ratio:.2} < 4.5",
+                        p.id
+                    );
+
+                    let ratio_256 = contrast_ratio(xterm256_rgb(fg.x256), xterm256_rgb(bg.x256));
+                    assert!(
+                        ratio_256 >= 4.5,
+                        "{}: {role} on {bg_name} xterm-256 ({} on {}) contrast {ratio_256:.2} < 4.5",
+                        p.id,
+                        fg.x256,
+                        bg.x256
+                    );
+                }
+            }
+
+            // Muted text >= 4.5:1 on bg and surface
+            for (bg_name, bg) in [("bg", p.bg), ("surface", p.surface)] {
+                let ratio = contrast_ratio(p.text_muted.rgb, bg.rgb);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: text_muted on {bg_name} truecolor contrast {ratio:.2} < 4.5",
+                    p.id
+                );
+            }
+
+            // Interactive UI boundaries >= 3.0:1 on bg and surface
+            for (role, border) in [("border_ui", p.border_ui), ("border_focus", p.border_focus)] {
+                for (bg_name, bg) in [("bg", p.bg), ("surface", p.surface)] {
+                    let ratio = contrast_ratio(border.rgb, bg.rgb);
+                    assert!(
+                        ratio >= 3.0,
+                        "{}: {role} on {bg_name} truecolor contrast {ratio:.2} < 3.0",
+                        p.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rt29_color_precedence_and_no_color_monochrome() {
+        let env_no_color = ColorEnv {
+            no_color: Some("1".into()),
+            colorterm: Some("truecolor".into()),
+            term: Some("xterm-256color".into()),
+            ..Default::default()
+        };
+        assert_eq!(detect_color_depth(&env_no_color), ColorDepth::Monochrome);
+
+        let theme = resolve_theme(&ThemeId::TokyoNight, ColorDepth::Monochrome);
+        assert!(theme.monochrome);
+        assert_eq!(theme.bg, Color::Reset);
+        assert_eq!(theme.text, Color::Reset);
+        assert!(theme.selection_modifiers.contains(Modifier::REVERSED));
+
+        let env_empty_no_color = ColorEnv {
+            no_color: Some(String::new()),
+            colorterm: Some("truecolor".into()),
+            term: Some("xterm-256color".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_color_depth(&env_empty_no_color),
+            ColorDepth::Truecolor
+        );
+
+        let env_cli_override = ColorEnv {
+            cli_color: ColorMode::Always,
+            no_color: Some("1".into()),
+            colorterm: Some("truecolor".into()),
+            term: Some("xterm-256color".into()),
+            ..Default::default()
+        };
+        assert_eq!(detect_color_depth(&env_cli_override), ColorDepth::Truecolor);
+    }
+
+    #[test]
+    fn icon_auto_detect_never_guesses_nerd_font() {
+        assert_eq!(
+            detect_icon_mode(
+                IconMode::Auto,
+                Some("xterm-256color"),
+                Some("en_US.UTF-8"),
+                None
+            )
+            .kind,
+            IconMode::Unicode
+        );
+        assert_eq!(
+            detect_icon_mode(IconMode::Auto, Some("linux"), Some("en_US.UTF-8"), None).kind,
+            IconMode::Ascii
+        );
+        assert_eq!(
+            detect_icon_mode(IconMode::Auto, Some("xterm"), Some("C"), None).kind,
+            IconMode::Ascii
+        );
+        assert_eq!(
+            detect_icon_mode(IconMode::Nerd, Some("linux"), None, None).kind,
+            IconMode::Nerd
+        );
+    }
+}

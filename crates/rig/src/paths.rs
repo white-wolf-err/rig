@@ -1,0 +1,44 @@
+use std::fs;
+use std::path::PathBuf;
+
+use xdg::BaseDirectories;
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub config_file: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
+    pub lock_file: Option<PathBuf>,
+}
+
+#[must_use]
+pub fn resolve_app_paths(explicit_config: Option<PathBuf>) -> AppPaths {
+    let xdg = BaseDirectories::with_prefix("rig");
+    let config_file = explicit_config.or_else(|| xdg.get_config_file("config.toml"));
+    let state_dir = xdg.get_state_home();
+    let lock_file = xdg
+        .get_runtime_file("rig.lock")
+        .ok()
+        .or_else(|| state_dir.as_ref().map(|d| d.join("rig.lock")));
+
+    AppPaths {
+        config_file,
+        state_dir,
+        lock_file,
+    }
+}
+
+#[must_use]
+pub fn detect_distro_id() -> String {
+    let Ok(raw) = fs::read_to_string("/etc/os-release") else {
+        return "linux".to_owned();
+    };
+    for line in raw.lines() {
+        if let Some(id) = line.strip_prefix("ID=") {
+            let trimmed = id.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    "linux".to_owned()
+}
