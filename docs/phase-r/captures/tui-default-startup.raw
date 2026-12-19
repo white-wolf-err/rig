@@ -1,0 +1,58 @@
+[?2026$p[?2027$p]10;?]4;1;?]4;2;?]4;3;?]4;4;?]4;6;?]11;?[>4m[?1049h[?25l[?5W[?2004h[>4;2m[>1u[?u[H[2J[34;1mrig[90;22m · [37mCachyOS[m[25X[1;39H[33m●[m [37mNET CHECKING[16X[1;69H[m  [33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⣻  Syncing[m
+[44m [30;1m1 Install[39;22m [m   [90m2 Remove[m    [90m3 Updates[m    [90m4 Repos[m
+
+[90m╭─[m [37mSearch [/][m [90m────────────────────────────╮[m [90m╭─[m [37mFilter [h/l][m [90m───────────────────────────────────────────────────────────╮[m
+[90m│[m [90m❯ type / to search packages...        [m  [90m│[m [90m│[m  [90mAll[m   [90mInstalled[m   [90mUpdates[m   [90mNot Installed[m  [46m [30;1mpacman[39;22m [m[21X				[90m│[m
+[90m╰─────────────────────────────────────────╯[m [90m╰──────────────────────────────────────────────────────────────────────────╯[m
+[34;1m╭─[m [34;1mPackages[m [34;1m────────────────────────────────────────────────[m [90m0/0[m [34;1m─╮[m [90m╭─[m [37mPackage Info[m [90m───────────────────────────────────╮[m
+[34;1m│[m [36m  ⣻  Loading pacman catalog...[m[34X[8;67H[34;1m│[m [90m│[m [90mSelect a package to inspect details.[m             [90m│[m
+[34;1m│[m[65X[9;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[10;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[11;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[12;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[13;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[14;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[15;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[16;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[17;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[18;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[19;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[20;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[21;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[22;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[23;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[24;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[25;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[26;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[27;67H[34;1m│[m [90m│[m[50X[50C[90m│[m
+[34;1m│[m[65X[28;67H[34;1m│[m [90m╰──────────────────────────────────────────────────╯[m
+[34;1m│[m[65X[29;67H[34;1m│[m [90m╭─[m [37mSelected Packages[m [90m──────────────────────[m [90mempty[m [90m─╮[m
+[34;1m│[m[65X[30;67H[34;1m│[m [90m│[m [90mNo packages selected.[m[28X[28C[90m│[m
+[34;1m│[m[65X[31;67H[34;1m│[m [90m│[m [34;1m[Space][m [90mselect[m  [34;1m[U][m [90msys-update[m[19X				[90m│[m
+[34;1m╰─────────────────────────────────────────────────────────────────╯[m [90m╰──────────────────────────────────────────────────╯[m
+[90mQueue empty — Space to select · Tab to switch tabs · U for system update[m
+[34;1m[j/k][m [90mmove[m  [34;1m[/][m [90msearch[m  [34;1m[h/l][m [90mfilter[m  [34;1m[Space][m [90mselect[m  [34;1m[J/K][m [90mscroll info[m  [34;1m[Tab][m [90mtab[m  [34;1m[U][m [90msys-update[m  [34;1m[v][m [90mlayout[m  [34;1m[o][m [90mlog[?7l…[?7h[m[1;39H[32m●[m NET ONLINE[18X[1;111H[36m⢿[m[8;5H[36m⢿[m[1;39H[38;2;4;123;2m●[m[38;2;8;117;4m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⡿[m[8;5H[36m⡿[m[1;39H[38;2;12;112;6m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⣟[m[8;5H[36m⣟[m[1;39H[38;2;16;101;9m●[m[1;111H[36m⣯[m[8;5H[36m⣯[m[1;39H[38;2;18;96;10m●[m[38;2;19;91;11m●[m[1;111H[36m⣷[m[8;5H[36m⣷[m[1;39H[38;2;20;86;12m●[m[38;2;20;81;13m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⣾[m[8;5H[36m⣾[m[1;39H[38;2;21;76;13m●[m[1;111H[36m⣽[m[8;5H[36m⣽[m[1;111H[36m⣻[m[8;5H[36m⣻[m[1;39H[38;2;20;81;13m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⢿[m[8;5H[36m⢿[m[1;39H[38;2;20;86;12m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⡿[m[8;5H[36m⡿[m[1;39H[38;2;18;96;10m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⣟[m[5;47H[90m‹[m  [90mcachyos-core-v3[m   [90mcachyos[m   [90mcore[m   [90mextra[m   [90mmultilib[m   [90maur[m  [46m [30;1mpacman[39;22m [m[7;57H [90m1/24712[m
+[3G[90;1m   REPO       PACKAGE[20X[8;44HVERSION    SIZE    S[m [34m┃[m [34;1m│[m [90m│[m [34;1mextra/0ad[m[27X
+[3G[30;44;1m▸  [extra]    0ad[24X[9;44H0.28.0-5   18.0M    [m [90;2m│[m [34;1m│[m [90m│[m [90;2m────────────────────────────────────────────────[m
+[6G[35m[extra]   [m 0ad-data[19X[10;44H[37m0.28.0-1  [m [90m1.4G   [m   [90;2m│[m [34;1m│[m [90m│[m [90mDescription: [m Cross-platform, 3D and
+[6G[35m[cachyos-…[m 389-ds-base[16X[11;44H[37m3.4.2-1.1 [m [90m7.1M   [m   [90;2m│[m [34;1m│[m [90m│[m[15X[11;85Hhistorically-based real-time
+[6G[35m[extra]   [m 389-ds-base[16X[12;44H[37m3.4.2-1   [m [90m6.9M   [m   [90;2m│[m [34;1m│[m [90m│[m[15X[12;85Hstrategy game
+[6G[35m[extra]   [m 3cpio[22X[13;44H[37m0.14.0-2  [m [90m256K   [m   [90;2m│[m [34;1m│[m [90m│[m [90mVersion:     [m 0.28.0-5
+[6G[35m[cachyos-…[m 4ti2[23X[14;44H[37m1.6.16-1.1[m [90m1.1M   [m   [90;2m│[m [34;1m│[m [90m│[m [90mStatus:      [m Not installed
+[6G[35m[extra]   [m 4ti2[23X[15;44H[37m1.6.16-1  [m [90m944K   [m   [90;2m│[m [34;1m│[m [90m│[m [90mRepository:  [m [35mextra[m
+[6G[35m[cachyos-…[m 6tunnel[20X[16;44H[37m0.14-1.1  [m [90m12K    [m   [90;2m│[m [34;1m│[m [90m│[m [90mSize:        [m DL 18.02 MiB  [90m·[m  Inst 52.97 MiB
+[6G[35m[extra]   [m 6tunnel[20X[17;44H[37m0.14-1    [m [90m12K    [m   [90;2m│[m
+[6G[35m[cachyos-…[m 7zip[23X[18;44H[37m26.06-1.1 [m [90m2.0M   [m [32;1m●[m [90;2m│[m [34;1m│[m [90m│[m [36mLoading full package details...[m
+[6G[35m[extra]   [m 7zip[23X[19;44H[37m26.06-1   [m [90m2.0M   [m [32;1m●[m [90;2m│[m
+[6G[35m[cachyos-…[m 9base[22X[20;44H[37m6-9.1     [m [90m837K   [m   [90;2m│[m
+[6G[35m[extra]   [m 9base[22X[21;44H[37m6-9       [m [90m729K   [m   [90;2m│[m
+[6G[35m[cachyos-…[m a2jmidid[19X[22;44H[37m9-6.1     [m [90m32K    [m   [90;2m│[m
+[6G[35m[extra]   [m a2jmidid[19X[23;44H[37m9-6       [m [90m31K    [m   [90;2m│[m
+[6G[35m[extra]   [m a2ps[23X[24;44H[37m4.15.8-1  [m [90m686K   [m   [90;2m│[m
+[6G[35m[cachyos-…[m a52dec[21X[25;44H[37m0.8.0-3.1 [m [90m50K    [m [32;1m●[m [90;2m│[m
+[6G[35m[extra]   [m a52dec[21X[26;44H[37m0.8.0-3   [m [90m47K    [m [32;1m●[m [90;2m│[m
+[6G[35m[cachyos-…[m aalib[22X[27;44H[37m1.4rc5-19…[m [90m139K   [m [32;1m●[m [90;2m│[m
+[6G[35m[extra]   [m aalib[22X[28;44H[37m1.4rc5-19 [m [90m135K   [m [32;1m●[m [90;2m│[m
+[6G[35m[cachyos-…[m aarch64-linux-gnu-binutils [37m2.47-1.1  [m [90m3.2M   [m   [90;2m│[m
+[6G[35m[extra]   [m aarch64-linux-gnu-binutils [37m2.47-1    [m [90m2.8M   [m   [90;2m│[m
+[6G[35m[cachyos-…[m aarch64-linux-gnu-gcc      [37m16.2.0-1.1[m [90m98.8M  [m   [90;2m│[m[1;39H[38;2;14;107;8m●[m[1;111H[36m⣯[m[1;39H[38;2;12;112;6m●[m[38;2;8;117;4m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⣷[m[1;39H[38;2;4;123;2m●[m[1;111H[36m⣾[m[1;39H[32m●[m[1;111H[36m⣽[m[15;75H[90m / Arch: [m [35mextra[m [90m·[m x86_64[17;71H[90mLicense:     [m GPL-2.0-or-later[18;71H[90mURL:         [m [36mhttp://play0ad.com/[m[19;71H[90mPackager:    [m [37mSven-Hendrik Haase[m[20;85H[37m<svenstaro@archlinux.org>[m[21;71H[90mBuild Date:  [m [90mSun Dec 13 12:39:58 2026[m[22;71H[90mSignature:   [m [90m39E4B877E62EB915[m[23;71H[90mSHA-256:     [m [90mbf3277fc5224…6d72091d4d[m[24;71H[90mDepends (23):[m 0ad-data=0.28.0, binutils, boost-[25;85Hlibs, curl, enet, libogg, libpng,[26;85Hlibvorbis, libxml2, openal, sdl2,[27;71H[90m↓ +4 more line(s) · J/K to scroll[m[1;111H[36m⣻[m[1;39H[38;2;4;123;2m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⢿[m[1;39H[38;2;8;117;4m●[m[38;2;12;112;6m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⡿[m[1;39H[38;2;14;107;8m●[m NET ONLINE[20X[1;71H[33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⣟[m[1;39H[38;2;18;96;10m●[m[1;111H[36m⣯[m[1;39H [31;2m●[m [31;2mNET ONLINE[18X[m[1;111H[36m⣷[m[1;39H[38;2;20;81;13m●[m [37;2mLATENCY 33MS[16X[1;69H[m [1;111H[36m⣾[m[1;39H[38;2;21;76;13m●[m [37mLATENCY 33MS[16X[m[1;38H[31;2m●[m [31;2mLATENCY 33MS[16X[1;68H[m   [33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⣽[m[1;38H [38;2;21;76;13m●[m [37mLATENCY 33MS[16X[m[1;111H[36m⣻[m[1;39H[38;2;20;81;13m●[m[1;111H[36m⢿[m[1;39H[38;2;20;86;12m●[m[38;2;19;91;11m●[m [37mLATENCY 33MS[16X[1;69H[m  [33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⡿[m[1;39H[38;2;18;96;10m●[m[38;2;16;101;9m●[m [37mLATENCY 33MS[16X[1;69H[m  [33;1m[DRY-RUN][m  [36m[modern][m  [90m[Non-Interactive][m  [36m⣟[m
