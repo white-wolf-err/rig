@@ -10,10 +10,14 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+compact_str.workspace = true
 rig-core.workspace = true
+rig-exec.workspace = true
 rkyv.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true

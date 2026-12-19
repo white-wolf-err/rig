@@ -1718,10 +1718,13 @@ name = "rig-backends"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "compact_str",
  "rig-core",
+ "rig-exec",
  "rkyv",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-util",
 ]
 

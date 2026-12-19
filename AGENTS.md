@@ -69,4 +69,5 @@ cargo deny check
 - **Phase R:** Complete (`docs/phase-r/`).
 - **M0 (Skeleton):** Workspace scaffold, `rig-core` foundational types/parsers, `rig-exec` instance `flock`, `rig-backends` `rkyv` header/validation, `rig-tui` theme system + 3-tab responsive shell + single-source keymap/help, `rig` CLI + 60 fps zero-idle-timer loop + panic hook, CI gates.
 - **M1 (Exec engine):** Single PTY+VT engine (`avt` + `pty-process` behind `TerminalEmulator`), coalesced `watch` snapshot publishing, `TermPaneWidget`, sub-cell progress bars, `/proc` & `fcntl(F_GETLK)` lock detection, Unix-socket `SUDO_ASKPASS` (`SecretString`, `doas` PTY fallback), real `pacman -Si bash` fixture replay, and release overhead verification (`<= 5%`).
-- **M2–M6:** Pending subsequent milestones (pacman, AUR, apt, dnf, Remove/Updates polish).
+- **M2 (Arch backend — in progress):** `QueryContext` per-sync single-invocation deduplication and `ArchBackend` (`pacman`/`expac`/`pacman-conf`/`checkupdates`/`pacman -Qu`, `-Sp`/`-Rp` dry-run plans, `--color never`, no `-Sy <pkg>`, `pacman -Si`/`-Qi` detail parser, `/proc` lock checks) implemented in `rig-backends`; remaining M2 items: `nucleo` `SearchEngine`, TUI catalog/detail/tx wiring, Arch live install/remove PTY fixtures, CLI search/install/info wiring.
+- **M3–M6:** Pending subsequent milestones (AUR, apt, dnf, Remove/Updates polish).

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -6,6 +6,7 @@ use rig_core::{
     BackendId, ByteSize, LockStatus, Package, PkgDetail, PkgKey, ProgressState, ValidationStatus,
 };
 use thiserror::Error;
+use tokio::sync::{Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -22,9 +23,49 @@ pub struct BackendDetection {
     pub version: Option<String>,
 }
 
+/// Captured output of a non-interactive metadata query cached within [`QueryContext`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedCommandOutput {
+    pub exit_code: i32,
+    pub stdout: Arc<String>,
+    pub stderr: Arc<String>,
+}
+
 /// Scoped per-sync cache sharing subprocess outputs across sibling backends (e.g. Arch + AUR).
+/// Ensures each expensive query executes at most once per sync cycle (`RT-20`).
 #[derive(Debug, Default)]
-pub struct QueryContext;
+pub struct QueryContext {
+    entries: Mutex<HashMap<Vec<String>, Arc<OnceCell<CachedCommandOutput>>>>,
+}
+
+impl QueryContext {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a cached command result for `key` or invokes `run` once even under concurrency.
+    pub async fn get_or_run<F, Fut>(
+        &self,
+        key: Vec<String>,
+        run: F,
+    ) -> Result<CachedCommandOutput, BackendError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<CachedCommandOutput, BackendError>>,
+    {
+        let cell = {
+            let mut guard = self.entries.lock().await;
+            Arc::clone(
+                guard
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(OnceCell::new())),
+            )
+        };
+        let value = cell.get_or_try_init(run).await?;
+        Ok(value.clone())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendSnapshot {
