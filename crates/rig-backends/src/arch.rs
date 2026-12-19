@@ -230,22 +230,6 @@ impl ArchBackend {
         ctx: &QueryContext,
         cancel: &CancellationToken,
     ) -> Result<BTreeMap<String, CompactString>, BackendError> {
-        if let Some(checkupdates) = &self.cfg.checkupdates_bin {
-            let args = vec!["--nocolor".to_string()];
-            if let Ok(out) = self
-                .run_cached(ctx, checkupdates, &args, &[0, 1, 2], cancel)
-                .await
-            {
-                if out.exit_code == 0 {
-                    return Ok(parse_updates_lines(&out.stdout));
-                }
-                if out.exit_code == 2 {
-                    return Ok(BTreeMap::new());
-                }
-                // `checkupdates` exit 1 means sync/network check failed; fall through cleanly to `pacman -Qu`.
-            }
-        }
-
         let args = vec![
             "--color".to_string(),
             "never".to_string(),
@@ -265,6 +249,30 @@ impl ArchBackend {
             )));
         }
         Ok(parse_updates_lines(&out.stdout))
+    }
+
+    /// Runs `checkupdates --nocolor` safely without touching `/var/lib/pacman/sync`,
+    /// falling back cleanly to `pacman -Qu` when absent or offline.
+    pub async fn query_remote_updates(
+        &self,
+        ctx: &QueryContext,
+        cancel: &CancellationToken,
+    ) -> Result<BTreeMap<String, CompactString>, BackendError> {
+        if let Some(checkupdates) = &self.cfg.checkupdates_bin {
+            let args = vec!["--nocolor".to_string()];
+            if let Ok(out) = self
+                .run_cached(ctx, checkupdates, &args, &[0, 1, 2], cancel)
+                .await
+            {
+                if out.exit_code == 0 {
+                    return Ok(parse_updates_lines(&out.stdout));
+                }
+                if out.exit_code == 2 {
+                    return Ok(BTreeMap::new());
+                }
+            }
+        }
+        self.query_updates_map(ctx, cancel).await
     }
 }
 
@@ -1088,24 +1096,33 @@ mod tests {
     }
 
     #[test]
-    fn parses_real_recorded_pacman_si_bash_fixture() {
+    fn parses_real_recorded_pacman_si_bash_fixture_is_chunk_invariant() {
         use rig_exec::{AvtEmulator, TerminalEmulator};
 
         let fixture = include_bytes!("../../../tests/fixtures/pacman/info-bash.bytes");
-        let mut emu = AvtEmulator::new(120, 80, 500);
-        emu.feed_bytes(fixture);
-        let lines = emu.screen_text_lines();
-        let start_idx = lines
-            .iter()
-            .position(|l| l.starts_with("Repository"))
-            .expect("Repository line in VT-rendered fixture");
-        let rendered = lines[start_idx..].join("\n");
-        let detail = parse_pacman_info_detail(&rendered);
-        assert_eq!(detail.license.as_deref(), Some("GPL-3.0-or-later"));
-        assert!(detail.depends.iter().any(|d| d == "readline"));
-        assert!(detail.depends.iter().any(|d| d == "glibc"));
-        assert!(detail.download_size.is_some());
-        assert!(detail.installed_size.is_some());
+        let mut parsed = Vec::new();
+        for chunk_size in [1_usize, 7, 4096, fixture.len()] {
+            let mut emu = AvtEmulator::new(120, 80, 500);
+            for chunk in fixture.chunks(chunk_size) {
+                emu.feed_bytes(chunk);
+            }
+            let lines = emu.screen_text_lines();
+            let start_idx = lines
+                .iter()
+                .position(|l| l.starts_with("Repository"))
+                .expect("Repository line in VT-rendered fixture");
+            let rendered = lines[start_idx..].join("\n");
+            let detail = parse_pacman_info_detail(&rendered);
+            assert_eq!(detail.license.as_deref(), Some("GPL-3.0-or-later"));
+            assert!(detail.depends.iter().any(|d| d == "readline"));
+            assert!(detail.depends.iter().any(|d| d == "glibc"));
+            assert!(detail.download_size.is_some());
+            assert!(detail.installed_size.is_some());
+            parsed.push(detail);
+        }
+        for d in &parsed[1..] {
+            assert_eq!(d, &parsed[0], "parsed PkgDetail differed by chunk size");
+        }
     }
 
     #[test]

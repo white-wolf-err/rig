@@ -171,6 +171,26 @@ pub enum TxOp {
     Purge,
 }
 
+/// Pure backend-agnostic request to dry-run plan a transaction (`Brief §6.2 #5`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TxRequest {
+    pub install: Vec<PkgKey>,
+    pub remove: Vec<PkgKey>,
+    pub upgrade: bool,
+}
+
+/// Dry-run transaction summary computed before executing any package mutation (`Brief §6.2 #5`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TxPlan {
+    pub to_install: Vec<PkgKey>,
+    pub to_upgrade: Vec<PkgKey>,
+    pub to_remove: Vec<PkgKey>,
+    pub download_size: Option<ByteSize>,
+    pub installed_size_delta: Option<i64>,
+    pub warnings: Vec<String>,
+    pub conflicts: Vec<String>,
+}
+
 /// Typed applied change emitted by `rig-exec` / `rig-backends` and consumed directly by UI/history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedChange {

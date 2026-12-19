@@ -576,6 +576,30 @@ impl ResolvedTheme {
             .bg(self.selection_bg)
             .add_modifier(self.selection_modifiers)
     }
+
+    #[must_use]
+    pub fn repo_color(&self, repo: &str) -> Color {
+        if self.monochrome {
+            return Color::Reset;
+        }
+        let lower = repo.to_ascii_lowercase();
+        if lower == "core" || lower.starts_with("cachyos-core") {
+            self.repo_core
+        } else if lower == "extra" || lower.starts_with("cachyos-extra") {
+            self.repo_extra
+        } else if lower == "multilib" || lower.starts_with("cachyos-multilib") {
+            self.repo_multilib
+        } else if lower == "aur" || lower == "local" {
+            self.repo_aur
+        } else {
+            self.repo_thirdparty
+        }
+    }
+
+    #[must_use]
+    pub fn repo_badge_style(&self, repo: &str) -> Style {
+        Style::default().fg(self.repo_color(repo))
+    }
 }
 
 /// Resolves a `ThemeId` + detected `ColorDepth` into a `ResolvedTheme`.

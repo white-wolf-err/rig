@@ -5,7 +5,10 @@ use insta::assert_snapshot;
 use ratatui_core::backend::TestBackend;
 use ratatui_core::style::Color;
 use ratatui_core::terminal::Terminal;
-use rig_core::{IconMode, KeyCode, KeyEvent, TermCell, TermSnapshot, ThemeId};
+use rig_core::{
+    BackendId, ByteSize, Catalog, IconMode, KeyCode, KeyEvent, Package, PkgDetail, PkgKey,
+    PkgScope, TermCell, TermSnapshot, ThemeId, TxPlan, TxRequest,
+};
 use rig_tui::{
     AppState, ColorDepth, KEYBINDINGS, Msg, detect_icon_mode, resolve_theme, update, view,
 };
@@ -142,4 +145,102 @@ fn buffer_styles_match_truecolor_vs_ansi_vs_monochrome() {
     let mut term_mono = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term_mono.draw(|f| view(&mono, f)).unwrap();
     assert_eq!(term_mono.backend().buffer()[(5, 10)].bg, Color::Reset);
+}
+
+#[test]
+fn snapshot_populated_catalog_and_protected_confirm_modal() {
+    let mut state = make_state(ThemeId::TokyoNight, ColorDepth::Truecolor);
+    let bash_key = PkgKey::new(BackendId::Arch, "cachyos-v3", PkgScope::System, "bash");
+    let rg_key = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep");
+    let linux_key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "linux-cachyos");
+
+    let mut cat = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: bash_key.clone(),
+                version: "5.3.20-3".into(),
+                installed_version: Some("5.3.20-3".into()),
+                desc: "The GNU Bourne Again shell".into(),
+                installed_size: Some(ByteSize(10_231_908)),
+                download_size: Some(ByteSize(2_110_089)),
+                installed: true,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: rg_key.clone(),
+                version: "16.0.0-1".into(),
+                installed_version: None,
+                desc: "Fast regex line search tool".into(),
+                installed_size: Some(ByteSize(4_387_381)),
+                download_size: Some(ByteSize(1_466_985)),
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: linux_key.clone(),
+                version: "6.14.2-1".into(),
+                installed_version: Some("6.14.1-1".into()),
+                desc: "The Linux kernel and modules".into(),
+                installed_size: Some(ByteSize(140_000_000)),
+                download_size: Some(ByteSize(92_000_000)),
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: true,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    cat.recompute_repo_counts();
+
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+    update(
+        &mut state,
+        Msg::DetailLoaded {
+            key: bash_key,
+            detail: Box::new(PkgDetail {
+                maintainer: Some("CachyOS <admin@cachyos.org>".into()),
+                license: Some("GPL-3.0-or-later".into()),
+                url: Some("https://www.gnu.org/software/bash/bash.html".into()),
+                depends: vec!["readline".into(), "glibc".into(), "ncurses".into()],
+                required_by: vec![],
+                conflicts: vec![],
+                installed_size: Some(ByteSize(10_231_908)),
+                download_size: Some(ByteSize(2_110_089)),
+            }),
+        },
+    );
+    assert_snapshot!(
+        "populated_catalog_120x40",
+        render_to_string(&state, 120, 40)
+    );
+
+    update(
+        &mut state,
+        Msg::TxPlanReady {
+            request: TxRequest {
+                install: vec![],
+                remove: vec![linux_key.clone()],
+                upgrade: false,
+            },
+            plan: TxPlan {
+                to_remove: vec![linux_key.clone()],
+                download_size: Some(ByteSize(0)),
+                ..TxPlan::default()
+            },
+            protected_targets: vec![linux_key],
+        },
+    );
+    assert_snapshot!(
+        "protected_confirm_modal_120x40",
+        render_to_string(&state, 120, 40)
+    );
 }

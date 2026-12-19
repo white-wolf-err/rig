@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rig_core::{
-    BackendId, ByteSize, LockStatus, Package, PkgDetail, PkgKey, ProgressState, ValidationStatus,
+    BackendId, LockStatus, Package, PkgDetail, PkgKey, ProgressState, ValidationStatus,
 };
+pub use rig_core::{TxPlan, TxRequest};
 use thiserror::Error;
 use tokio::sync::{Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
@@ -71,24 +72,6 @@ impl QueryContext {
 pub struct BackendSnapshot {
     pub id: BackendId,
     pub packages: Vec<Package>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TxRequest {
-    pub install: Vec<PkgKey>,
-    pub remove: Vec<PkgKey>,
-    pub upgrade: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TxPlan {
-    pub to_install: Vec<PkgKey>,
-    pub to_upgrade: Vec<PkgKey>,
-    pub to_remove: Vec<PkgKey>,
-    pub download_size: Option<ByteSize>,
-    pub installed_size_delta: Option<i64>,
-    pub warnings: Vec<String>,
-    pub conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

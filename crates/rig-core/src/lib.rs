@@ -15,7 +15,8 @@ pub use config::{
 };
 pub use identity::{
     AppliedChange, BackendId, Catalog, InstalledEntry, LockStatus, Package, PkgDetail, PkgId,
-    PkgKey, PkgScope, RepoSummary, TxOp, UserError, ValidationStatus, reconcile_installed,
+    PkgKey, PkgScope, RepoSummary, TxOp, TxPlan, TxRequest, UserError, ValidationStatus,
+    reconcile_installed,
 };
 pub use input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 pub use progress::{PhaseKind, PhaseStatus, PhaseStep, PkgStep, ProgressSignal, ProgressState};

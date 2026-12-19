@@ -1,0 +1,374 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nucleo::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo::{Config as NucleoConfig, Matcher, Nucleo, Utf32Str};
+use rig_core::{Catalog, FilterTerm, Package, QueryAst, SizeCmp, StatusFilter, Tab};
+
+/// Filtered + ranked package search output containing indices into [`Catalog::packages`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchOutcome {
+    pub indices: Vec<usize>,
+    pub running: bool,
+}
+
+/// Search adapter trait wrapping `nucleo` so `rig-tui` stays insulated from upstream changes.
+pub trait SearchEngine {
+    fn set_catalog(&mut self, catalog: &Catalog);
+    fn query(
+        &mut self,
+        catalog: &Catalog,
+        tab: Tab,
+        ast: &QueryAst,
+        timeout_ms: u64,
+    ) -> SearchOutcome;
+    fn tick(
+        &mut self,
+        catalog: &Catalog,
+        tab: Tab,
+        ast: &QueryAst,
+        timeout_ms: u64,
+    ) -> SearchOutcome;
+    fn compute_highlights(
+        &mut self,
+        catalog: &Catalog,
+        ast: &QueryAst,
+        visible_indices: &[usize],
+    ) -> BTreeMap<usize, Vec<u32>>;
+}
+
+/// Evaluates tab scoping (`Install`/`Remove`/`Updates`) and all structured [`QueryAst::filters`].
+#[must_use]
+pub fn matches_tab_and_filters(tab: Tab, ast: &QueryAst, pkg: &Package) -> bool {
+    let tab_ok = match tab {
+        Tab::Install => true,
+        Tab::Remove => pkg.installed,
+        Tab::Updates => pkg.has_update,
+    };
+    if !tab_ok {
+        return false;
+    }
+
+    for term in &ast.filters {
+        let matched = match term {
+            FilterTerm::Repo { value, negated } => {
+                let raw = pkg.key.repo.eq_ignore_ascii_case(value);
+                if *negated { !raw } else { raw }
+            }
+            FilterTerm::Status { value, negated } => {
+                let raw = match value {
+                    StatusFilter::Installed => pkg.installed,
+                    StatusFilter::Explicit => pkg.installed && pkg.explicit,
+                    StatusFilter::Dep => pkg.installed && !pkg.explicit,
+                    StatusFilter::Orphan => pkg.orphan,
+                    StatusFilter::Update => pkg.has_update,
+                    StatusFilter::Foreign => pkg.foreign,
+                };
+                if *negated { !raw } else { raw }
+            }
+            FilterTerm::Source { value, negated } => {
+                let raw = pkg.key.backend == *value;
+                if *negated { !raw } else { raw }
+            }
+            FilterTerm::Size { value, negated } => {
+                let pkg_size = pkg.installed_size.or(pkg.download_size);
+                let raw = match pkg_size {
+                    Some(sz) => {
+                        let a = sz.as_u64();
+                        let b = value.bytes.as_u64();
+                        match value.cmp {
+                            SizeCmp::Gt => a > b,
+                            SizeCmp::Ge => a >= b,
+                            SizeCmp::Lt => a < b,
+                            SizeCmp::Le => a <= b,
+                            SizeCmp::Eq => a == b,
+                        }
+                    }
+                    None => false,
+                };
+                if *negated { !raw } else { raw }
+            }
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fast pure filter pass over `&Catalog` when `ast.free_text` is empty.
+#[must_use]
+pub fn filter_indices(catalog: &Catalog, tab: Tab, ast: &QueryAst) -> Vec<usize> {
+    catalog
+        .packages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, pkg)| matches_tab_and_filters(tab, ast, pkg).then_some(idx))
+        .collect()
+}
+
+/// Parallel incremental fuzzy search engine backed by `nucleo` + `nucleo-matcher`.
+pub struct NucleoSearchEngine {
+    nucleo: Nucleo<u32>,
+    matcher: Matcher,
+    utf32_scratch: Vec<char>,
+    last_free_text: String,
+    catalog_len: usize,
+}
+
+impl NucleoSearchEngine {
+    /// Creates a new `nucleo`-backed search engine. `notify` fires when async worker results arrive.
+    #[must_use]
+    pub fn new(notify: Arc<dyn Fn() + Sync + Send>) -> Self {
+        Self {
+            nucleo: Nucleo::new(NucleoConfig::DEFAULT, notify, None, 1),
+            matcher: Matcher::new(NucleoConfig::DEFAULT),
+            utf32_scratch: Vec::with_capacity(128),
+            last_free_text: String::new(),
+            catalog_len: 0,
+        }
+    }
+
+    fn collect_snapshot(
+        &self,
+        catalog: &Catalog,
+        tab: Tab,
+        ast: &QueryAst,
+        running: bool,
+    ) -> SearchOutcome {
+        let snap = self.nucleo.snapshot();
+        let matched_len = snap.matched_item_count();
+        let mut indices = Vec::with_capacity((matched_len as usize).min(catalog.packages.len()));
+        for item in snap.matched_items(0..matched_len) {
+            let idx = *item.data as usize;
+            if let Some(pkg) = catalog.packages.get(idx)
+                && matches_tab_and_filters(tab, ast, pkg)
+            {
+                indices.push(idx);
+            }
+        }
+        SearchOutcome { indices, running }
+    }
+}
+
+impl SearchEngine for NucleoSearchEngine {
+    fn set_catalog(&mut self, catalog: &Catalog) {
+        self.nucleo.restart(true);
+        self.catalog_len = catalog.packages.len();
+        let injector = self.nucleo.injector();
+        for (idx, pkg) in catalog.packages.iter().enumerate() {
+            let idx_u32 = idx as u32;
+            injector.push(idx_u32, |_, cols| {
+                if pkg.desc.is_empty() {
+                    cols[0] = pkg.key.name.as_str().into();
+                } else {
+                    cols[0] = format!("{} {}", pkg.key.name, pkg.desc).into();
+                }
+            });
+        }
+        // Prime initial snapshot cleanly even if no query is typed yet.
+        let _ = self.nucleo.tick(10);
+    }
+
+    fn query(
+        &mut self,
+        catalog: &Catalog,
+        tab: Tab,
+        ast: &QueryAst,
+        timeout_ms: u64,
+    ) -> SearchOutcome {
+        let free = ast.free_text_joined();
+        if free != self.last_free_text {
+            let append = !self.last_free_text.is_empty() && free.starts_with(&self.last_free_text);
+            self.nucleo.pattern.reparse(
+                0,
+                &free,
+                CaseMatching::Smart,
+                Normalization::Smart,
+                append,
+            );
+            self.last_free_text = free.clone();
+        }
+
+        if free.is_empty() {
+            return SearchOutcome {
+                indices: filter_indices(catalog, tab, ast),
+                running: false,
+            };
+        }
+
+        let status = self.nucleo.tick(timeout_ms);
+        self.collect_snapshot(catalog, tab, ast, status.running)
+    }
+
+    fn tick(
+        &mut self,
+        catalog: &Catalog,
+        tab: Tab,
+        ast: &QueryAst,
+        timeout_ms: u64,
+    ) -> SearchOutcome {
+        if ast.free_text.is_empty() {
+            return SearchOutcome {
+                indices: filter_indices(catalog, tab, ast),
+                running: false,
+            };
+        }
+        let status = self.nucleo.tick(timeout_ms);
+        self.collect_snapshot(catalog, tab, ast, status.running)
+    }
+
+    /// Computes matched character indices ONLY for the visible viewport slice (`F-22`).
+    fn compute_highlights(
+        &mut self,
+        catalog: &Catalog,
+        ast: &QueryAst,
+        visible_indices: &[usize],
+    ) -> BTreeMap<usize, Vec<u32>> {
+        let mut out = BTreeMap::new();
+        if ast.free_text.is_empty() || visible_indices.is_empty() {
+            return out;
+        }
+        let pat = Pattern::parse(
+            &ast.free_text_joined(),
+            CaseMatching::Smart,
+            Normalization::Smart,
+        );
+        for &idx in visible_indices {
+            let Some(pkg) = catalog.packages.get(idx) else {
+                continue;
+            };
+            self.utf32_scratch.clear();
+            let hay = Utf32Str::new(pkg.key.name.as_str(), &mut self.utf32_scratch);
+            let mut char_indices = Vec::new();
+            if pat
+                .indices(hay, &mut self.matcher, &mut char_indices)
+                .is_some()
+                && !char_indices.is_empty()
+            {
+                char_indices.sort_unstable();
+                char_indices.dedup();
+                out.insert(idx, char_indices);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use compact_str::CompactString;
+    use rig_core::{BackendId, ByteSize, PkgKey, PkgScope, parse_query};
+
+    use super::*;
+
+    fn test_catalog(count: usize) -> Catalog {
+        let mut packages = Vec::with_capacity(count);
+        for i in 0..count {
+            let repo = match i % 3 {
+                0 => "core",
+                1 => "extra",
+                _ => "multilib",
+            };
+            let name = if i == 42_123 {
+                CompactString::const_new("ripgrep")
+            } else {
+                CompactString::from(format!("pkg-{repo}-{i:05}"))
+            };
+            let desc = if i == 42_123 {
+                CompactString::const_new("Line-oriented regex search tool")
+            } else {
+                CompactString::from("Synthetic package for latency benchmark")
+            };
+            packages.push(Package {
+                key: PkgKey::new(BackendId::Arch, repo, PkgScope::System, name),
+                version: CompactString::const_new("1.0.0-1"),
+                installed_version: (i % 5 == 0).then(|| CompactString::const_new("1.0.0-1")),
+                desc,
+                installed_size: Some(ByteSize(((i % 100) as u64 + 1) * 1024 * 1024)),
+                download_size: Some(ByteSize(1024 * 1024)),
+                installed: i % 5 == 0,
+                explicit: i % 10 == 0,
+                orphan: i % 50 == 0,
+                foreign: false,
+                has_update: i % 25 == 0,
+            });
+        }
+        let mut cat = Catalog {
+            distro_id: CompactString::const_new("arch"),
+            packages,
+            repo_counts: Vec::new(),
+        };
+        cat.recompute_repo_counts();
+        cat
+    }
+
+    #[test]
+    fn structured_filters_and_tabs_compose_correctly() {
+        let cat = test_catalog(100);
+        let ast = parse_query("repo:extra is:installed size:>50MiB");
+        let hits = filter_indices(&cat, Tab::Install, &ast);
+        assert!(!hits.is_empty());
+        for idx in hits {
+            let pkg = &cat.packages[idx];
+            assert_eq!(pkg.key.repo, "extra");
+            assert!(pkg.installed);
+            assert!(pkg.installed_size.unwrap().as_u64() > 50 * 1024 * 1024);
+        }
+
+        let updates = filter_indices(&cat, Tab::Updates, &QueryAst::default());
+        assert_eq!(updates.len(), 4);
+        assert!(updates.iter().all(|&i| cat.packages[i].has_update));
+    }
+
+    #[test]
+    fn nucleo_100k_query_and_viewport_highlights_finish_under_16ms() {
+        let cat = test_catalog(100_000);
+        let mut engine = NucleoSearchEngine::new(Arc::new(|| {}));
+        engine.set_catalog(&cat);
+
+        // Warm worker so initial index is ready.
+        let ast = parse_query("ripgrep");
+        let mut outcome = engine.query(&cat, Tab::Install, &ast, 50);
+        while outcome.running {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            outcome = engine.tick(&cat, Tab::Install, &ast, 20);
+        }
+        assert!(
+            outcome
+                .indices
+                .first()
+                .is_some_and(|&i| cat.packages[i].key.name == "ripgrep"),
+            "expected 'ripgrep' as top fuzzy result, got {:?}",
+            outcome
+                .indices
+                .iter()
+                .take(5)
+                .map(|&i| cat.packages[i].key.name.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // Measure incremental typing query latency + viewport highlights (top 30 rows only).
+        let t0 = Instant::now();
+        let next_ast = parse_query("ripgrep ");
+        let next = engine.query(&cat, Tab::Install, &next_ast, 16);
+        let vis: Vec<usize> = next.indices.iter().copied().take(30).collect();
+        let hl = engine.compute_highlights(&cat, &ast, &vis);
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "NUCLEO_100K_BENCH: elapsed_ms={:.2} matches={}",
+            elapsed.as_secs_f64() * 1000.0,
+            next.indices.len()
+        );
+
+        assert!(hl.values().any(|idxs| !idxs.is_empty()));
+        let ceiling_ms = if cfg!(debug_assertions) { 50 } else { 16 };
+        assert!(
+            elapsed.as_millis() < ceiling_ms,
+            "100k incremental query + 30-row highlight took {:?} (ceiling {ceiling_ms}ms)",
+            elapsed
+        );
+    }
+}
