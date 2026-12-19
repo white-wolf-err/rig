@@ -28,6 +28,9 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
+      - name: Release PTY overhead gate (<= 5%)
+        run: cargo test --release -p rig-exec --test overhead
+
       - name: Honesty & safety source gate
         run: bash scripts/check-no-fake-data.sh
 

@@ -1,0 +1,39 @@
+[?25l[0;1mRepository      :[0m cachyos-v3
+[0;1mName            :[0m bash
+[0;1mVersion         :[0m 5.3.20-3
+[0;1mDescription     :[0m The GNU Bourne Again shell
+[0;1mArchitecture    :[0m x86_64_v3
+[0;1mURL             :[0m https://www.gnu.org/software/bash/bash.html
+[0;1mLicenses        :[0m GPL-3.0-or-later
+[0;1mGroups          :[0m None
+[0;1mProvides        :[0m sh
+[0;1mDepends On      :[0m readline  libreadline.so=8-64  glibc  ncurses
+[0;1mOptional Deps   :[0m bash-completion: for tab completion
+[0;1mConflicts With  :[0m None
+[0;1mReplaces        :[0m None
+[0;1mDownload Size   :[0m 2.01 MiB
+[0;1mInstalled Size  :[0m 9.76 MiB
+[0;1mPackager        :[0m CachyOS <admin@cachyos.org>
+[0;1mBuild Date      :[0m Sun Dec 6 15:37:43 2026
+[0;1mValidated By    :[0m SHA-256 Sum  Signature
+
+[0;1mRepository      :[0m core
+[0;1mName            :[0m bash
+[0;1mVersion         :[0m 5.3.20-1
+[0;1mDescription     :[0m The GNU Bourne Again shell
+[0;1mArchitecture    :[0m x86_64
+[0;1mURL             :[0m https://www.gnu.org/software/bash/bash.html
+[0;1mLicenses        :[0m GPL-3.0-or-later
+[0;1mGroups          :[0m None
+[0;1mProvides        :[0m sh
+[0;1mDepends On      :[0m readline  libreadline.so=8-64  glibc  ncurses
+[0;1mOptional Deps   :[0m bash-completion: for tab completion
+[0;1mConflicts With  :[0m None
+[0;1mReplaces        :[0m None
+[0;1mDownload Size   :[0m 1954.93 KiB
+[0;1mInstalled Size  :[0m 9820.16 KiB
+[0;1mPackager        :[0m Tobias Powalowski <tpowa@archlinux.org>
+[0;1mBuild Date      :[0m Wed Sep 16 01:17:19 2026
+[0;1mValidated By    :[0m SHA-256 Sum  Signature
+
+[?25h

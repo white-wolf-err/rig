@@ -1,0 +1,14 @@
+{
+  "command": "pacman -Si bash",
+  "tool_version": "Pacman v7.1.0 - libalpm v16.0.1",
+  "os_release": {
+    "PRETTY_NAME": "CachyOS",
+    "ID": "cachyos"
+  },
+  "cols": 100,
+  "rows": 30,
+  "term": "xterm-256color",
+  "recorded_at": "2026-12-19T10:01:15.573754+00:00",
+  "exit_status": 0,
+  "notes": "Read-only real CachyOS pacman -Si bash capture recorded with record.sh (non-privileged; no install progress bars)."
+}
