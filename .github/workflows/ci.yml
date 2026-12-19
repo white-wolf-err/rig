@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Honesty & safety source gate
+        run: bash scripts/check-no-fake-data.sh
+
+      - name: Build static musl binary
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Verify static linkage and release purity
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/rig
+          file "$BIN"
+          if ldd "$BIN" 2>&1 | grep -qvE "not a dynamic executable|statically linked"; then
+            echo "Expected static binary, got dynamic linkage" >&2
+            ldd "$BIN"
+            exit 1
+          fi
+          bash scripts/check-no-fake-data.sh "$BIN"
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check

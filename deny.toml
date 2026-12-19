@@ -1,0 +1,56 @@
+# cargo-deny configuration for rig v2 (cargo-deny >= 0.16 / 0.22.3)
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+all-features = false
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    # Explicitly banned crates per docs/phase-r/DESIGN.md §2.1 & RT-32
+    { crate = "bincode", reason = "RUSTSEC-2025-0141 unmaintained; use rkyv or postcard" },
+    { crate = "tui-textarea", reason = "stalled on ratatui 0.29; use tui-input or ratatui-textarea" },
+    { crate = "tui-term", reason = "pins stale vt100 ^0.16.2; use custom TermPaneWidget" },
+    { crate = "wezterm-term", reason = "not on crates.io and pulls GUI/image dependencies" },
+    { crate = "portable-pty", reason = "pulls stale nix ^0.28; use pty-process" },
+    { crate = "directories-next", reason = "abandoned since 2020; use xdg" },
+    { crate = "ptyprocess", reason = "pulls stale nix ^0.26; use pty-process" },
+    { crate = "fuzzy-matcher", reason = "unmaintained since 2020; use nucleo" },
+    { crate = "alpm", reason = "GPL-3.0 + C libalpm SONAME breaks musl static builds" },
+    { crate = "rust-apt", reason = "GPL-3.0 + C++ libapt-pkg FFI breaks musl static builds" },
+    # 2025-2026 RustSec minimum version floors
+    { crate = "tokio@<1.54.2", reason = "RUSTSEC-2026-0384, RUSTSEC-2026-0386, RUSTSEC-2025-0023" },
+    { crate = "rkyv@<0.8.18", reason = "RUSTSEC-2026-0001/0122/0233/0234/0235" },
+    { crate = "memmap2@<0.9.12", reason = "RUSTSEC-2026-0186" },
+    { crate = "rustix@<1.1.6", reason = "RUSTSEC-2026-0486" },
+    { crate = "tracing-subscriber@<0.3.24", reason = "RUSTSEC-2025-0055" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
