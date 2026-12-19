@@ -182,6 +182,7 @@ pub struct TxRequest {
 /// Dry-run transaction summary computed before executing any package mutation (`Brief §6.2 #5`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TxPlan {
+    pub explicit_targets: Vec<PkgKey>,
     pub to_install: Vec<PkgKey>,
     pub to_upgrade: Vec<PkgKey>,
     pub to_remove: Vec<PkgKey>,

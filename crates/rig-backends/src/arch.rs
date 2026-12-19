@@ -416,6 +416,7 @@ impl Backend for ArchBackend {
         }
 
         if !req.install.is_empty() {
+            plan.explicit_targets.extend(req.install.iter().cloned());
             let mut args = vec![
                 "--color".to_string(),
                 "never".to_string(),
@@ -430,19 +431,30 @@ impl Backend for ArchBackend {
                     args.push(format!("{}/{}", key.repo, key.name));
                 }
             }
-            let out = run_capture(&self.cfg.pacman_bin, &args, &[0], cancel).await?;
-            for line in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let mut parts = line.split_whitespace();
-                let (Some(repo), Some(name), Some(_ver), Some(size_str)) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                plan.to_install
-                    .push(PkgKey::new(BackendId::Arch, repo, PkgScope::System, name));
-                if let Ok(sz) = size_str.parse::<u64>() {
-                    download_bytes = download_bytes.saturating_add(sz);
-                    saw_download_size = true;
+            let out = run_capture(&self.cfg.pacman_bin, &args, &[0, 1], cancel).await?;
+            if out.exit_code != 0 {
+                let combined = format!("{}\n{}", out.stdout.trim(), out.stderr.trim());
+                for line in combined.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    plan.conflicts.push(line.to_string());
+                }
+            } else {
+                for line in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    let mut parts = line.split_whitespace();
+                    let (Some(repo), Some(name), Some(_ver), Some(size_str)) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    plan.to_install.push(PkgKey::new(
+                        BackendId::Arch,
+                        repo,
+                        PkgScope::System,
+                        name,
+                    ));
+                    if let Ok(sz) = size_str.parse::<u64>() {
+                        download_bytes = download_bytes.saturating_add(sz);
+                        saw_download_size = true;
+                    }
                 }
             }
         }
@@ -520,15 +532,20 @@ impl Backend for ArchBackend {
         }
 
         // Never run `-Sy <pkg>` (Arch partial-upgrade invariant, Brief §6.2 #1 / RT-21).
+        let install_args: &[PkgKey] = if !plan.explicit_targets.is_empty() {
+            &plan.explicit_targets
+        } else {
+            &plan.to_install
+        };
         if !plan.to_upgrade.is_empty() {
             args.push("-Syu".to_string());
-            for key in &plan.to_install {
+            for key in install_args {
                 args.push(format_install_target(key));
             }
-        } else if !plan.to_install.is_empty() {
+        } else if !plan.to_install.is_empty() || !plan.explicit_targets.is_empty() {
             args.push("-S".to_string());
             args.push("--needed".to_string());
-            for key in &plan.to_install {
+            for key in install_args {
                 args.push(format_install_target(key));
             }
         } else if !plan.to_remove.is_empty() {
@@ -678,8 +695,33 @@ fn parse_pacman_package_step_line(line: &str) -> Option<(u64, u64, &str)> {
     Some((done, total, name))
 }
 
+fn phase_rank(kind: PhaseKind) -> usize {
+    match kind {
+        PhaseKind::Sync => 0,
+        PhaseKind::Download => 1,
+        PhaseKind::Verify => 2,
+        PhaseKind::Install => 3,
+        PhaseKind::Hooks => 4,
+    }
+}
+
+fn furthest_active_or_done_rank(state: &ProgressState) -> Option<usize> {
+    state
+        .phases
+        .iter()
+        .filter(|p| !matches!(p.status, PhaseStatus::Pending))
+        .map(|p| phase_rank(p.kind))
+        .max()
+}
+
 fn set_phase_active(state: &mut ProgressState, kind: PhaseKind, label: &str) {
-    if let Some(step) = state.phases.iter_mut().find(|p| p.kind == kind) {
+    let target_rank = phase_rank(kind);
+    if furthest_active_or_done_rank(state).is_some_and(|r| r > target_rank) {
+        return;
+    }
+    if let Some(step) = state.phases.iter_mut().find(|p| p.kind == kind)
+        && matches!(step.status, PhaseStatus::Pending)
+    {
         step.status = PhaseStatus::Active(ProgressSignal::Indeterminate {
             label: CompactString::new(label),
         });
@@ -687,7 +729,13 @@ fn set_phase_active(state: &mut ProgressState, kind: PhaseKind, label: &str) {
 }
 
 fn set_phase_determinate(state: &mut ProgressState, kind: PhaseKind, done: u64, total: u64) {
-    if let Some(step) = state.phases.iter_mut().find(|p| p.kind == kind) {
+    let target_rank = phase_rank(kind);
+    if furthest_active_or_done_rank(state).is_some_and(|r| r > target_rank) {
+        return;
+    }
+    if let Some(step) = state.phases.iter_mut().find(|p| p.kind == kind)
+        && !matches!(step.status, PhaseStatus::Done | PhaseStatus::Failed)
+    {
         step.status = PhaseStatus::Active(ProgressSignal::Determinate {
             done,
             total,
@@ -700,7 +748,9 @@ fn set_phase_determinate(state: &mut ProgressState, kind: PhaseKind, done: u64, 
 }
 
 fn mark_phase_done(state: &mut ProgressState, kind: PhaseKind) {
-    if let Some(step) = state.phases.iter_mut().find(|p| p.kind == kind) {
+    if let Some(step) = state.phases.iter_mut().find(|p| p.kind == kind)
+        && !matches!(step.status, PhaseStatus::Failed)
+    {
         step.status = PhaseStatus::Done;
     }
 }
@@ -1137,6 +1187,16 @@ mod tests {
         extractor.observe_line("(1/3) installing readline", &mut state);
         assert_eq!(state.total_pkgs, Some(3));
         assert!(state.finished_pkgs <= 3);
+        // Repeated screen scans must never downgrade Install back to Download!
+        extractor.observe_line(":: Retrieving packages...", &mut state);
+        assert!(matches!(
+            state
+                .phases
+                .iter()
+                .find(|p| p.kind == PhaseKind::Install)
+                .map(|p| &p.status),
+            Some(PhaseStatus::Active(ProgressSignal::Determinate { .. }))
+        ));
         extractor.observe_line("(3/3) installing bash", &mut state);
         assert_eq!(state.finished_pkgs, 2);
         assert!(state.finished_pkgs <= 3);

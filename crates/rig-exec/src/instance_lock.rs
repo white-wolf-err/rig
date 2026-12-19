@@ -80,6 +80,14 @@ impl InstanceLock {
     }
 }
 
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Explicit unlock releases the open file description immediately even if
+        // another thread concurrently forked just before `execve`.
+        let _ = flock(&self._file, FlockOperation::Unlock);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::MetadataExt;

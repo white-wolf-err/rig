@@ -124,6 +124,9 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
         }
         Msg::CatalogLoaded(catalog) => {
             state.catalog_loading = false;
+            if state.status_notice.as_deref() == Some("Refreshing package catalog...") {
+                state.status_notice = None;
+            }
             state.repo_counts = catalog.repo_counts.clone();
             state.catalog = *catalog;
             state.detail_cache.clear();
@@ -172,6 +175,7 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             protected_targets,
         } => {
             state.planning = false;
+            state.status_notice = None;
             if plan.to_install.is_empty()
                 && plan.to_upgrade.is_empty()
                 && plan.to_remove.is_empty()
@@ -216,6 +220,7 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             command_label,
             interactive,
         } => {
+            state.status_notice = None;
             let mut exec = ExecModalState::new(command_label, interactive);
             exec.origin_plan = state.last_exec_plan.clone();
             state.modal = Some(ModalState::Exec(Box::new(exec)));

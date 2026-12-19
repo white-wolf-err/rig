@@ -655,12 +655,17 @@ fn spawn_raw_pty(
             );
             let initial_snap = ctrl.latest_snapshot();
             let _ = update(state, Msg::TermSnapshotReady(initial_snap));
+            let mut initial_progress = ProgressState::new(None);
+            initial_progress.phases[0].status =
+                rig_core::PhaseStatus::Active(rig_core::ProgressSignal::Indeterminate {
+                    label: compact_str::CompactString::from("Running in PTY (indeterminate)"),
+                });
             services.active_exec = Some(ActiveExec {
                 ctrl,
                 term_rx,
                 started_at: Instant::now(),
                 extractor,
-                progress_state: ProgressState::new(None),
+                progress_state: initial_progress,
             });
 
             let tx = services.msg_tx.clone();

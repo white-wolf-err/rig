@@ -143,25 +143,8 @@ pub fn observe_snapshot_progress(
     extractor: &mut dyn ProgressExtractor,
     state: &mut ProgressState,
 ) {
-    let cols = usize::from(snap.cols);
-    let rows = usize::from(snap.rows);
-    if cols == 0 || rows == 0 {
-        return;
-    }
-    let mut line = String::with_capacity(cols);
-    for r in 0..rows {
-        let start = r * cols;
-        let end = (start + cols).min(snap.cells.len());
-        line.clear();
-        for cell in &snap.cells[start..end] {
-            if cell.width > 0 {
-                line.push(cell.ch);
-            }
-        }
-        let trimmed = line.trim_end();
-        if !trimmed.is_empty() {
-            extractor.observe_line(trimmed, state);
-        }
+    for line in extract_non_empty_lines(snap) {
+        extractor.observe_line(&line, state);
     }
 }
 
@@ -475,24 +458,93 @@ pub async fn run_cli_tx(
             no_color: opts.no_color,
         },
     );
+    let term_size = crossterm::terminal::size().unwrap_or((100, 30));
     let (pty_spec, _) = wrap_command_with_privilege(
         &cmd,
         cfg,
         askpass_guard.as_ref(),
         cfg.general.scrollback_rows,
         opts.no_color,
-        (100, 30),
+        term_size,
     )
     .map_err(|e| color_eyre::eyre::eyre!(e))?;
 
     let handle = PtyHandle::spawn(pty_spec)?;
-    let completion = tokio::task::spawn_blocking(move || handle.wait()).await??;
+    let ctrl = handle.controller();
+    let mut snap_rx = handle.subscribe_snapshots();
+    let mut wait_task = tokio::task::spawn_blocking(move || handle.wait());
+
+    let mut emitted_history: Vec<String> = Vec::new();
+
+    let completion = loop {
+        tokio::select! {
+            res = &mut wait_task => {
+                break res??;
+            }
+            _ = tokio::signal::ctrl_c() => {
+                let _ = ctrl.interrupt();
+            }
+            changed = snap_rx.changed() => {
+                if changed.is_ok() {
+                    let snap = snap_rx.borrow().clone();
+                    let cur_lines = extract_non_empty_lines(&snap);
+                    if cur_lines.len() > 1 {
+                        let stable = &cur_lines[..cur_lines.len() - 1];
+                        emit_unseen_lines(&mut emitted_history, stable);
+                    }
+                }
+            }
+        }
+    };
     drop(askpass_guard);
 
-    for line in &completion.tail_lines {
-        println!("{line}");
-    }
+    let final_lines = extract_non_empty_lines(&completion.final_snapshot);
+    emit_unseen_lines(&mut emitted_history, &final_lines);
     Ok(completion.exit_status.code().unwrap_or(1))
+}
+
+fn emit_unseen_lines(emitted_history: &mut Vec<String>, lines: &[String]) {
+    let max_overlap = emitted_history.len().min(lines.len());
+    let mut overlap = 0;
+    for k in (1..=max_overlap).rev() {
+        if emitted_history[emitted_history.len() - k..] == lines[..k] {
+            overlap = k;
+            break;
+        }
+    }
+    for line in &lines[overlap..] {
+        println!("{line}");
+        emitted_history.push(line.clone());
+    }
+    if emitted_history.len() > 256 {
+        let excess = emitted_history.len() - 256;
+        emitted_history.drain(..excess);
+    }
+}
+
+fn extract_non_empty_lines(snap: &TermSnapshot) -> Vec<String> {
+    let cols = usize::from(snap.cols);
+    let rows = usize::from(snap.rows);
+    if cols == 0 || rows == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut buf = String::with_capacity(cols);
+    for r in 0..rows {
+        let start = r * cols;
+        let end = (start + cols).min(snap.cells.len());
+        buf.clear();
+        for cell in &snap.cells[start..end] {
+            if cell.width > 0 {
+                buf.push(cell.ch);
+            }
+        }
+        let trimmed = buf.trim_end();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 fn format_keys(keys: &[PkgKey]) -> String {
