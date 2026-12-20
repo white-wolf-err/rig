@@ -121,26 +121,23 @@ pub fn parse_bytes(input: &str) -> Result<ByteSize, ParseBytesError> {
             int_str.parse().map_err(|_| ParseBytesError::Overflow)?
         };
 
-        // Keep up to 12 fractional digits for exact u128 scaling without overflow.
-        let frac_trimmed = &frac_str[..frac_str.len().min(12)];
-        let scale = 10_u128.pow(frac_trimmed.len() as u32);
-        let frac_val: u128 = if frac_trimmed.is_empty() {
-            0
-        } else {
-            frac_trimmed
-                .parse()
-                .map_err(|_| ParseBytesError::InvalidNumber(num_part.to_owned()))?
-        };
+        let int_bytes = int_val.checked_mul(mult).ok_or(ParseBytesError::Overflow)?;
 
-        let scaled = int_val
-            .checked_mul(scale)
-            .and_then(|v| v.checked_add(frac_val))
+        // Multiply the fractional digits right-to-left with exact base-10 carry.
+        // Because `mult <= 1024^4 < 1.1e12`, `carry` stays strictly below `mult`
+        // for any number of fractional digits — zero truncation and zero overflow.
+        let mut carry: u128 = 0;
+        let mut last_rem: u128 = 0;
+        for b in frac_str.bytes().rev() {
+            let v = carry + u128::from(b - b'0') * mult;
+            last_rem = v % 10;
+            carry = v / 10;
+        }
+        let frac_bytes = if last_rem >= 5 { carry + 1 } else { carry };
+
+        let bytes = int_bytes
+            .checked_add(frac_bytes)
             .ok_or(ParseBytesError::Overflow)?;
-        let total_num = scaled
-            .checked_mul(mult)
-            .and_then(|v| v.checked_add(scale / 2))
-            .ok_or(ParseBytesError::Overflow)?;
-        let bytes = total_num / scale;
         let out = u64::try_from(bytes).map_err(|_| ParseBytesError::Overflow)?;
         Ok(ByteSize(out))
     } else {
@@ -154,22 +151,23 @@ pub fn parse_bytes(input: &str) -> Result<ByteSize, ParseBytesError> {
     }
 }
 
-/// Formats `bytes` using IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+/// Formats `bytes` using IEC units (`1024^n`: `B`, `KiB`, `MiB`, `GiB`, `TiB`).
 #[must_use]
 pub fn format_bytes_iec(bytes: ByteSize) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    format_with_units(bytes.0, &UNITS, true)
+    format_with_units(bytes.0, &UNITS, 1024, true)
 }
 
-/// Formats `bytes` in compact IEC notation (`512B`, `6.4M`, `1.9G`).
+/// Formats `bytes` in compact SI notation (`1000^n`: `512B`, `6.4M`, `1.9G`),
+/// matching [`parse_bytes`] where bare `K/M/G/T` denote SI powers of 1000.
 #[must_use]
 pub fn format_bytes_compact(bytes: ByteSize) -> String {
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
-    format_with_units(bytes.0, &UNITS, false)
+    format_with_units(bytes.0, &UNITS, 1000, false)
 }
 
-fn format_with_units(bytes: u64, units: &[&str; 5], spaced: bool) -> String {
-    if bytes < 1024 {
+fn format_with_units(bytes: u64, units: &[&str; 5], base: u64, spaced: bool) -> String {
+    if bytes < base {
         return if spaced {
             format!("{bytes} {}", units[0])
         } else {
@@ -177,10 +175,11 @@ fn format_with_units(bytes: u64, units: &[&str; 5], spaced: bool) -> String {
         };
     }
 
+    let base_f = base as f64;
     let mut value = bytes as f64;
     let mut idx = 0usize;
-    while value >= 1024.0 && idx + 1 < units.len() {
-        value /= 1024.0;
+    while value >= base_f && idx + 1 < units.len() {
+        value /= base_f;
         idx += 1;
     }
 
@@ -235,7 +234,39 @@ mod tests {
         assert_eq!(format_bytes_iec(ByteSize(0)), "0 B");
         assert_eq!(format_bytes_iec(ByteSize(512)), "512 B");
         assert_eq!(format_bytes_iec(ByteSize(1536)), "1.5 KiB");
+        assert_eq!(format_bytes_compact(ByteSize(512)), "512B");
+        assert_eq!(format_bytes_compact(ByteSize(1500)), "1.5K");
         assert_eq!(format_bytes_compact(ByteSize(1536)), "1.5K");
+        assert_eq!(format_bytes_compact(ByteSize(1_000_000_000)), "1.0G");
+        assert_eq!(
+            parse_bytes(&format_bytes_compact(ByteSize(1_000_000_000))).unwrap(),
+            ByteSize(1_000_000_000)
+        );
+    }
+
+    #[test]
+    fn parses_more_than_12_fractional_digits_without_truncation() {
+        // 0.0000000000009 TB = 0.9 B -> rounds to 1 B (truncating to 12 digits gave 0 B).
+        assert_eq!(parse_bytes("0.0000000000009 TB").unwrap(), ByteSize(1));
+        assert_eq!(
+            parse_bytes("1.0000000000005 TB").unwrap(),
+            ByteSize(1_000_000_000_001)
+        );
+        // Many trailing 9s below 0.5 must not spuriously round up to 1.
+        assert_eq!(
+            parse_bytes("0.49999999999999999999 B").unwrap(),
+            ByteSize(0)
+        );
+        // Long trailing zeros remain exact.
+        assert_eq!(
+            parse_bytes("1.5000000000000000000000 KiB").unwrap(),
+            ByteSize(1536)
+        );
+        // Overflow after fractional rounding is still reported honestly.
+        assert!(matches!(
+            parse_bytes("18446744073709551615.9 B"),
+            Err(ParseBytesError::Overflow)
+        ));
     }
 
     proptest! {
@@ -272,6 +303,29 @@ mod tests {
                 108_000_000
             };
             prop_assert!(reparsed.0.abs_diff(bytes) <= tolerance);
+        }
+
+        #[test]
+        fn rt28_formatted_compact_roundtrips_within_unit_tolerance(bytes in 0_u64..(1000_u64 * 1000 * 1000 * 1000 * 10)) {
+            let formatted = format_bytes_compact(ByteSize(bytes));
+            let reparsed = parse_bytes(&formatted).unwrap();
+            let tolerance = if bytes < 1000 {
+                0
+            } else if bytes < 1_000_000 {
+                51
+            } else if bytes < 1_000_000_000 {
+                50_001
+            } else if bytes < 1_000_000_000_000 {
+                50_000_001
+            } else {
+                50_000_000_001
+            };
+            prop_assert!(
+                reparsed.0.abs_diff(bytes) <= tolerance,
+                "bytes={bytes} formatted={formatted} reparsed={} diff={}",
+                reparsed.0,
+                reparsed.0.abs_diff(bytes)
+            );
         }
 
         #[test]

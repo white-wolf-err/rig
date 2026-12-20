@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use compact_str::CompactString;
@@ -6,22 +7,26 @@ use rig_core::LockStatus;
 use rustix::process::{Flock, FlockOffsetType, FlockType, fcntl_getlk};
 
 /// Checks `/var/lib/pacman/db.lck` (or custom path) without ever modifying or unlinking it.
-/// Scans `/proc` strictly for `pacman` / `libalpm` processes to avoid blaming unrelated tools.
+/// Identifies holders via open `/proc/<pid>/fd/*` links matching `lock_path` (when readable)
+/// or exact `/proc/<pid>/comm == "pacman"`, avoiding substring matches on cmdline (`F-23`).
 #[must_use]
 pub fn check_pacman_lock(lock_path: &Path) -> LockStatus {
-    if !lock_path.exists() {
-        return LockStatus::Unlocked;
+    match fs::symlink_metadata(lock_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return LockStatus::Unlocked,
+        Err(err) => {
+            return LockStatus::Unknown {
+                path: CompactString::from(lock_path.to_string_lossy()),
+                reason: CompactString::from(err.to_string()),
+            };
+        }
     }
 
-    let holder = find_proc_matching(|comm, cmdline| {
-        comm == "pacman" || cmdline.contains("pacman") || cmdline.contains("libalpm")
-    });
-
-    match holder {
+    match find_pacman_lock_holder(lock_path) {
         Some((pid, comm)) => LockStatus::Locked {
             path: CompactString::from(lock_path.to_string_lossy()),
             holder_pid: Some(pid),
-            holder_cmd: Some(comm),
+            holder_cmd: if comm.is_empty() { None } else { Some(comm) },
             possibly_stale: false,
         },
         None => LockStatus::Locked {
@@ -35,10 +40,20 @@ pub fn check_pacman_lock(lock_path: &Path) -> LockStatus {
 
 /// Checks POSIX `fcntl(F_GETLK)` write-lock status read-only (for APT/dpkg/DNF5/RPM lockfiles,
 /// which normally exist on disk even when unlocked — `RT-27b`).
+///
+/// Surfaces `EACCES`/`EPERM` and unexpected I/O errors as [`LockStatus::Unknown`] rather than
+/// silently reporting [`LockStatus::Unlocked`].
 #[must_use]
 pub fn check_fcntl_lock(lock_path: &Path) -> LockStatus {
-    let Ok(file) = File::open(lock_path) else {
-        return LockStatus::Unlocked;
+    let file = match File::open(lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return LockStatus::Unlocked,
+        Err(err) => {
+            return LockStatus::Unknown {
+                path: CompactString::from(lock_path.to_string_lossy()),
+                reason: CompactString::from(err.to_string()),
+            };
+        }
     };
 
     let query = Flock {
@@ -60,8 +75,26 @@ pub fn check_fcntl_lock(lock_path: &Path) -> LockStatus {
                 possibly_stale: false,
             }
         }
-        Ok(None) | Err(_) => LockStatus::Unlocked,
+        Ok(None) => LockStatus::Unlocked,
+        Err(err) => LockStatus::Unknown {
+            path: CompactString::from(lock_path.to_string_lossy()),
+            reason: CompactString::from(std::io::Error::from(err).to_string()),
+        },
     }
+}
+
+fn check_fcntl_lock_paths(paths: &[&str]) -> LockStatus {
+    let mut first_unknown: Option<LockStatus> = None;
+    for p in paths {
+        match check_fcntl_lock(Path::new(p)) {
+            locked @ LockStatus::Locked { .. } => return locked,
+            unknown @ LockStatus::Unknown { .. } if first_unknown.is_none() => {
+                first_unknown = Some(unknown);
+            }
+            _ => {}
+        }
+    }
+    first_unknown.unwrap_or(LockStatus::Unlocked)
 }
 
 #[must_use]
@@ -72,13 +105,7 @@ pub fn check_apt_locks() -> LockStatus {
         "/var/cache/apt/archives/lock",
         "/var/lib/apt/lists/lock",
     ];
-    for p in PATHS {
-        let status = check_fcntl_lock(Path::new(p));
-        if matches!(status, LockStatus::Locked { .. }) {
-            return status;
-        }
-    }
-    LockStatus::Unlocked
+    check_fcntl_lock_paths(&PATHS)
 }
 
 #[must_use]
@@ -88,13 +115,7 @@ pub fn check_dnf_locks() -> LockStatus {
         "/usr/lib/sysimage/rpm/.rpm.lock",
         "/var/lib/rpm/.rpm.lock",
     ];
-    for p in PATHS {
-        let status = check_fcntl_lock(Path::new(p));
-        if matches!(status, LockStatus::Locked { .. }) {
-            return status;
-        }
-    }
-    LockStatus::Unlocked
+    check_fcntl_lock_paths(&PATHS)
 }
 
 fn read_proc_comm(pid: u32) -> Option<CompactString> {
@@ -107,11 +128,31 @@ fn read_proc_comm(pid: u32) -> Option<CompactString> {
     }
 }
 
-fn find_proc_matching<F>(pred: F) -> Option<(u32, CompactString)>
-where
-    F: Fn(&str, &str) -> bool,
-{
+fn proc_has_open_path(pid: u32, lock_path: &Path, canonical_target: Option<&Path>) -> bool {
+    let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for fd in fds.flatten() {
+        let Ok(target) = fs::read_link(fd.path()) else {
+            continue;
+        };
+        if target == lock_path {
+            return true;
+        }
+        if let Some(canon) = canonical_target
+            && target == canon
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_pacman_lock_holder(lock_path: &Path) -> Option<(u32, CompactString)> {
+    let self_pid = std::process::id();
+    let canonical_target = fs::canonicalize(lock_path).ok();
     let entries = fs::read_dir("/proc").ok()?;
+    let mut comm_match: Option<(u32, CompactString)> = None;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -120,24 +161,56 @@ where
         let Ok(pid) = name_str.parse::<u32>() else {
             continue;
         };
+        if pid == self_pid {
+            continue;
+        }
         let comm = read_proc_comm(pid).unwrap_or_default();
-        let cmdline_bytes = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let cmdline = String::from_utf8_lossy(&cmdline_bytes).replace('\0', " ");
-        if pred(comm.as_str(), &cmdline) {
+        if proc_has_open_path(pid, lock_path, canonical_target.as_deref()) {
             return Some((pid, comm));
         }
+        if comm_match.is_none() && comm == "pacman" {
+            comm_match = Some((pid, comm));
+        }
     }
-    None
+    comm_match
 }
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::fs::{OpenOptions, Permissions};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    use rustix::process::getuid;
     use tempfile::TempDir;
 
     use super::*;
+
+    const HELPER_ENV: &str = "RIG_TEST_FCNTL_LOCK_PATH";
+
+    #[test]
+    fn rt27b_child_lock_helper() {
+        let Ok(path) = env::var(HELPER_ENV) else {
+            return;
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open lockfile in helper");
+        fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive)
+            .expect("acquire fcntl F_SETLK write lock");
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "LOCKED").expect("signal parent");
+        stdout.flush().expect("flush signal");
+
+        // Keep lock held until parent closes stdin.
+        let mut sink = [0_u8; 1];
+        let _ = std::io::stdin().read(&mut sink);
+    }
 
     #[test]
     fn rt27b_existing_unlocked_file_reports_unlocked_and_live_fcntl_lock_reports_locked() {
@@ -148,28 +221,30 @@ mod tests {
         // File exists on disk, but nobody holds F_WRLCK -> must report Unlocked!
         assert_eq!(check_fcntl_lock(&lock_path), LockStatus::Unlocked);
 
-        // Spawn child holding POSIX fcntl(F_SETLK, F_WRLCK) across the file.
-        let mut child = Command::new("python3")
-            .arg("-c")
-            .arg(
-                "import fcntl, sys, time\n\
-                 f = open(sys.argv[1], 'r+')\n\
-                 fcntl.lockf(f, fcntl.LOCK_EX)\n\
-                 sys.stdout.write('LOCKED\\n')\n\
-                 sys.stdout.flush()\n\
-                 time.sleep(5)\n",
-            )
-            .arg(&lock_path)
+        // Re-exec this test binary as a separate child holding POSIX fcntl(F_SETLK, F_WRLCK).
+        let exe = env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "locks::tests::rt27b_child_lock_helper",
+                "--nocapture",
+            ])
+            .env(HELPER_ENV, &lock_path)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
 
-        // Wait for child to print LOCKED
-        use std::io::Read;
-        let mut buf = [0u8; 16];
-        let mut stdout = child.stdout.take().unwrap();
-        let _ = stdout.read(&mut buf);
-        std::thread::sleep(Duration::from_millis(20));
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "helper exited before reporting LOCKED");
+            if line.trim() == "LOCKED" {
+                break;
+            }
+        }
 
         let status = check_fcntl_lock(&lock_path);
         match status {
@@ -181,12 +256,32 @@ mod tests {
                 assert_eq!(holder_pid, Some(child.id()));
                 assert!(!possibly_stale);
             }
-            LockStatus::Unlocked => panic!("expected Locked while child held fcntl F_WRLCK"),
+            other => panic!("expected Locked while child held fcntl F_WRLCK, got {other:?}"),
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
+        // Closing child stdin releases the lock and exits cleanly.
+        drop(child.stdin.take());
+        let exit = child.wait().unwrap();
+        assert!(exit.success());
         assert_eq!(check_fcntl_lock(&lock_path), LockStatus::Unlocked);
+    }
+
+    #[test]
+    fn fcntl_lock_surfaces_permission_denied_as_unknown() {
+        if getuid().is_root() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("restricted.lock");
+        fs::write(&lock_path, b"").unwrap();
+        fs::set_permissions(&lock_path, Permissions::from_mode(0o000)).unwrap();
+
+        let status = check_fcntl_lock(&lock_path);
+        let _ = fs::set_permissions(&lock_path, Permissions::from_mode(0o600));
+        assert!(
+            matches!(status, LockStatus::Unknown { .. }),
+            "expected Unknown on unreadable lockfile, got {status:?}"
+        );
     }
 
     #[test]
@@ -200,5 +295,65 @@ mod tests {
         assert!(matches!(status, LockStatus::Locked { .. }));
         // Never auto-delete db.lck!
         assert!(lock_path.exists());
+    }
+
+    #[test]
+    fn f23_pacman_lock_ignores_cmdline_substring_and_detects_open_fd_holder() {
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("db.lck");
+        fs::write(&lock_path, b"").unwrap();
+
+        // Spawn a process with "pacman" and "libalpm" in argv that does NOT open db.lck.
+        let mut decoy = Command::new("sh")
+            .args(["-c", "sleep 5", "decoy", "pacman", "libalpm"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let status = check_pacman_lock(&lock_path);
+        let _ = decoy.kill();
+        let _ = decoy.wait();
+        match status {
+            LockStatus::Locked {
+                holder_pid,
+                possibly_stale,
+                ..
+            } => {
+                assert_ne!(holder_pid, Some(decoy.id()));
+                if holder_pid.is_none() {
+                    assert!(possibly_stale);
+                }
+            }
+            other => panic!("expected Locked for existing db.lck, got {other:?}"),
+        }
+
+        // Now spawn a child that actually keeps lock_path open via fd -> detected accurately.
+        let mut holder = Command::new("sh")
+            .args(["-c", "exec 3<\"$1\"; echo READY; sleep 5", "sh"])
+            .arg(&lock_path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut reader = BufReader::new(holder.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+
+        let held_status = check_pacman_lock(&lock_path);
+        let _ = holder.kill();
+        let _ = holder.wait();
+        match held_status {
+            LockStatus::Locked {
+                holder_pid,
+                possibly_stale,
+                ..
+            } => {
+                assert_eq!(holder_pid, Some(holder.id()));
+                assert!(!possibly_stale);
+            }
+            other => panic!("expected Locked with holder pid, got {other:?}"),
+        }
     }
 }

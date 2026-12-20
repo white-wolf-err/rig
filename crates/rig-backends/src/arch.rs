@@ -1,10 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use compact_str::CompactString;
@@ -13,7 +9,6 @@ use rig_core::{
     PkgDetail, PkgKey, PkgScope, PkgStep, ProgressSignal, ProgressState, ValidationStatus,
     parse_bytes, reconcile_installed,
 };
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
@@ -21,6 +16,7 @@ use crate::backend::{
     CommandSpec, ExecOpts, ProgressExtractor, QueryContext, TxPlan, TxRequest,
 };
 use crate::cache::SourceStamp;
+use crate::util::{find_in_path, run_capture, stat_source_stamp};
 
 /// Default host paths for an Arch Linux / CachyOS system.
 #[derive(Debug, Clone)]
@@ -58,17 +54,6 @@ impl ArchBackendConfig {
             extra_protected: Vec::new(),
         }
     }
-}
-
-fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 /// Arch / CachyOS package backend powered by `pacman`, optional `expac`, and `checkupdates`.
@@ -149,8 +134,10 @@ impl ArchBackend {
     ) -> Result<Vec<Package>, BackendError> {
         if let Some(expac) = &self.cfg.expac_bin {
             let args = vec!["-S".to_string(), "%r\t%n\t%v\t%m\t%k\t%d".to_string()];
-            if let Ok(out) = self.run_cached(ctx, expac, &args, &[0], cancel).await {
-                return Ok(parse_expac_sync_output(&out.stdout));
+            match self.run_cached(ctx, expac, &args, &[0], cancel).await {
+                Ok(out) => return Ok(parse_expac_sync_output(&out.stdout)),
+                Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+                Err(_) => {}
             }
         }
         let args = vec![
@@ -189,17 +176,18 @@ impl ArchBackend {
 
         let size_fut = async {
             let Some(expac) = &self.cfg.expac_bin else {
-                return HashMap::new();
+                return Ok::<HashMap<String, ByteSize>, BackendError>(HashMap::new());
             };
             let args = vec!["-Q".to_string(), "%n\t%m".to_string()];
             match self.run_cached(ctx, expac, &args, &[0], cancel).await {
-                Ok(out) => parse_expac_installed_sizes(&out.stdout),
-                Err(_) => HashMap::new(),
+                Ok(out) => Ok(parse_expac_installed_sizes(&out.stdout)),
+                Err(BackendError::Cancelled) => Err(BackendError::Cancelled),
+                Err(_) => Ok(HashMap::new()),
             }
         };
 
-        let (installed_res, sizes) = tokio::join!(q_fut, size_fut);
-        Ok((installed_res?, sizes))
+        let (installed_res, sizes_res) = tokio::join!(q_fut, size_fut);
+        Ok((installed_res?, sizes_res?))
     }
 
     async fn query_name_set(
@@ -260,16 +248,20 @@ impl ArchBackend {
     ) -> Result<BTreeMap<String, CompactString>, BackendError> {
         if let Some(checkupdates) = &self.cfg.checkupdates_bin {
             let args = vec!["--nocolor".to_string()];
-            if let Ok(out) = self
+            match self
                 .run_cached(ctx, checkupdates, &args, &[0, 1, 2], cancel)
                 .await
             {
-                if out.exit_code == 0 {
-                    return Ok(parse_updates_lines(&out.stdout));
+                Ok(out) => {
+                    if out.exit_code == 0 {
+                        return Ok(parse_updates_lines(&out.stdout));
+                    }
+                    if out.exit_code == 2 {
+                        return Ok(BTreeMap::new());
+                    }
                 }
-                if out.exit_code == 2 {
-                    return Ok(BTreeMap::new());
-                }
+                Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+                Err(_) => {}
             }
         }
         self.query_updates_map(ctx, cancel).await
@@ -329,7 +321,11 @@ impl Backend for ArchBackend {
             self.query_updates_map(ctx, cancel),
         );
 
-        let repo_order = repo_order.unwrap_or_default();
+        let repo_order = match repo_order {
+            Ok(order) => order,
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+            Err(_) => Vec::new(),
+        };
         let sync_packages = sync_res?;
         let (installed_versions, installed_sizes) = installed_res?;
         let explicit = explicit_res?;
@@ -377,6 +373,7 @@ impl Backend for ArchBackend {
 
         let out = match run_capture(&self.cfg.pacman_bin, &args, &[0], cancel).await {
             Ok(out) => out,
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
             Err(_) if key.repo != "local" && !key.repo.is_empty() => {
                 // Fallback to `-Qi` if the user inspects a package no longer in that sync repo.
                 let fallback = vec![
@@ -399,6 +396,12 @@ impl Backend for ArchBackend {
         cancel: &CancellationToken,
     ) -> Result<TxPlan, BackendError> {
         let mut plan = TxPlan::default();
+        if (req.upgrade || !req.install.is_empty()) && !req.remove.is_empty() {
+            plan.conflicts.push(
+                "Mixed install/upgrade and remove in a single pacman transaction are not supported; run them as separate transactions.".to_string(),
+            );
+            return Ok(plan);
+        }
         let mut download_bytes: u64 = 0;
         let mut saw_download_size = false;
 
@@ -459,6 +462,7 @@ impl Backend for ArchBackend {
             }
         }
 
+        let mut remove_candidates: Vec<Package> = Vec::new();
         if !req.remove.is_empty() {
             let mut args = vec![
                 "--color".to_string(),
@@ -476,19 +480,44 @@ impl Backend for ArchBackend {
                 for line in combined.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     plan.conflicts.push(line.to_string());
                 }
-                plan.to_remove.extend(req.remove.iter().cloned());
+                for key in &req.remove {
+                    plan.to_remove.push(key.clone());
+                    remove_candidates.push(Package {
+                        key: key.clone(),
+                        version: CompactString::default(),
+                        installed_version: None,
+                        desc: CompactString::default(),
+                        installed_size: None,
+                        download_size: None,
+                        installed: true,
+                        explicit: false,
+                        orphan: false,
+                        foreign: false,
+                        has_update: false,
+                    });
+                }
             } else {
                 for line in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     let mut parts = line.split_whitespace();
                     let Some(name) = parts.next() else {
                         continue;
                     };
-                    plan.to_remove.push(PkgKey::new(
-                        BackendId::Arch,
-                        "local",
-                        PkgScope::System,
-                        name,
-                    ));
+                    let ver = parts.next().map(CompactString::new);
+                    let key = PkgKey::new(BackendId::Arch, "local", PkgScope::System, name);
+                    plan.to_remove.push(key.clone());
+                    remove_candidates.push(Package {
+                        key,
+                        version: ver.clone().unwrap_or_default(),
+                        installed_version: ver,
+                        desc: CompactString::default(),
+                        installed_size: None,
+                        download_size: None,
+                        installed: true,
+                        explicit: false,
+                        orphan: false,
+                        foreign: false,
+                        has_update: false,
+                    });
                 }
             }
         }
@@ -497,19 +526,12 @@ impl Backend for ArchBackend {
             plan.download_size = Some(ByteSize(download_bytes));
         }
 
-        // Flag protected packages if removal targets them.
-        if !plan.to_remove.is_empty() {
-            let critical: BTreeSet<&str> = ["pacman", "glibc", "systemd", "linux", "filesystem"]
-                .into_iter()
-                .collect();
+        // Reuse `protected_packages` so `bash`, kernel variants, `extra_protected`, and running
+        // kernel checks stay single-source.
+        if !remove_candidates.is_empty() {
+            let protected = self.protected_packages(&remove_candidates);
             for key in &plan.to_remove {
-                if critical.contains(key.name.as_str())
-                    || self
-                        .cfg
-                        .extra_protected
-                        .iter()
-                        .any(|p| p == key.name.as_str())
-                {
+                if protected.contains(key) {
                     plan.warnings.push(format!(
                         "Protected package '{}' requires typing exact CONFIRM before removal.",
                         key.name
@@ -567,7 +589,7 @@ impl Backend for ArchBackend {
     }
 
     fn make_progress_extractor(&self) -> Box<dyn ProgressExtractor> {
-        Box::new(PacmanProgressExtractor)
+        Box::new(PacmanProgressExtractor::default())
     }
 
     fn check_locks(&self) -> LockStatus {
@@ -633,11 +655,15 @@ fn format_install_target(key: &PkgKey) -> String {
 
 /// Conservative pacman live-output progress extractor.
 ///
-/// UNVERIFIED: Only `pacman -Si` has a live recorded PTY fixture in `tests/fixtures/pacman/`
-/// as of M2; install/upgrade/remove line patterns below follow `pacman(8)`/upstream source
-/// formatting and remain marked UNVERIFIED until real install/remove PTY fixtures are captured.
+/// Phase transitions for single-package install/remove (`:: Retrieving packages...`,
+/// `checking keyring...`, `checking package integrity...`, `:: Processing package changes...`,
+/// `installing <pkg>...`, `removing <pkg>...`, and `:: Running post-transaction hooks...`) are
+/// verified against real `pacman v7.1.0` PTY fixtures under `tests/fixtures/pacman/`.
+/// Download progress stays honestly indeterminate unless real byte counts are observed.
 #[derive(Debug, Default)]
-pub struct PacmanProgressExtractor;
+pub struct PacmanProgressExtractor {
+    current_pkg: Option<PkgKey>,
+}
 
 impl ProgressExtractor for PacmanProgressExtractor {
     fn observe_line(&mut self, line: &str, state: &mut ProgressState) {
@@ -648,42 +674,136 @@ impl ProgressExtractor for PacmanProgressExtractor {
 
         let observed_at = state.elapsed;
 
-        // UNVERIFIED: `:: Synchronizing package databases...`
+        // UNVERIFIED: `:: Synchronizing package databases...` (no `-Syu` fixture recorded yet).
         if trimmed.starts_with(":: Synchronizing package databases") {
             set_phase_active(state, PhaseKind::Sync, "Syncing databases");
             return;
         }
-        // UNVERIFIED: `:: Retrieving packages...`
         if trimmed.starts_with(":: Retrieving packages") {
-            mark_phase_done(state, PhaseKind::Sync);
+            if matches!(
+                state
+                    .phases
+                    .iter()
+                    .find(|p| p.kind == PhaseKind::Sync)
+                    .map(|p| &p.status),
+                Some(PhaseStatus::Active(_))
+            ) {
+                mark_phase_done(state, PhaseKind::Sync);
+            }
             set_phase_active(state, PhaseKind::Download, "Retrieving packages");
             return;
         }
-        // UNVERIFIED: `checking keyring...` / `checking package integrity...`
         if trimmed.starts_with("checking keyring")
             || trimmed.starts_with("checking package integrity")
         {
-            mark_phase_done(state, PhaseKind::Download);
+            if matches!(
+                state
+                    .phases
+                    .iter()
+                    .find(|p| p.kind == PhaseKind::Download)
+                    .map(|p| &p.status),
+                Some(PhaseStatus::Active(_))
+            ) {
+                mark_phase_done(state, PhaseKind::Download);
+            }
             set_phase_active(state, PhaseKind::Verify, "Verifying packages");
             return;
         }
-        // UNVERIFIED: `:: Running post-transaction hooks...`
+        if trimmed.starts_with(":: Processing package changes") {
+            if matches!(
+                state
+                    .phases
+                    .iter()
+                    .find(|p| p.kind == PhaseKind::Verify)
+                    .map(|p| &p.status),
+                Some(PhaseStatus::Active(_))
+            ) {
+                mark_phase_done(state, PhaseKind::Verify);
+            }
+            set_phase_active(state, PhaseKind::Install, "Processing package changes");
+            return;
+        }
         if trimmed.starts_with(":: Running post-transaction hooks") {
+            if let Some(prev) = self.current_pkg.take() {
+                let prev_finished = state.finished_pkgs;
+                state.observe_pkg_step(prev, PkgStep::Done, observed_at);
+                state.finished_pkgs = match state.total_pkgs {
+                    Some(total) => state.finished_pkgs.max(prev_finished).max(total),
+                    None => state.finished_pkgs.max(prev_finished),
+                };
+            } else if let Some(total) = state.total_pkgs {
+                state.finished_pkgs = state.finished_pkgs.max(total);
+            }
             mark_phase_done(state, PhaseKind::Install);
             set_phase_active(state, PhaseKind::Hooks, "Running hooks");
             return;
         }
 
-        // UNVERIFIED: `( 1/12) installing foo` / `(1/12) upgrading bar` / `(1/12) removing baz`
+        // Ignore package-step lines once Hooks is already active/done on repeated screen scans.
+        if furthest_active_or_done_rank(state).is_some_and(|r| r > phase_rank(PhaseKind::Install)) {
+            return;
+        }
+
+        // UNVERIFIED: multi-package `( 1/12) installing foo` / `upgrading bar` / `removing baz`.
         if let Some((done, total, pkg_name)) = parse_pacman_package_step_line(trimmed) {
-            mark_phase_done(state, PhaseKind::Verify);
+            if matches!(
+                state
+                    .phases
+                    .iter()
+                    .find(|p| p.kind == PhaseKind::Verify)
+                    .map(|p| &p.status),
+                Some(PhaseStatus::Active(_))
+            ) {
+                mark_phase_done(state, PhaseKind::Verify);
+            }
             state.total_pkgs = Some(total);
             let key = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, pkg_name);
+            let prev_finished = state.finished_pkgs;
+            if let Some(prev) = self.current_pkg.replace(key.clone())
+                && prev != key
+            {
+                state.observe_pkg_step(prev, PkgStep::Done, observed_at);
+            }
             state.observe_pkg_step(key, PkgStep::Unpacking, observed_at);
-            state.finished_pkgs = done.saturating_sub(1).min(total);
+            state.finished_pkgs = state
+                .finished_pkgs
+                .max(prev_finished)
+                .max(done.saturating_sub(1))
+                .min(total);
             set_phase_determinate(state, PhaseKind::Install, state.finished_pkgs, total);
+            return;
+        }
+
+        // Verified against `tests/fixtures/pacman/{install,remove}-figlet.bytes`:
+        // single-package lines omit `(n/m)` and print `installing figlet...` / `removing figlet...`.
+        if let Some(pkg_name) = parse_pacman_single_package_step_line(trimmed) {
+            if matches!(
+                state
+                    .phases
+                    .iter()
+                    .find(|p| p.kind == PhaseKind::Verify)
+                    .map(|p| &p.status),
+                Some(PhaseStatus::Active(_))
+            ) {
+                mark_phase_done(state, PhaseKind::Verify);
+            }
+            let key = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, pkg_name);
+            if let Some(prev) = self.current_pkg.replace(key.clone())
+                && prev != key
+            {
+                state.observe_pkg_step(prev, PkgStep::Done, observed_at);
+            }
+            state.observe_pkg_step(key, PkgStep::Unpacking, observed_at);
+            set_phase_active(state, PhaseKind::Install, "Processing package changes");
         }
     }
+}
+
+fn is_pacman_step_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "installing" | "upgrading" | "reinstalling" | "downgrading" | "removing"
+    )
 }
 
 fn parse_pacman_package_step_line(line: &str) -> Option<(u64, u64, &str)> {
@@ -694,14 +814,22 @@ fn parse_pacman_package_step_line(line: &str) -> Option<(u64, u64, &str)> {
     let total = total_s.trim().parse::<u64>().ok()?;
     let mut words = after_paren.split_whitespace();
     let verb = words.next()?;
-    if !matches!(
-        verb,
-        "installing" | "upgrading" | "reinstalling" | "downgrading" | "removing"
-    ) {
+    if !is_pacman_step_verb(verb) {
+        return None;
+    }
+    let name = words.next()?.trim_end_matches('.');
+    (!name.is_empty()).then_some((done, total, name))
+}
+
+fn parse_pacman_single_package_step_line(line: &str) -> Option<&str> {
+    let stripped = line.strip_suffix("...")?;
+    let mut words = stripped.split_whitespace();
+    let verb = words.next()?;
+    if !is_pacman_step_verb(verb) {
         return None;
     }
     let name = words.next()?;
-    Some((done, total, name))
+    (words.next().is_none() && !name.is_empty()).then_some(name)
 }
 
 fn phase_rank(kind: PhaseKind) -> usize {
@@ -762,57 +890,6 @@ fn mark_phase_done(state: &mut ProgressState, kind: PhaseKind) {
     {
         step.status = PhaseStatus::Done;
     }
-}
-
-async fn run_capture(
-    program: &Path,
-    args: &[String],
-    allowed_exit_codes: &[i32],
-    cancel: &CancellationToken,
-) -> Result<CachedCommandOutput, BackendError> {
-    if cancel.is_cancelled() {
-        return Err(BackendError::Cancelled);
-    }
-
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let child = cmd.spawn().map_err(|err| {
-        BackendError::Command(format!("failed to spawn {}: {err}", program.display()))
-    })?;
-
-    let output = tokio::select! {
-        _ = cancel.cancelled() => return Err(BackendError::Cancelled),
-        res = child.wait_with_output() => {
-            res.map_err(|err| BackendError::Command(format!("{} failed: {err}", program.display())))?
-        }
-    };
-
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-    if !allowed_exit_codes.contains(&code) {
-        return Err(BackendError::Command(format!(
-            "{} {:?} exited with {code}: {}",
-            program.display(),
-            args,
-            stderr.trim()
-        )));
-    }
-
-    Ok(CachedCommandOutput {
-        exit_code: code,
-        stdout: Arc::new(stdout),
-        stderr: Arc::new(stderr),
-    })
 }
 
 /// Parses `pacman --version` first line (e.g. `Pacman v7.1.0 - libalpm v16.0.1`).
@@ -960,41 +1037,39 @@ fn build_reconciled_packages(
         .map(|(idx, r)| (r.as_str(), idx))
         .collect();
 
-    let mut by_name: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    let mut by_name: HashMap<&str, Vec<(usize, &str, &str)>> = HashMap::new();
     for pkg in &sync_packages {
         let rank = repo_rank
             .get(pkg.key.repo.as_str())
             .copied()
             .unwrap_or(usize::MAX);
-        by_name
-            .entry(pkg.key.name.to_string())
-            .or_default()
-            .push((rank, pkg.key.repo.to_string()));
+        by_name.entry(pkg.key.name.as_str()).or_default().push((
+            rank,
+            pkg.key.repo.as_str(),
+            pkg.version.as_str(),
+        ));
     }
 
+    let mut local_only = Vec::new();
     let mut installed_entries = Vec::with_capacity(installed_versions.len());
     for (name, inst_ver) in installed_versions {
         let is_foreign = foreign.contains(name);
         let matched_repo = if is_foreign {
             None
         } else {
-            by_name.get(name).and_then(|candidates| {
+            by_name.get(name.as_str()).and_then(|candidates| {
                 // Prefer exact version match in highest-priority repo, then highest-priority repo overall.
                 candidates
                     .iter()
-                    .filter(|(_, repo)| {
-                        sync_packages.iter().any(|p| {
-                            p.key.repo == *repo && p.key.name == *name && p.version == *inst_ver
-                        })
-                    })
-                    .min_by_key(|(rank, _)| *rank)
-                    .or_else(|| candidates.iter().min_by_key(|(rank, _)| *rank))
-                    .map(|(_, repo)| repo.clone())
+                    .filter(|(_, _, ver)| *ver == inst_ver.as_str())
+                    .min_by_key(|(rank, _, _)| *rank)
+                    .or_else(|| candidates.iter().min_by_key(|(rank, _, _)| *rank))
+                    .map(|(_, repo, _)| *repo)
             })
         };
 
         let repo_name = matched_repo.unwrap_or_else(|| {
-            sync_packages.push(Package {
+            local_only.push(Package {
                 key: PkgKey::new(BackendId::Arch, "local", PkgScope::System, name.as_str()),
                 version: CompactString::new(inst_ver),
                 installed_version: Some(CompactString::new(inst_ver)),
@@ -1007,7 +1082,7 @@ fn build_reconciled_packages(
                 foreign: is_foreign,
                 has_update: false,
             });
-            "local".to_string()
+            "local"
         });
 
         installed_entries.push(InstalledEntry {
@@ -1019,6 +1094,7 @@ fn build_reconciled_packages(
             installed_size: installed_sizes.get(name).copied(),
         });
     }
+    sync_packages.extend(local_only);
 
     let mut catalog = Catalog {
         distro_id: CompactString::const_new("arch"),
@@ -1063,7 +1139,11 @@ pub fn parse_pacman_info_detail(stdout: &str) -> PkgDetail {
             let cont = line.trim();
             if !cont.is_empty() {
                 if !existing.is_empty() {
-                    existing.push(' ');
+                    if k == "Optional Deps" {
+                        existing.push('\n');
+                    } else {
+                        existing.push(' ');
+                    }
                 }
                 existing.push_str(cont);
             }
@@ -1074,9 +1154,18 @@ pub fn parse_pacman_info_detail(stdout: &str) -> PkgDetail {
         non_empty_field(&fields, "Packager").or_else(|| non_empty_field(&fields, "Maintainer"));
     detail.license = non_empty_field(&fields, "Licenses");
     detail.url = non_empty_field(&fields, "URL");
+    detail.architecture = non_empty_field(&fields, "Architecture");
+    detail.build_date = non_empty_field(&fields, "Build Date");
+    detail.install_date = non_empty_field(&fields, "Install Date");
+    detail.install_reason = non_empty_field(&fields, "Install Reason");
+    detail.validated_by = non_empty_field(&fields, "Validated By");
+    detail.groups = split_pacman_list(fields.get("Groups"));
+    detail.provides = split_pacman_list(fields.get("Provides"));
     detail.depends = split_pacman_list(fields.get("Depends On"));
+    detail.optional_deps = split_pacman_optional_deps(fields.get("Optional Deps"));
     detail.required_by = split_pacman_list(fields.get("Required By"));
     detail.conflicts = split_pacman_list(fields.get("Conflicts With"));
+    detail.replaces = split_pacman_list(fields.get("Replaces"));
     detail.installed_size = fields
         .get("Installed Size")
         .and_then(|s| parse_bytes(s).ok());
@@ -1107,6 +1196,23 @@ fn split_pacman_list(val: Option<&String>) -> Vec<CompactString> {
     trimmed.split_whitespace().map(CompactString::new).collect()
 }
 
+fn split_pacman_optional_deps(val: Option<&String>) -> Vec<CompactString> {
+    let Some(s) = val else {
+        return Vec::new();
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "None" {
+        return Vec::new();
+    }
+    // `parse_pacman_info_detail` joins `Optional Deps` continuation lines with `'\n'`.
+    trimmed
+        .split('\n')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && *entry != "None")
+        .map(CompactString::new)
+        .collect()
+}
+
 /// Collects source file stamps for `/var/lib/pacman/sync/*.db` and `/var/lib/pacman/local`.
 #[must_use]
 pub fn default_sync_source_stamps(sync_dir: &Path, local_dir: &Path) -> Vec<SourceStamp> {
@@ -1126,18 +1232,6 @@ pub fn default_sync_source_stamps(sync_dir: &Path, local_dir: &Path) -> Vec<Sour
     }
     stamps.sort_by(|a, b| a.path.cmp(&b.path));
     stamps
-}
-
-fn stat_source_stamp(path: &Path) -> Option<SourceStamp> {
-    let meta = fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some(SourceStamp {
-        path: path.to_string_lossy().into_owned(),
-        size_bytes: meta.len(),
-        mtime_secs: modified.as_secs().try_into().unwrap_or(i64::MAX),
-        mtime_nanos: modified.subsec_nanos(),
-        inode: meta.ino(),
-    })
 }
 
 #[cfg(test)]
@@ -1210,9 +1304,10 @@ mod tests {
 
         for (bytes, expected) in cases {
             let mut screens = Vec::new();
+            let mut states = Vec::new();
             for chunk_size in [1_usize, 7, 4096, bytes.len()] {
                 let mut emu = AvtEmulator::new(100, 30, 500);
-                let mut ext = PacmanProgressExtractor;
+                let mut ext = PacmanProgressExtractor::default();
                 let mut state = ProgressState::new(None);
                 for chunk in bytes.chunks(chunk_size) {
                     emu.feed_bytes(chunk);
@@ -1224,22 +1319,69 @@ mod tests {
                 if let Some(total) = state.total_pkgs {
                     assert!(state.finished_pkgs <= total);
                 }
+                states.push(state);
                 screens.push(lines.join("\n"));
             }
             for s in &screens[1..] {
                 assert_eq!(s, &screens[0], "pacman VT rendering differed by chunk size");
+            }
+            for st in &states[1..] {
+                assert_eq!(st, &states[0], "pacman progress differed by chunk size");
             }
             assert!(
                 screens[0].contains(expected),
                 "expected {expected:?} in:\n{}",
                 screens[0]
             );
+            let final_state = &states[0];
+            let phase = |kind| {
+                final_state
+                    .phases
+                    .iter()
+                    .find(|p| p.kind == kind)
+                    .map(|p| &p.status)
+            };
+            match *expected {
+                "installing figlet..." => {
+                    assert_eq!(phase(PhaseKind::Download), Some(&PhaseStatus::Done));
+                    assert_eq!(phase(PhaseKind::Verify), Some(&PhaseStatus::Done));
+                    assert_eq!(phase(PhaseKind::Install), Some(&PhaseStatus::Done));
+                    assert!(matches!(
+                        phase(PhaseKind::Hooks),
+                        Some(PhaseStatus::Active(ProgressSignal::Indeterminate { .. }))
+                    ));
+                    let figlet = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, "figlet");
+                    assert_eq!(final_state.pkgs.get(&figlet), Some(&PkgStep::Done));
+                    assert_eq!(final_state.finished_pkgs, 1);
+                }
+                "removing figlet..." => {
+                    assert_eq!(phase(PhaseKind::Download), Some(&PhaseStatus::Pending));
+                    assert_eq!(phase(PhaseKind::Install), Some(&PhaseStatus::Done));
+                    assert!(matches!(
+                        phase(PhaseKind::Hooks),
+                        Some(PhaseStatus::Active(ProgressSignal::Indeterminate { .. }))
+                    ));
+                    let figlet = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, "figlet");
+                    assert_eq!(final_state.pkgs.get(&figlet), Some(&PkgStep::Done));
+                    assert_eq!(final_state.finished_pkgs, 1);
+                }
+                _ => {
+                    assert!(final_state.pkgs.is_empty());
+                    assert_eq!(final_state.finished_pkgs, 0);
+                    assert!(
+                        final_state
+                            .phases
+                            .iter()
+                            .all(|p| matches!(p.status, PhaseStatus::Pending))
+                    );
+                }
+            }
         }
     }
 
     #[test]
     fn pacman_progress_extractor_stays_monotonic_and_bounded() {
-        let mut extractor = PacmanProgressExtractor;
+        let mut extractor = PacmanProgressExtractor::default();
         let mut state = ProgressState::new(None);
         extractor.observe_line("", &mut state);
         assert_eq!(state.finished_pkgs, 0);
@@ -1248,7 +1390,7 @@ mod tests {
         extractor.observe_line(":: Retrieving packages...", &mut state);
         extractor.observe_line("(1/3) installing readline", &mut state);
         assert_eq!(state.total_pkgs, Some(3));
-        assert!(state.finished_pkgs <= 3);
+        assert_eq!(state.finished_pkgs, 0);
         // Repeated screen scans must never downgrade Install back to Download!
         extractor.observe_line(":: Retrieving packages...", &mut state);
         assert!(matches!(
@@ -1262,6 +1404,114 @@ mod tests {
         extractor.observe_line("(3/3) installing bash", &mut state);
         assert_eq!(state.finished_pkgs, 2);
         assert!(state.finished_pkgs <= 3);
+        let readline = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, "readline");
+        let bash = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, "bash");
+        assert_eq!(state.pkgs.get(&readline), Some(&PkgStep::Done));
+        assert_eq!(state.pkgs.get(&bash), Some(&PkgStep::Unpacking));
+        extractor.observe_line(":: Running post-transaction hooks...", &mut state);
+        assert_eq!(state.pkgs.get(&bash), Some(&PkgStep::Done));
+        assert_eq!(state.finished_pkgs, 3);
+
+        // Single-package `(1/1)` must finish at 1/1 once hooks begin.
+        let mut single_ext = PacmanProgressExtractor::default();
+        let mut single_state = ProgressState::new(None);
+        single_ext.observe_line("(1/1) installing foo", &mut single_state);
+        assert_eq!(single_state.total_pkgs, Some(1));
+        assert_eq!(single_state.finished_pkgs, 0);
+        single_ext.observe_line(":: Running post-transaction hooks...", &mut single_state);
+        assert_eq!(single_state.finished_pkgs, 1);
+        let foo = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, "foo");
+        assert_eq!(single_state.pkgs.get(&foo), Some(&PkgStep::Done));
+    }
+
+    #[tokio::test]
+    async fn plan_tx_rejects_mixed_requests_and_flags_bash_and_kernel_variants() {
+        let dir = TempDir::new().expect("tempdir");
+        let pacman_shim = write_executable(
+            dir.path(),
+            "pacman",
+            r#"#!/bin/sh
+echo "bash 5.3.0-1 1000"
+echo "linux-lts 6.12.0-1 2000"
+exit 0
+"#,
+        );
+        let backend = ArchBackend::new(ArchBackendConfig {
+            pacman_bin: pacman_shim,
+            expac_bin: None,
+            checkupdates_bin: None,
+            pacman_conf_bin: None,
+            sync_dir: dir.path().to_path_buf(),
+            local_dir: dir.path().to_path_buf(),
+            lock_path: dir.path().join("db.lck"),
+            os_release_path: dir.path().join("os-release"),
+            extra_protected: vec![],
+        });
+        let cancel = CancellationToken::new();
+
+        let mixed = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![PkgKey::new(
+                        BackendId::Arch,
+                        "extra",
+                        PkgScope::System,
+                        "figlet",
+                    )],
+                    remove: vec![PkgKey::new(
+                        BackendId::Arch,
+                        "local",
+                        PkgScope::System,
+                        "oldpkg",
+                    )],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .expect("mixed plan");
+        assert!(!mixed.conflicts.is_empty());
+
+        let rm = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![],
+                    remove: vec![
+                        PkgKey::new(BackendId::Arch, "local", PkgScope::System, "bash"),
+                        PkgKey::new(BackendId::Arch, "local", PkgScope::System, "linux-lts"),
+                    ],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .expect("remove plan");
+        assert!(rm.warnings.iter().any(|w| w.contains("'bash'")));
+        assert!(rm.warnings.iter().any(|w| w.contains("'linux-lts'")));
+    }
+
+    #[tokio::test]
+    async fn query_sync_packages_propagates_cancelled_from_expac() {
+        let dir = TempDir::new().expect("tempdir");
+        let expac_shim = write_executable(dir.path(), "expac", "#!/bin/sh\nexit 0\n");
+        let pacman_shim = write_executable(dir.path(), "pacman", "#!/bin/sh\nexit 0\n");
+        let backend = ArchBackend::new(ArchBackendConfig {
+            pacman_bin: pacman_shim,
+            expac_bin: Some(expac_shim),
+            checkupdates_bin: None,
+            pacman_conf_bin: None,
+            sync_dir: dir.path().to_path_buf(),
+            local_dir: dir.path().to_path_buf(),
+            lock_path: dir.path().join("db.lck"),
+            os_release_path: dir.path().join("os-release"),
+            extra_protected: vec![],
+        });
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let res = backend
+            .query_sync_packages(&QueryContext::new(), &cancel)
+            .await;
+        assert!(matches!(res, Err(BackendError::Cancelled)));
     }
 
     #[test]

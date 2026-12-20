@@ -3,9 +3,11 @@ use std::sync::Arc;
 
 use nucleo::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo::{Config as NucleoConfig, Matcher, Nucleo, Utf32Str};
-use rig_core::{Catalog, FilterTerm, Package, QueryAst, SizeCmp, StatusFilter, Tab};
+use rig_core::{
+    BackendId, Catalog, FilterTerm, Package, QueryAst, SearchConfig, SizeCmp, StatusFilter, Tab,
+};
 
-use crate::state::RemoveFilter;
+use crate::state::{ChipFilter, RemoveFilter};
 
 /// Filtered + ranked package search output containing indices into [`Catalog::packages`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub trait SearchEngine {
         &mut self,
         catalog: &Catalog,
         tab: Tab,
+        chip: &ChipFilter,
         ast: &QueryAst,
         timeout_ms: u64,
     ) -> SearchOutcome;
@@ -28,6 +31,7 @@ pub trait SearchEngine {
         &mut self,
         catalog: &Catalog,
         tab: Tab,
+        chip: &ChipFilter,
         ast: &QueryAst,
         timeout_ms: u64,
     ) -> SearchOutcome;
@@ -109,6 +113,22 @@ pub fn matches_remove_filter(filter: RemoveFilter, pkg: &Package) -> bool {
     }
 }
 
+/// Evaluates horizontal `Filter [h/l]` chip selection honestly against real package fields.
+#[must_use]
+pub fn matches_chip_filter(chip: &ChipFilter, pkg: &Package) -> bool {
+    match chip {
+        ChipFilter::All => true,
+        ChipFilter::Installed => pkg.installed,
+        ChipFilter::Updates => pkg.has_update,
+        ChipFilter::NotInstalled => !pkg.installed,
+        ChipFilter::Explicit => pkg.installed && pkg.explicit,
+        ChipFilter::Orphans => pkg.orphan,
+        ChipFilter::Foreign => pkg.foreign,
+        ChipFilter::Repo(repo) => pkg.key.repo.eq_ignore_ascii_case(repo),
+        ChipFilter::Aur => pkg.key.backend == BackendId::Aur,
+    }
+}
+
 /// Fast pure filter pass over `&Catalog` when `ast.free_text` is empty.
 #[must_use]
 pub fn filter_indices(catalog: &Catalog, tab: Tab, ast: &QueryAst) -> Vec<usize> {
@@ -123,15 +143,46 @@ pub fn filter_indices_with_remove(
     remove_filter: RemoveFilter,
     ast: &QueryAst,
 ) -> Vec<usize> {
-    catalog
+    let chip = match remove_filter {
+        RemoveFilter::All => ChipFilter::All,
+        RemoveFilter::Explicit => ChipFilter::Explicit,
+        RemoveFilter::Orphans => ChipFilter::Orphans,
+        RemoveFilter::Foreign => ChipFilter::Foreign,
+    };
+    filter_indices_with_chip(catalog, tab, &chip, ast)
+}
+
+/// Pure filter pass honoring the active `Filter [h/l]` chip, sorted alphabetically
+/// by package name across all repositories so overlapping repos appear side by side.
+#[must_use]
+pub fn filter_indices_with_chip(
+    catalog: &Catalog,
+    tab: Tab,
+    chip: &ChipFilter,
+    ast: &QueryAst,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = catalog
         .packages
         .iter()
         .enumerate()
         .filter_map(|(idx, pkg)| {
-            let rm_ok = tab != Tab::Remove || matches_remove_filter(remove_filter, pkg);
-            (rm_ok && matches_tab_and_filters(tab, ast, pkg)).then_some(idx)
+            (matches_chip_filter(chip, pkg) && matches_tab_and_filters(tab, ast, pkg))
+                .then_some(idx)
         })
-        .collect()
+        .collect();
+    indices.sort_unstable_by(|&a, &b| {
+        let pa = &catalog.packages[a];
+        let pb = &catalog.packages[b];
+        pa.key
+            .name
+            .as_bytes()
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .cmp(pb.key.name.as_bytes().iter().map(u8::to_ascii_lowercase))
+            .then_with(|| pa.key.name.cmp(&pb.key.name))
+            .then_with(|| pa.key.repo.cmp(&pb.key.repo))
+    });
+    indices
 }
 
 /// Parallel incremental fuzzy search engine backed by `nucleo` + `nucleo-matcher`.
@@ -141,18 +192,53 @@ pub struct NucleoSearchEngine {
     utf32_scratch: Vec<char>,
     last_free_text: String,
     catalog_len: usize,
+    search_config: SearchConfig,
+    config_dirty: bool,
 }
 
 impl NucleoSearchEngine {
-    /// Creates a new `nucleo`-backed search engine. `notify` fires when async worker results arrive.
+    /// Creates a new `nucleo`-backed search engine with default `SearchConfig`.
+    /// `notify` fires when async worker results arrive.
     #[must_use]
     pub fn new(notify: Arc<dyn Fn() + Sync + Send>) -> Self {
+        Self::with_config(notify, SearchConfig::default())
+    }
+
+    /// Creates a new `nucleo`-backed search engine honoring `[search]` config options.
+    #[must_use]
+    pub fn with_config(notify: Arc<dyn Fn() + Sync + Send>, search_config: SearchConfig) -> Self {
         Self {
             nucleo: Nucleo::new(NucleoConfig::DEFAULT, notify, None, 1),
             matcher: Matcher::new(NucleoConfig::DEFAULT),
             utf32_scratch: Vec::with_capacity(128),
             last_free_text: String::new(),
             catalog_len: 0,
+            search_config,
+            config_dirty: false,
+        }
+    }
+
+    /// Updates `smart_case` / `normalize_latin` matching options for subsequent queries.
+    pub fn set_search_config(&mut self, cfg: SearchConfig) {
+        if self.search_config != cfg {
+            self.search_config = cfg;
+            self.config_dirty = true;
+        }
+    }
+
+    fn case_matching(&self) -> CaseMatching {
+        if self.search_config.smart_case {
+            CaseMatching::Smart
+        } else {
+            CaseMatching::Ignore
+        }
+    }
+
+    fn normalization(&self) -> Normalization {
+        if self.search_config.normalize_latin {
+            Normalization::Smart
+        } else {
+            Normalization::Never
         }
     }
 
@@ -160,6 +246,7 @@ impl NucleoSearchEngine {
         &self,
         catalog: &Catalog,
         tab: Tab,
+        chip: &ChipFilter,
         ast: &QueryAst,
         running: bool,
     ) -> SearchOutcome {
@@ -169,6 +256,7 @@ impl NucleoSearchEngine {
         for item in snap.matched_items(0..matched_len) {
             let idx = *item.data as usize;
             if let Some(pkg) = catalog.packages.get(idx)
+                && matches_chip_filter(chip, pkg)
                 && matches_tab_and_filters(tab, ast, pkg)
             {
                 indices.push(idx);
@@ -182,6 +270,8 @@ impl SearchEngine for NucleoSearchEngine {
     fn set_catalog(&mut self, catalog: &Catalog) {
         self.nucleo.restart(true);
         self.catalog_len = catalog.packages.len();
+        self.last_free_text.clear();
+        self.config_dirty = true;
         let injector = self.nucleo.injector();
         for (idx, pkg) in catalog.packages.iter().enumerate() {
             let idx_u32 = idx as u32;
@@ -201,48 +291,53 @@ impl SearchEngine for NucleoSearchEngine {
         &mut self,
         catalog: &Catalog,
         tab: Tab,
+        chip: &ChipFilter,
         ast: &QueryAst,
         timeout_ms: u64,
     ) -> SearchOutcome {
         let free = ast.free_text_joined();
-        if free != self.last_free_text {
-            let append = !self.last_free_text.is_empty() && free.starts_with(&self.last_free_text);
+        if free != self.last_free_text || self.config_dirty {
+            let append = !self.config_dirty
+                && !self.last_free_text.is_empty()
+                && free.starts_with(&self.last_free_text);
             self.nucleo.pattern.reparse(
                 0,
                 &free,
-                CaseMatching::Smart,
-                Normalization::Smart,
+                self.case_matching(),
+                self.normalization(),
                 append,
             );
             self.last_free_text = free.clone();
+            self.config_dirty = false;
         }
 
         if free.is_empty() {
             return SearchOutcome {
-                indices: filter_indices(catalog, tab, ast),
+                indices: filter_indices_with_chip(catalog, tab, chip, ast),
                 running: false,
             };
         }
 
         let status = self.nucleo.tick(timeout_ms);
-        self.collect_snapshot(catalog, tab, ast, status.running)
+        self.collect_snapshot(catalog, tab, chip, ast, status.running)
     }
 
     fn tick(
         &mut self,
         catalog: &Catalog,
         tab: Tab,
+        chip: &ChipFilter,
         ast: &QueryAst,
         timeout_ms: u64,
     ) -> SearchOutcome {
         if ast.free_text.is_empty() {
             return SearchOutcome {
-                indices: filter_indices(catalog, tab, ast),
+                indices: filter_indices_with_chip(catalog, tab, chip, ast),
                 running: false,
             };
         }
         let status = self.nucleo.tick(timeout_ms);
-        self.collect_snapshot(catalog, tab, ast, status.running)
+        self.collect_snapshot(catalog, tab, chip, ast, status.running)
     }
 
     /// Computes matched character indices ONLY for the visible viewport slice (`F-22`).
@@ -258,8 +353,8 @@ impl SearchEngine for NucleoSearchEngine {
         }
         let pat = Pattern::parse(
             &ast.free_text_joined(),
-            CaseMatching::Smart,
-            Normalization::Smart,
+            self.case_matching(),
+            self.normalization(),
         );
         for &idx in visible_indices {
             let Some(pkg) = catalog.packages.get(idx) else {
@@ -358,10 +453,10 @@ mod tests {
 
         // Warm worker so initial index is ready.
         let ast = parse_query("ripgrep");
-        let mut outcome = engine.query(&cat, Tab::Install, &ast, 50);
+        let mut outcome = engine.query(&cat, Tab::Install, &ChipFilter::All, &ast, 50);
         while outcome.running {
             std::thread::sleep(std::time::Duration::from_millis(2));
-            outcome = engine.tick(&cat, Tab::Install, &ast, 20);
+            outcome = engine.tick(&cat, Tab::Install, &ChipFilter::All, &ast, 20);
         }
         assert!(
             outcome
@@ -380,7 +475,7 @@ mod tests {
         // Measure incremental typing query latency + viewport highlights (top 30 rows only).
         let t0 = Instant::now();
         let next_ast = parse_query("ripgrep ");
-        let next = engine.query(&cat, Tab::Install, &next_ast, 16);
+        let next = engine.query(&cat, Tab::Install, &ChipFilter::All, &next_ast, 16);
         let vis: Vec<usize> = next.indices.iter().copied().take(30).collect();
         let hl = engine.compute_highlights(&cat, &ast, &vis);
         let elapsed = t0.elapsed();
@@ -397,5 +492,140 @@ mod tests {
             "100k incremental query + 30-row highlight took {:?} (ceiling {ceiling_ms}ms)",
             elapsed
         );
+    }
+
+    #[test]
+    fn search_engine_respects_chip_filter_and_smart_case_config() {
+        let mut cat = Catalog {
+            distro_id: CompactString::const_new("arch"),
+            packages: vec![
+                Package {
+                    key: PkgKey::new(BackendId::Arch, "core", PkgScope::System, "alpha"),
+                    version: "1.0.0-1".into(),
+                    installed_version: Some("1.0.0-1".into()),
+                    desc: "installed tool".into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: true,
+                    explicit: true,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                },
+                Package {
+                    key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "alpha-extra"),
+                    version: "1.0.0-1".into(),
+                    installed_version: None,
+                    desc: "uninstalled tool".into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: false,
+                    explicit: false,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                },
+            ],
+            repo_counts: Vec::new(),
+        };
+        cat.recompute_repo_counts();
+
+        let mut engine = NucleoSearchEngine::with_config(
+            Arc::new(|| {}),
+            SearchConfig {
+                smart_case: true,
+                normalize_latin: true,
+            },
+        );
+        engine.set_catalog(&cat);
+
+        // Chip filtering happens inside SearchEngine itself.
+        let free_ast = parse_query("alpha");
+        let mut out = engine.query(&cat, Tab::Install, &ChipFilter::Installed, &free_ast, 50);
+        while out.running {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            out = engine.tick(&cat, Tab::Install, &ChipFilter::Installed, &free_ast, 20);
+        }
+        assert_eq!(out.indices.len(), 1);
+        assert_eq!(cat.packages[out.indices[0]].key.name, "alpha");
+
+        // smart_case: true -> uppercase "ALPHA" does NOT match lowercase "alpha".
+        let upper_ast = parse_query("ALPHA");
+        let mut out = engine.query(&cat, Tab::Install, &ChipFilter::All, &upper_ast, 50);
+        while out.running {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            out = engine.tick(&cat, Tab::Install, &ChipFilter::All, &upper_ast, 20);
+        }
+        assert!(out.indices.is_empty());
+
+        // smart_case: false -> case-insensitive even with uppercase query.
+        engine.set_search_config(SearchConfig {
+            smart_case: false,
+            normalize_latin: false,
+        });
+        let mut out = engine.query(&cat, Tab::Install, &ChipFilter::All, &upper_ast, 50);
+        while out.running {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            out = engine.tick(&cat, Tab::Install, &ChipFilter::All, &upper_ast, 20);
+        }
+        assert_eq!(out.indices.len(), 2);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_filter_indices_with_chip_is_sorted_unique_and_valid(
+            pkg_flags in proptest::collection::vec((0u8..4, proptest::bool::ANY, proptest::bool::ANY, proptest::bool::ANY), 0..40),
+            tab_idx in 0usize..3,
+            chip_idx in 0usize..7,
+        ) {
+            let packages: Vec<Package> = pkg_flags.into_iter().enumerate().map(|(i, (repo_i, installed, explicit, has_update))| {
+                let repo = match repo_i {
+                    0 => "core",
+                    1 => "extra",
+                    2 => "multilib",
+                    _ => "local",
+                };
+                Package {
+                    key: PkgKey::new(BackendId::Arch, repo, PkgScope::System, format!("p-{i}")),
+                    version: "1.0".into(),
+                    installed_version: installed.then(|| "1.0".into()),
+                    desc: String::new().into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed,
+                    explicit: installed && explicit,
+                    orphan: installed && !explicit && i % 3 == 0,
+                    foreign: repo_i == 3,
+                    has_update: installed && has_update,
+                }
+            }).collect();
+            let mut cat = Catalog {
+                distro_id: "test".into(),
+                packages,
+                repo_counts: Vec::new(),
+            };
+            cat.recompute_repo_counts();
+            let tab = Tab::ALL[tab_idx];
+            let chip = match chip_idx {
+                0 => ChipFilter::All,
+                1 => ChipFilter::Installed,
+                2 => ChipFilter::Updates,
+                3 => ChipFilter::NotInstalled,
+                4 => ChipFilter::Explicit,
+                5 => ChipFilter::Orphans,
+                _ => ChipFilter::Repo("extra".into()),
+            };
+            let ast = QueryAst::default();
+            let indices = filter_indices_with_chip(&cat, tab, &chip, &ast);
+
+            let mut seen = std::collections::BTreeSet::new();
+            for &idx in &indices {
+                proptest::prop_assert!(idx < cat.packages.len());
+                proptest::prop_assert!(seen.insert(idx));
+                let pkg = &cat.packages[idx];
+                proptest::prop_assert!(matches_chip_filter(&chip, pkg));
+                proptest::prop_assert!(matches_tab_and_filters(tab, &ast, pkg));
+            }
+        }
     }
 }

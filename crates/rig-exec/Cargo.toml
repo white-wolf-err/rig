@@ -23,4 +23,9 @@ utf8parse.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "vt_replay"
+harness = false

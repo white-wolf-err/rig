@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::Arc;
@@ -25,6 +26,11 @@ use crate::vt::{AvtEmulator, TerminalEmulator};
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
 const READ_BUFFER_SIZE: usize = 1024 * 1024;
 const DEFAULT_POST_EXIT_SILENCE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Delay after `SIGINT` before escalating to `SIGTERM` (Brief §5.2).
+pub const CANCEL_INT_TO_TERM: Duration = Duration::from_secs(3);
+/// Delay after `SIGTERM` before escalating to `SIGKILL` (`3 s + 5 s = 8 s` total, Brief §5.2).
+pub const CANCEL_TERM_TO_KILL: Duration = Duration::from_secs(5);
+const DROP_TERM_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum PtyExecError {
@@ -168,37 +174,59 @@ impl PtyController {
     }
 
     pub fn signal_group(&self, sig: Signal) -> io::Result<()> {
+        if self.has_exited() {
+            return Ok(());
+        }
         if let Some(pid) = Pid::from_raw(self.pgid) {
             if matches!(sig, Signal::INT | Signal::TERM | Signal::KILL) {
                 self.interrupted.store(true, Ordering::Release);
             }
-            kill_process_group(pid, sig).map_err(io::Error::from)?;
+            match kill_process_group(pid, sig) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::SRCH) if self.has_exited() => {}
+                Err(err) => return Err(io::Error::from(err)),
+            }
         }
         Ok(())
     }
 
-    /// Escalates cancellation cleanly: `SIGINT` -> 3 s `SIGTERM` -> 5 s `SIGKILL` (Brief §5.2).
+    /// Escalates cancellation cleanly: `SIGINT` -> 3 s `SIGTERM` -> 5 s `SIGKILL` (8 s total, Brief §5.2).
     pub fn cancel_with_escalation(&self) -> io::Result<()> {
+        self.cancel_with_timeouts(CANCEL_INT_TO_TERM, CANCEL_TERM_TO_KILL)
+    }
+
+    /// Escalates cancellation (`SIGINT` -> `int_to_term` -> `SIGTERM` -> `term_to_kill` -> `SIGKILL`).
+    pub fn cancel_with_timeouts(
+        &self,
+        int_to_term: Duration,
+        term_to_kill: Duration,
+    ) -> io::Result<()> {
         let _ = self.signal_group(Signal::INT);
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
-            if self.has_exited() {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(50));
+        if self.wait_for_exit(int_to_term) {
+            return Ok(());
         }
 
         let _ = self.signal_group(Signal::TERM);
-        let term_start = Instant::now();
-        while term_start.elapsed() < Duration::from_secs(5) {
-            if self.has_exited() {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(50));
+        if self.wait_for_exit(term_to_kill) {
+            return Ok(());
         }
 
         let _ = self.signal_group(Signal::KILL);
         Ok(())
+    }
+
+    fn wait_for_exit(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.has_exited() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
     }
 }
 
@@ -255,12 +283,9 @@ impl PtyHandle {
                 .env("COLORTERM", "truecolor");
         }
         for (k, v) in &spec.env {
-            if k == "RIG_SUDO_PASS"
-                || (spec.scrub_askpass_env && (k == "SUDO_ASKPASS" || k == "SSH_ASKPASS"))
+            if matches!(k.as_str(), "RIG_SUDO_PASS" | "COLUMNS" | "LINES")
+                || (spec.scrub_askpass_env && matches!(k.as_str(), "SUDO_ASKPASS" | "SSH_ASKPASS"))
             {
-                continue;
-            }
-            if spec.scrub_askpass_env && (k == "SUDO_ASKPASS" || k == "SSH_ASKPASS") {
                 continue;
             }
             cmd = cmd.env(k, v);
@@ -292,6 +317,8 @@ impl PtyHandle {
                     .create(true)
                     .write(true)
                     .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(OFlags::NOFOLLOW.bits() as i32)
                     .open(path)?;
                 Some(BufWriter::new(file))
             }
@@ -386,6 +413,14 @@ impl PtyHandle {
         self.ctrl.cancel_with_escalation()
     }
 
+    pub fn cancel_with_timeouts(
+        &self,
+        int_to_term: Duration,
+        term_to_kill: Duration,
+    ) -> io::Result<()> {
+        self.ctrl.cancel_with_timeouts(int_to_term, term_to_kill)
+    }
+
     /// Waits for child exit AND full `EIO`/EOF PTY drain so trailing diagnostics are never lost.
     pub fn wait(mut self) -> io::Result<PtyCompletion> {
         let exit_status = if let Some(handle) = self.waiter_handle.take() {
@@ -427,6 +462,9 @@ impl Drop for PtyHandle {
         if let Some(handle) = self.waiter_handle.take() {
             if !self.has_exited() {
                 let _ = self.signal_group(Signal::TERM);
+                if !self.ctrl.wait_for_exit(DROP_TERM_GRACE) {
+                    let _ = self.signal_group(Signal::KILL);
+                }
             }
             let _ = handle.join();
         }
@@ -457,9 +495,11 @@ fn run_reader_loop(
 
     let mut read_buf = vec![0_u8; READ_BUFFER_SIZE];
     let mut last_bytes_at = Instant::now();
+    let mut exited_at: Option<Instant> = None;
     let mut last_publish_at = Instant::now();
     let mut snap_dirty = false;
     let mut wake_buf = [0_u8; 64];
+    let mut transcript_err: Option<io::Error> = None;
 
     loop {
         let mut pty_ref: &Pty = &pty;
@@ -467,8 +507,11 @@ fn run_reader_loop(
             Ok(0) => break,
             Ok(n) => {
                 last_bytes_at = Instant::now();
-                if let Some(writer) = transcript.as_mut() {
-                    let _ = writer.write_all(&read_buf[..n]);
+                if let Some(writer) = transcript.as_mut()
+                    && let Err(err) = writer.write_all(&read_buf[..n])
+                {
+                    transcript_err.get_or_insert(err);
+                    transcript = None;
                 }
                 for chunk in read_buf[..n].chunks(MAX_LOCKED_READ) {
                     {
@@ -496,7 +539,9 @@ fn run_reader_loop(
                 }
                 let exited = child_exited.load(Ordering::Acquire);
                 if exited {
-                    let remaining = silence_timeout.saturating_sub(last_bytes_at.elapsed());
+                    let since_exit = *exited_at.get_or_insert_with(Instant::now);
+                    let silence_origin = since_exit.max(last_bytes_at);
+                    let remaining = silence_timeout.saturating_sub(silence_origin.elapsed());
                     if remaining.is_zero() {
                         break;
                     }
@@ -534,8 +579,13 @@ fn run_reader_loop(
     if snap_dirty {
         publish_snapshot(&shared, &snap_tx);
     }
-    if let Some(writer) = transcript.as_mut() {
-        let _ = writer.flush();
+    if let Some(writer) = transcript.as_mut()
+        && let Err(err) = writer.flush()
+    {
+        transcript_err.get_or_insert(err);
+    }
+    if let Some(err) = transcript_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -633,5 +683,96 @@ mod tests {
         let done = handle.wait().unwrap();
         assert!(done.exit_status.success());
         assert!(rx.borrow_and_update().dirty_gen > 0);
+    }
+
+    #[test]
+    fn rt04_delayed_post_exit_output_after_long_silence_uses_exited_at() {
+        let mut spec = PtyCommandSpec::new("sh");
+        spec.args = vec![
+            "-c".into(),
+            // Child emits nothing for 600ms (> 450ms timeout), then spawns a grandchild that prints 250ms after exit.
+            "sleep 0.6; (sleep 0.25; printf 'LATE_OK\\n') & exit 0".into(),
+        ];
+        spec.post_exit_silence_timeout = Duration::from_millis(450);
+        let handle = PtyHandle::spawn(spec).unwrap();
+        let done = handle.wait().unwrap();
+        assert!(done.exit_status.success());
+        assert!(
+            done.tail_lines.iter().any(|l| l == "LATE_OK"),
+            "missing post-exit LATE_OK in {:?}",
+            done.tail_lines
+        );
+    }
+
+    #[test]
+    fn transcript_created_with_0600_and_refuses_symlink() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let transcript = dir.path().join("tx.log");
+        let mut spec = PtyCommandSpec::new("sh").args(["-c", "printf 'HELLO_TX\\n'"]);
+        spec.transcript_path = Some(transcript.clone());
+        let done = PtyHandle::spawn(spec).unwrap().wait().unwrap();
+        assert!(done.exit_status.success());
+        let mode = std::fs::metadata(&transcript).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let raw = std::fs::read_to_string(&transcript).unwrap();
+        assert!(raw.contains("HELLO_TX"));
+
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&transcript, &link).unwrap();
+        let mut spec_link = PtyCommandSpec::new("sh").args(["-c", "true"]);
+        spec_link.transcript_path = Some(link);
+        let err = match PtyHandle::spawn(spec_link) {
+            Ok(_) => panic!("symlink transcript must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, PtyExecError::Io(ref io_err) if io_err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())),
+            "expected ELOOP, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn cancel_with_timeouts_escalates_and_drop_kills_term_ignoring_child() {
+        let spec = PtyCommandSpec::new("sh").args(["-c", "trap '' INT TERM; echo ARMED; sleep 30"]);
+        let handle = PtyHandle::spawn(spec).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let t0 = Instant::now();
+        handle
+            .cancel_with_timeouts(Duration::from_millis(80), Duration::from_millis(80))
+            .unwrap();
+        let done = handle.wait().unwrap();
+        assert!(done.interrupted);
+        assert!(!done.exit_status.success());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // Drop on a child ignoring SIGTERM must escalate to SIGKILL after DROP_TERM_GRACE.
+        let spec_drop =
+            PtyCommandSpec::new("sh").args(["-c", "trap '' TERM; echo ARMED; sleep 30"]);
+        let handle_drop = PtyHandle::spawn(spec_drop).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let t1 = Instant::now();
+        drop(handle_drop);
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "Drop hung for {:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[test]
+    fn rt13_coalesced_snapshots_preserve_final_frame() {
+        let spec = PtyCommandSpec::new("sh").args([
+            "-c",
+            "i=0; while [ \"$i\" -lt 200 ]; do printf '\\rframe=%03d' \"$i\"; i=$((i+1)); done; printf '\\rFINAL_FRAME\\n'",
+        ]);
+        let handle = PtyHandle::spawn(spec).unwrap();
+        let done = handle.wait().unwrap();
+        assert!(done.exit_status.success());
+        let lines = done.final_snapshot.plain_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("FINAL_FRAME")),
+            "missing FINAL_FRAME in {lines:?}"
+        );
     }
 }

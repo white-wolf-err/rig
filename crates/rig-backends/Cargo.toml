@@ -14,11 +14,16 @@ compact_str.workspace = true
 rig-core.workspace = true
 rig-exec.workspace = true
 rkyv.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 proptest.workspace = true
-tempfile.workspace = true
 tokio.workspace = true
+
+[[bench]]
+name = "cache_load"
+harness = false

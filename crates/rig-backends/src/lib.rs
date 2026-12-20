@@ -23,6 +23,7 @@ pub use aur::{
 pub use backend::{
     Backend, BackendCaps, BackendDetection, BackendError, BackendRegistry, BackendSnapshot,
     CachedCommandOutput, CommandSpec, ExecOpts, ProgressExtractor, QueryContext, TxPlan, TxRequest,
+    derive_applied_changes,
 };
 pub use cache::{
     CACHE_MAGIC, CACHE_SCHEMA_VERSION, CacheHeader, CacheMissReason, CacheReadOutcome,

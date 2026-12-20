@@ -376,13 +376,13 @@ pub const KANAGAWA_WAVE: PaletteSpec = PaletteSpec {
 };
 
 pub const BUILTIN_THEMES: [&str; 7] = [
+    "terminal",
     "tokyo-night",
     "catppuccin-mocha",
     "gruvbox-dark",
     "nord",
     "rose-pine",
     "kanagawa-wave",
-    "terminal",
 ];
 
 /// Resolved runtime theme ready for zero-allocation widget styling.
@@ -547,26 +547,36 @@ impl ResolvedTheme {
                 .fg(self.border_focus)
                 .add_modifier(self.focus_modifiers)
         } else {
-            Style::default().fg(self.border_ui)
+            Style::default().fg(self.border)
         }
     }
 
     #[must_use]
     pub fn tab_style(&self, active: bool) -> Style {
         if active {
-            if self.monochrome || self.depth == ColorDepth::Ansi16 {
-                Style::default()
-                    .fg(self.accent)
-                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            if self.monochrome {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
             } else {
                 Style::default()
-                    .fg(self.surface)
-                    .bg(self.accent)
-                    .add_modifier(Modifier::BOLD)
+                    .fg(self.accent)
+                    .bg(self.surface)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
             }
         } else {
-            self.muted_style()
+            Style::default().fg(self.text_muted).bg(self.surface)
         }
+    }
+
+    #[must_use]
+    pub fn keycap_style(&self, active: bool) -> Style {
+        Style::default()
+            .fg(if active { self.accent } else { self.text })
+            .add_modifier(Modifier::BOLD)
+    }
+
+    #[must_use]
+    pub fn pill_style(&self, fg: Color) -> Style {
+        Style::default().fg(fg).add_modifier(Modifier::BOLD)
     }
 
     #[must_use]
@@ -600,6 +610,228 @@ impl ResolvedTheme {
     pub fn repo_badge_style(&self, repo: &str) -> Style {
         Style::default().fg(self.repo_color(repo))
     }
+}
+
+/// Owned hex-string theme override parsed externally (e.g., from TOML in `rig`).
+/// Missing optional fields inherit from `base` (defaults to `TOKYO_NIGHT`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThemeOverride {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub base: Option<String>,
+    pub surface: Option<String>,
+    pub bg: Option<String>,
+    pub surface_alt: Option<String>,
+    pub selection_bg: Option<String>,
+    pub selection_fg: Option<String>,
+    pub text: Option<String>,
+    pub text_muted: Option<String>,
+    pub accent: Option<String>,
+    pub accent_alt: Option<String>,
+    pub success: Option<String>,
+    pub warning: Option<String>,
+    pub danger: Option<String>,
+    pub info: Option<String>,
+    pub border: Option<String>,
+    pub border_ui: Option<String>,
+    pub border_focus: Option<String>,
+    pub repo_core: Option<String>,
+    pub repo_extra: Option<String>,
+    pub repo_multilib: Option<String>,
+    pub repo_aur: Option<String>,
+    pub repo_thirdparty: Option<String>,
+}
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex color string into `(r, g, b)`.
+pub fn parse_hex_rgb(raw: &str) -> Result<(u8, u8, u8), String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.is_ascii() {
+        return Err(format!(
+            "invalid hex color '{raw}' (expected #RRGGBB or RRGGBB)"
+        ));
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16)
+        .map_err(|_| format!("invalid hex color '{raw}' (bad red channel)"))?;
+    let g = u8::from_str_radix(&hex[2..4], 16)
+        .map_err(|_| format!("invalid hex color '{raw}' (bad green channel)"))?;
+    let b = u8::from_str_radix(&hex[4..6], 16)
+        .map_err(|_| format!("invalid hex color '{raw}' (bad blue channel)"))?;
+    Ok((r, g, b))
+}
+
+/// Maps an RGB triple to the nearest non-ANSI-16 `xterm-256` palette entry (16..=255).
+#[must_use]
+pub fn rgb_to_xterm256(r: u8, g: u8, b: u8) -> u8 {
+    let cube_vals: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let nearest_idx = |v: u8| -> usize {
+        let mut best_i = 0usize;
+        let mut best_d = u16::MAX;
+        for (i, &cv) in cube_vals.iter().enumerate() {
+            let d = v.abs_diff(cv) as u16;
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        best_i
+    };
+    let ri = nearest_idx(r);
+    let gi = nearest_idx(g);
+    let bi = nearest_idx(b);
+    let cr = cube_vals[ri];
+    let cg = cube_vals[gi];
+    let cb = cube_vals[bi];
+    let dist_sq = |a: (u8, u8, u8), c: (u8, u8, u8)| -> u32 {
+        let dr = i32::from(a.0) - i32::from(c.0);
+        let dg = i32::from(a.1) - i32::from(c.1);
+        let db = i32::from(a.2) - i32::from(c.2);
+        (dr * dr + dg * dg + db * db) as u32
+    };
+    let cube_code = (16 + 36 * ri + 6 * gi + bi) as u8;
+    let cube_dist = dist_sq((r, g, b), (cr, cg, cb));
+
+    let avg = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+    let gray_step = ((avg.saturating_sub(8) + 5) / 10).min(23) as u8;
+    let gv = 8 + 10 * gray_step;
+    let gray_dist = dist_sq((r, g, b), (gv, gv, gv));
+
+    if gray_dist < cube_dist {
+        232 + gray_step
+    } else {
+        cube_code
+    }
+}
+
+/// Returns the built-in truecolor `PaletteSpec` matching `id`, if any.
+#[must_use]
+pub fn builtin_palette(id: &str) -> Option<&'static PaletteSpec> {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "tokyo-night" | "tokyonight" => Some(&TOKYO_NIGHT),
+        "catppuccin-mocha" | "catppuccin" => Some(&CATPPUCCIN_MOCHA),
+        "gruvbox-dark" | "gruvbox" => Some(&GRUVBOX_DARK),
+        "nord" => Some(&NORD),
+        "rose-pine" | "rosepine" => Some(&ROSE_PINE),
+        "kanagawa-wave" | "kanagawa" => Some(&KANAGAWA_WAVE),
+        _ => None,
+    }
+}
+
+fn parse_override_color(
+    field: &str,
+    value: Option<&str>,
+    fallback: ThemeColor,
+) -> Result<ThemeColor, String> {
+    match value {
+        None => Ok(fallback),
+        Some(raw) => {
+            let (r, g, b) = parse_hex_rgb(raw).map_err(|e| format!("theme.{field}: {e}"))?;
+            Ok(ThemeColor::new(r, g, b, rgb_to_xterm256(r, g, b)))
+        }
+    }
+}
+
+/// Validates a structured hex-string [`ThemeOverride`] and resolves it for `depth`.
+/// Validates all provided hex strings even under `Monochrome`/`Ansi16` so config errors surface immediately.
+pub fn resolve_custom_theme(
+    spec: &ThemeOverride,
+    depth: ColorDepth,
+) -> Result<ResolvedTheme, String> {
+    let id = spec.id.trim();
+    if id.is_empty() {
+        return Err("theme id must not be empty".to_owned());
+    }
+    let base = match spec.base.as_deref() {
+        None => &TOKYO_NIGHT,
+        Some(base_id) => builtin_palette(base_id)
+            .ok_or_else(|| format!("unknown base theme '{base_id}' for custom theme '{id}'"))?,
+    };
+    let surface = parse_override_color("surface", spec.surface.as_deref(), base.surface)?;
+    let bg = parse_override_color("bg", spec.bg.as_deref(), base.bg)?;
+    let surface_alt =
+        parse_override_color("surface_alt", spec.surface_alt.as_deref(), base.surface_alt)?;
+    let selection_bg = parse_override_color(
+        "selection_bg",
+        spec.selection_bg.as_deref(),
+        base.selection_bg,
+    )?;
+    let selection_fg = parse_override_color(
+        "selection_fg",
+        spec.selection_fg.as_deref(),
+        base.selection_fg,
+    )?;
+    let text = parse_override_color("text", spec.text.as_deref(), base.text)?;
+    let text_muted =
+        parse_override_color("text_muted", spec.text_muted.as_deref(), base.text_muted)?;
+    let accent = parse_override_color("accent", spec.accent.as_deref(), base.accent)?;
+    let accent_alt =
+        parse_override_color("accent_alt", spec.accent_alt.as_deref(), base.accent_alt)?;
+    let success = parse_override_color("success", spec.success.as_deref(), base.success)?;
+    let warning = parse_override_color("warning", spec.warning.as_deref(), base.warning)?;
+    let danger = parse_override_color("danger", spec.danger.as_deref(), base.danger)?;
+    let info = parse_override_color("info", spec.info.as_deref(), base.info)?;
+    let border = parse_override_color("border", spec.border.as_deref(), base.border)?;
+    let border_ui = parse_override_color("border_ui", spec.border_ui.as_deref(), base.border_ui)?;
+    let border_focus = parse_override_color(
+        "border_focus",
+        spec.border_focus.as_deref(),
+        base.border_focus,
+    )?;
+    let repo_core = parse_override_color("repo_core", spec.repo_core.as_deref(), base.repo_core)?;
+    let repo_extra =
+        parse_override_color("repo_extra", spec.repo_extra.as_deref(), base.repo_extra)?;
+    let repo_multilib = parse_override_color(
+        "repo_multilib",
+        spec.repo_multilib.as_deref(),
+        base.repo_multilib,
+    )?;
+    let repo_aur = parse_override_color("repo_aur", spec.repo_aur.as_deref(), base.repo_aur)?;
+    let repo_thirdparty = parse_override_color(
+        "repo_thirdparty",
+        spec.repo_thirdparty.as_deref(),
+        base.repo_thirdparty,
+    )?;
+
+    let display_name = spec
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id);
+
+    Ok(match depth {
+        ColorDepth::Monochrome => ResolvedTheme::monochrome(),
+        ColorDepth::Ansi16 => ResolvedTheme::ansi_terminal(),
+        ColorDepth::Truecolor | ColorDepth::Xterm256 => ResolvedTheme {
+            id: id.to_owned(),
+            display_name: display_name.to_owned(),
+            depth,
+            monochrome: false,
+            bg: bg.to_color(depth),
+            surface: surface.to_color(depth),
+            surface_alt: surface_alt.to_color(depth),
+            selection_bg: selection_bg.to_color(depth),
+            selection_fg: selection_fg.to_color(depth),
+            selection_modifiers: Modifier::BOLD,
+            text: text.to_color(depth),
+            text_muted: text_muted.to_color(depth),
+            accent: accent.to_color(depth),
+            accent_alt: accent_alt.to_color(depth),
+            success: success.to_color(depth),
+            warning: warning.to_color(depth),
+            danger: danger.to_color(depth),
+            info: info.to_color(depth),
+            border: border.to_color(depth),
+            border_ui: border_ui.to_color(depth),
+            border_focus: border_focus.to_color(depth),
+            focus_modifiers: Modifier::empty(),
+            repo_core: repo_core.to_color(depth),
+            repo_extra: repo_extra.to_color(depth),
+            repo_multilib: repo_multilib.to_color(depth),
+            repo_aur: repo_aur.to_color(depth),
+            repo_thirdparty: repo_thirdparty.to_color(depth),
+        },
+    })
 }
 
 /// Resolves a `ThemeId` + detected `ColorDepth` into a `ResolvedTheme`.
@@ -825,5 +1057,46 @@ mod tests {
             detect_icon_mode(IconMode::Nerd, Some("linux"), None, None).kind,
             IconMode::Nerd
         );
+    }
+
+    #[test]
+    fn custom_theme_override_validates_hex_and_downgrades() {
+        let spec = ThemeOverride {
+            id: "my-custom".to_owned(),
+            display_name: Some("My Custom".to_owned()),
+            base: Some("nord".to_owned()),
+            accent: Some("#ff5500".to_owned()),
+            bg: Some("102030".to_owned()),
+            ..Default::default()
+        };
+        let tc = resolve_custom_theme(&spec, ColorDepth::Truecolor).expect("valid custom theme");
+        assert_eq!(tc.id, "my-custom");
+        assert_eq!(tc.display_name, "My Custom");
+        assert_eq!(tc.accent, Color::Rgb(0xff, 0x55, 0x00));
+        assert_eq!(tc.bg, Color::Rgb(0x10, 0x20, 0x30));
+        assert_eq!(tc.text, Color::Rgb(0xd8, 0xde, 0xe9)); // inherited from nord
+
+        let x256 = resolve_custom_theme(&spec, ColorDepth::Xterm256).expect("valid x256");
+        assert!(matches!(x256.accent, Color::Indexed(16..=255)));
+
+        let mono = resolve_custom_theme(&spec, ColorDepth::Monochrome).expect("valid mono");
+        assert!(mono.monochrome);
+
+        let bad = ThemeOverride {
+            id: "bad".to_owned(),
+            accent: Some("#zzz".to_owned()),
+            ..Default::default()
+        };
+        assert!(resolve_custom_theme(&bad, ColorDepth::Monochrome).is_err());
+
+        let bad_base = ThemeOverride {
+            id: "bad-base".to_owned(),
+            base: Some("nonexistent".to_owned()),
+            ..Default::default()
+        };
+        assert!(resolve_custom_theme(&bad_base, ColorDepth::Truecolor).is_err());
+
+        let empty_id = ThemeOverride::default();
+        assert!(resolve_custom_theme(&empty_id, ColorDepth::Truecolor).is_err());
     }
 }

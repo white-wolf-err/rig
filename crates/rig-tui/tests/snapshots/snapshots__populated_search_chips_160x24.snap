@@ -1,0 +1,28 @@
+---
+source: crates/rig-tui/tests/snapshots.rs
+expression: filtered_rendered
+---
+" rig · cachyos   1 Install   2 Remove   3 Updates                                                                                                        3 pkgs "
+"╭ Search [/] ────────────────────╮╭ Filter [h/l] ──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│ > size:>50MiB▏                 ││  All   Installed  Not Installed  cachyos-v3  extra                                                                         │"
+"│ size > 50.0 MiB                ││                                                                                                                            │"
+"╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+"╭ Packages ─────────────────────────────────────────────────────────────────────────────────────── 1/2 ╮╭ Package Info ────────────────────────────────────────╮"
+"│  S REPO         PACKAGE                 DESCRIPTION                       VERSION               SIZE ││ cachyos-v3/compiler-rt                               │"
+"│ ──────────────────────────────────────────────────────────────────────────────────────────────────── ││ 23.1.7-2  ✓ installed                                │"
+"│ ▸● [cachyos-v3] compiler-rt             Compiler runtime libraries for c… 23.1.7-2          57.4 MiB ││ ──────────────────────────────────────────────────── │"
+"│    [extra]      firefox                 Fast, Private & Safe Web Browser  161.0-1          297.5 MiB ││ Compiler runtime libraries for clang                 │"
+"│                                                                                                      ││                                                      │"
+"│                                                                                                      ││ METADATA ─────────────────────────────────────────── │"
+"│                                                                                                      ││ Download    3.8 MiB                                  │"
+"│                                                                                                      ││ Installed   57.4 MiB                                 │"
+"│                                                                                                      ││ ⠋ Loading package details...                         │"
+"│                                                                                                      ││                                                      │"
+"│                                                                                                      ││                                                      │"
+"│                                                                                                      │╰──────────────────────────────────────────────────────╯"
+"│                                                                                                      │╭ Selected Packages ──────────────────────────── empty ╮"
+"│                                                                                                      ││ No packages selected.                                │"
+"│                                                                                                      ││ [Space] select   [u] sys-update                      │"
+"│                                                                                                      ││                                                      │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────╯"
+" Enter apply  Esc list  Ctrl+W del word  Ctrl+U clear  Tab tab  ? help                                                                                 0 queued "

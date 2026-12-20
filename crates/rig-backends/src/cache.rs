@@ -1,12 +1,13 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use rig_core::Catalog;
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize, Serialize, access, deserialize, to_bytes};
+use tempfile::Builder as TempFileBuilder;
 
 pub const CACHE_MAGIC: [u8; 8] = *b"RIGCAT02";
 pub const CACHE_SCHEMA_VERSION: u32 = 1;
@@ -111,16 +112,20 @@ impl CacheHeader {
     }
 
     #[must_use]
-    pub fn from_bytes(bytes: &[u8; CACHE_HEADER_LEN]) -> Self {
-        let mut magic = [0u8; 8];
-        magic.copy_from_slice(&bytes[0..8]);
+    pub const fn from_bytes(bytes: &[u8; CACHE_HEADER_LEN]) -> Self {
+        let magic = [
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ];
         Self {
             magic,
-            schema_version: u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")),
-            arch_bits_endian: u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes")),
-            payload_len: u64::from_le_bytes(bytes[16..24].try_into().expect("8 bytes")),
-            flags: u32::from_le_bytes(bytes[24..28].try_into().expect("4 bytes")),
-            payload_crc32: u32::from_le_bytes(bytes[28..32].try_into().expect("4 bytes")),
+            schema_version: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            arch_bits_endian: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            payload_len: u64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            flags: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+            payload_crc32: u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
         }
     }
 }
@@ -146,117 +151,154 @@ pub enum CacheReadOutcome {
     Miss(CacheMissReason),
 }
 
-/// Atomically writes `cached` via temp file in the same directory + `sync_all()` + `rename(2)`.
+/// Atomically writes `cached` via a unique temp file in the same directory + `sync_all()` +
+/// `rename(2)` + parent directory `sync_all()`.
 pub fn write_catalog_atomic(path: &Path, cached: &CachedCatalog) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
 
     let payload = to_bytes::<RkyvError>(cached)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     let crc = crc32_ieee(&payload);
     let header = CacheHeader::new(payload.len() as u64, crc).to_bytes();
 
-    let pid = std::process::id();
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("catalog.rkyv");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}"));
+    let prefix = format!(".{file_name}.tmp.");
+    let mut tmp = TempFileBuilder::new().prefix(&prefix).tempfile_in(parent)?;
+    tmp.as_file_mut().write_all(&header)?;
+    tmp.as_file_mut().write_all(&payload)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
 
-    {
-        let mut tmp_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        tmp_file.write_all(&header)?;
-        tmp_file.write_all(&payload)?;
-        tmp_file.sync_all()?;
+    // Flush the directory entry so the atomic rename survives power loss.
+    let dir = File::open(parent)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+fn read_validated_payload(path: &Path) -> Result<AlignedVec<16>, CacheMissReason> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(CacheMissReason::NotFound);
+        }
+        Err(err) => return Err(CacheMissReason::Io(err.to_string())),
+    };
+
+    let mut hdr_buf = [0u8; CACHE_HEADER_LEN];
+    if let Err(err) = file.read_exact(&mut hdr_buf) {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            return Err(CacheMissReason::TruncatedHeader);
+        }
+        return Err(CacheMissReason::Io(err.to_string()));
     }
 
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    let hdr = CacheHeader::from_bytes(&hdr_buf);
+    if hdr.magic != CACHE_MAGIC {
+        return Err(CacheMissReason::BadMagic);
+    }
+    if hdr.schema_version != CACHE_SCHEMA_VERSION {
+        return Err(CacheMissReason::SchemaMismatch {
+            found: hdr.schema_version,
+            expected: CACHE_SCHEMA_VERSION,
+        });
+    }
+    if hdr.arch_bits_endian != current_arch_bits_endian() {
+        return Err(CacheMissReason::ArchMismatch);
+    }
+    if hdr.flags != 0 {
+        return Err(CacheMissReason::FlagsMismatch);
+    }
+
+    let Ok(payload_len) = usize::try_from(hdr.payload_len) else {
+        return Err(CacheMissReason::LengthMismatch);
+    };
+    if payload_len == 0 || payload_len > MAX_CACHE_PAYLOAD_BYTES {
+        return Err(CacheMissReason::LengthMismatch);
+    }
+
+    // Check file length before allocating `payload_len` to avoid oversized allocs on corrupt headers.
+    let expected_file_len = (CACHE_HEADER_LEN as u64).saturating_add(hdr.payload_len);
+    if let Ok(meta) = file.metadata()
+        && meta.len() != expected_file_len
+    {
+        return Err(CacheMissReason::LengthMismatch);
+    }
+
+    let mut aligned = AlignedVec::<16>::with_capacity(payload_len);
+    aligned.resize(payload_len, 0);
+    if let Err(err) = file.read_exact(&mut aligned) {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            return Err(CacheMissReason::LengthMismatch);
+        }
+        return Err(CacheMissReason::Io(err.to_string()));
+    }
+    let mut trailing = [0u8; 1];
+    match file.read(&mut trailing) {
+        Ok(0) => {}
+        Ok(_) => return Err(CacheMissReason::LengthMismatch),
+        Err(err) => return Err(CacheMissReason::Io(err.to_string())),
+    }
+
+    if crc32_ieee(&aligned) != hdr.payload_crc32 {
+        return Err(CacheMissReason::ChecksumMismatch);
+    }
+
+    Ok(aligned)
+}
+
+fn stamps_match_archived(
+    archived: &ArchivedCachedCatalog,
+    expected_stamps: &[SourceStamp],
+) -> bool {
+    if archived.stamps.len() != expected_stamps.len() {
+        return false;
+    }
+    archived
+        .stamps
+        .iter()
+        .zip(expected_stamps.iter())
+        .all(|(a, e)| {
+            a.path.as_str() == e.path.as_str()
+                && a.size_bytes.to_native() == e.size_bytes
+                && a.mtime_secs.to_native() == e.mtime_secs
+                && a.mtime_nanos.to_native() == e.mtime_nanos
+                && a.inode.to_native() == e.inode
+        })
 }
 
 /// Reads and strictly validates a cache file with CRC32 + `rkyv::access` (`bytecheck`).
 /// Unchecked archive access is forbidden; any corruption, truncation, or stamp mismatch returns `Miss`.
 #[must_use]
 pub fn load_catalog_validated(path: &Path, expected_stamps: &[SourceStamp]) -> CacheReadOutcome {
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return CacheReadOutcome::Miss(CacheMissReason::NotFound);
-        }
-        Err(err) => return CacheReadOutcome::Miss(CacheMissReason::Io(err.to_string())),
+    let aligned = match read_validated_payload(path) {
+        Ok(buf) => buf,
+        Err(reason) => return CacheReadOutcome::Miss(reason),
     };
-
-    let mut hdr_buf = [0u8; CACHE_HEADER_LEN];
-    if let Err(err) = file.read_exact(&mut hdr_buf) {
-        if err.kind() == io::ErrorKind::UnexpectedEof {
-            return CacheReadOutcome::Miss(CacheMissReason::TruncatedHeader);
-        }
-        return CacheReadOutcome::Miss(CacheMissReason::Io(err.to_string()));
-    }
-
-    let hdr = CacheHeader::from_bytes(&hdr_buf);
-    if hdr.magic != CACHE_MAGIC {
-        return CacheReadOutcome::Miss(CacheMissReason::BadMagic);
-    }
-    if hdr.schema_version != CACHE_SCHEMA_VERSION {
-        return CacheReadOutcome::Miss(CacheMissReason::SchemaMismatch {
-            found: hdr.schema_version,
-            expected: CACHE_SCHEMA_VERSION,
-        });
-    }
-    if hdr.arch_bits_endian != current_arch_bits_endian() {
-        return CacheReadOutcome::Miss(CacheMissReason::ArchMismatch);
-    }
-    if hdr.flags != 0 {
-        return CacheReadOutcome::Miss(CacheMissReason::FlagsMismatch);
-    }
-
-    let Ok(payload_len) = usize::try_from(hdr.payload_len) else {
-        return CacheReadOutcome::Miss(CacheMissReason::LengthMismatch);
-    };
-    if payload_len == 0 || payload_len > MAX_CACHE_PAYLOAD_BYTES {
-        return CacheReadOutcome::Miss(CacheMissReason::LengthMismatch);
-    }
-
-    let mut raw_bytes = Vec::new();
-    if let Err(err) = file.read_to_end(&mut raw_bytes) {
-        return CacheReadOutcome::Miss(CacheMissReason::Io(err.to_string()));
-    }
-    if raw_bytes.len() != payload_len {
-        return CacheReadOutcome::Miss(CacheMissReason::LengthMismatch);
-    }
-
-    if crc32_ieee(&raw_bytes) != hdr.payload_crc32 {
-        return CacheReadOutcome::Miss(CacheMissReason::ChecksumMismatch);
-    }
-
-    let mut aligned = AlignedVec::<16>::with_capacity(raw_bytes.len());
-    aligned.extend_from_slice(&raw_bytes);
 
     let archived = match access::<ArchivedCachedCatalog, RkyvError>(&aligned) {
         Ok(val) => val,
         Err(_) => return CacheReadOutcome::Miss(CacheMissReason::ValidationFailed),
     };
 
-    let Ok(decoded) = deserialize::<CachedCatalog, RkyvError>(archived) else {
-        return CacheReadOutcome::Miss(CacheMissReason::ValidationFailed);
-    };
-
-    if decoded.stamps != expected_stamps {
+    if !stamps_match_archived(archived, expected_stamps) {
         return CacheReadOutcome::Miss(CacheMissReason::StaleSource);
     }
 
-    CacheReadOutcome::Hit(decoded.catalog)
+    let Ok(decoded) = deserialize::<Catalog, RkyvError>(&archived.catalog) else {
+        return CacheReadOutcome::Miss(CacheMissReason::ValidationFailed);
+    };
+
+    CacheReadOutcome::Hit(decoded)
 }
 
 /// Validates header, CRC32, `rkyv::access` (`bytecheck`), and source stamps, then invokes `f`
@@ -266,40 +308,10 @@ pub fn with_validated_archive<R, F>(path: &Path, expected_stamps: &[SourceStamp]
 where
     F: FnOnce(&ArchivedCachedCatalog) -> R,
 {
-    let mut file = File::open(path).ok()?;
-    let mut hdr_buf = [0u8; CACHE_HEADER_LEN];
-    file.read_exact(&mut hdr_buf).ok()?;
-    let hdr = CacheHeader::from_bytes(&hdr_buf);
-    if hdr.magic != CACHE_MAGIC
-        || hdr.schema_version != CACHE_SCHEMA_VERSION
-        || hdr.arch_bits_endian != current_arch_bits_endian()
-        || hdr.flags != 0
-    {
-        return None;
-    }
-    let payload_len = usize::try_from(hdr.payload_len).ok()?;
-    if payload_len == 0 || payload_len > MAX_CACHE_PAYLOAD_BYTES {
-        return None;
-    }
-    let mut aligned = AlignedVec::<16>::with_capacity(payload_len);
-    aligned.resize(payload_len, 0);
-    file.read_exact(&mut aligned).ok()?;
-    if crc32_ieee(&aligned) != hdr.payload_crc32 {
-        return None;
-    }
+    let aligned = read_validated_payload(path).ok()?;
     let archived = access::<ArchivedCachedCatalog, RkyvError>(&aligned).ok()?;
-    if archived.stamps.len() != expected_stamps.len() {
+    if !stamps_match_archived(archived, expected_stamps) {
         return None;
-    }
-    for (a, e) in archived.stamps.iter().zip(expected_stamps.iter()) {
-        if a.path.as_str() != e.path.as_str()
-            || a.size_bytes.to_native() != e.size_bytes
-            || a.mtime_secs.to_native() != e.mtime_secs
-            || a.mtime_nanos.to_native() != e.mtime_nanos
-            || a.inode.to_native() != e.inode
-        {
-            return None;
-        }
     }
     Some(f(archived))
 }
@@ -449,5 +461,49 @@ mod tests {
             CacheReadOutcome::Hit(cat) => assert_eq!(cat.distro_id, "arch"),
             other => panic!("expected Hit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_and_handles_concurrent_atomic_writes() {
+        let dir = TempDir::new().unwrap();
+        let cache_path = dir.path().join("catalog-concurrent.rkyv");
+        let (cached, stamps) = sample_cached_catalog();
+
+        write_catalog_atomic(&cache_path, &cached).unwrap();
+        assert_eq!(
+            with_validated_archive(&cache_path, &stamps, |a| a.catalog.packages.len()),
+            Some(1)
+        );
+
+        // Trailing garbage byte must fail both validated loaders.
+        let mut extended = fs::read(&cache_path).unwrap();
+        extended.push(0x42);
+        fs::write(&cache_path, &extended).unwrap();
+        assert_eq!(
+            load_catalog_validated(&cache_path, &stamps),
+            CacheReadOutcome::Miss(CacheMissReason::LengthMismatch)
+        );
+        assert_eq!(
+            with_validated_archive(&cache_path, &stamps, |a| a.catalog.packages.len()),
+            None
+        );
+
+        // Concurrent writers must never collide on a shared PID temp file.
+        std::thread::scope(|s| {
+            for idx in 0..8_u32 {
+                let path = &cache_path;
+                let mut copy = cached.clone();
+                copy.catalog.distro_id = format!("arch-{idx}").into();
+                s.spawn(move || {
+                    for _ in 0..4 {
+                        write_catalog_atomic(path, &copy).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(matches!(
+            load_catalog_validated(&cache_path, &stamps),
+            CacheReadOutcome::Hit(_)
+        ));
     }
 }

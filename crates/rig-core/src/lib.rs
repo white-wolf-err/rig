@@ -20,5 +20,7 @@ pub use identity::{
 };
 pub use input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 pub use progress::{PhaseKind, PhaseStatus, PhaseStep, PkgStep, ProgressSignal, ProgressState};
-pub use query::{FilterTerm, QueryAst, SizeCmp, SizeFilter, StatusFilter, parse_query};
+pub use query::{
+    FilterTerm, QueryAst, QueryDiagnostic, SizeCmp, SizeFilter, StatusFilter, parse_query,
+};
 pub use term::{TermCell, TermCellAttrs, TermColor, TermCursor, TermSnapshot};

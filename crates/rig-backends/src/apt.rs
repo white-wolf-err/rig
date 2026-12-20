@@ -50,9 +50,8 @@ impl AptBackendConfig {
 
 /// Debian/Ubuntu `apt` + `dpkg` backend with `APT::Status-Fd` progress extraction (`M4`).
 ///
-/// UNVERIFIED: Container matrix (`podman`) is unavailable on this host, so `APT::Status-Fd`
-/// and `apt-get -s` parsers are grounded in upstream APT source documentation
-/// (`docs/phase-r/research-arch-pty.md` §4.1) and property/unit tests pending live container runs.
+/// Verified against Debian 13 (`apt 3.0.4`) and Ubuntu 26.04 rootless `podman` matrices
+/// (`tests/fixtures/apt/`). `pmconffile:` handling remains marked UNVERIFIED pending capture.
 #[derive(Debug, Clone)]
 pub struct AptBackend {
     cfg: AptBackendConfig,
@@ -75,7 +74,9 @@ impl AptBackend {
     }
 
     /// Builds a `sudoers` `closefrom=3`-safe command redirecting fd 3 (`APT::Status-Fd=3`)
-    /// into a caller-managed `0600` FIFO inside a `0700` directory (`D-02` / `RT-11`).
+    /// into a caller-managed `0600` FIFO inside a `0700` directory (`D-02` / `RT-11`,
+    /// `DESIGN.md` §1.6.7). Passes `fifo_path` strictly as positional `$1`, never interpolated
+    /// into the shell command string.
     #[must_use]
     pub fn build_status_fd_fifo_command(
         &self,
@@ -84,26 +85,20 @@ impl AptBackend {
         fifo_path: &Path,
     ) -> CommandSpec {
         let inner = self.build_tx_command(plan, opts);
-        let mut apt_cmd = vec![
+        let mut args = vec![
+            "-c".to_owned(),
+            "[ -p \"$1\" ] || exit 1; exec 3>\"$1\"; shift; exec \"$@\"".to_owned(),
+            "_".to_owned(),
+            fifo_path.to_string_lossy().into_owned(),
             inner.program,
             "-o".to_owned(),
             "APT::Status-Fd=3".to_owned(),
         ];
-        apt_cmd.extend(inner.args);
-
-        let quoted_apt = apt_cmd
-            .iter()
-            .map(|a| shell_single_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let quoted_fifo = shell_single_quote(&fifo_path.to_string_lossy());
+        args.extend(inner.args);
 
         CommandSpec {
             program: "/bin/sh".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                format!("exec {quoted_apt} 3>{quoted_fifo}"),
-            ],
+            args,
             env: inner.env,
             needs_root: true,
         }
@@ -185,15 +180,15 @@ impl Backend for AptBackend {
                 if let Some(mark) = &self.cfg.apt_mark_bin {
                     self.run_cached(ctx, mark, &manual_args, &[0], cancel)
                         .await
-                        .ok()
+                        .map(Some)
                 } else {
-                    None
+                    Ok(None)
                 }
             }
         );
 
         let installed_map = parse_dpkg_query_installed(&dpkg_res?.stdout);
-        let manual_set: BTreeSet<String> = manual_res
+        let manual_set: BTreeSet<String> = manual_res?
             .map(|o| {
                 o.stdout
                     .lines()
@@ -203,19 +198,13 @@ impl Backend for AptBackend {
                     .collect()
             })
             .unwrap_or_default();
-        let upgrades: BTreeSet<String> = upg_res
-            .map(|o| {
-                parse_apt_simulate_plan(&o.stdout)
-                    .to_upgrade
-                    .into_iter()
-                    .map(|k| k.name.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let upgrades: BTreeSet<String> = parse_apt_simulate_plan(&upg_res?.stdout)
+            .to_upgrade
+            .into_iter()
+            .map(|k| k.name.to_string())
+            .collect();
 
-        let mut packages = dump_res
-            .map(|o| parse_apt_cache_dumpavail(&o.stdout))
-            .unwrap_or_default();
+        let mut packages = parse_apt_cache_dumpavail(&dump_res?.stdout);
 
         let mut seen_names: HashSet<String> = HashSet::with_capacity(packages.len());
         for pkg in &mut packages {
@@ -271,6 +260,14 @@ impl Backend for AptBackend {
         req: &TxRequest,
         cancel: &CancellationToken,
     ) -> Result<TxPlan, BackendError> {
+        if (req.upgrade || !req.install.is_empty()) && !req.remove.is_empty() {
+            let mut plan = TxPlan::default();
+            plan.conflicts.push(
+                "Mixed install/upgrade and remove in a single apt transaction are not supported; run them as separate transactions.".to_owned(),
+            );
+            return Ok(plan);
+        }
+
         let mut args = vec![
             "-s".to_owned(),
             "-o".to_owned(),
@@ -399,9 +396,27 @@ impl Backend for AptBackend {
 pub struct AptStatusFdExtractor {
     max_dl_bp: u64,
     max_pm_bp: u64,
+    dl_items_done: Option<u64>,
+    last_dl_msg: Option<CompactString>,
+    last_warning: Option<CompactString>,
 }
 
 impl AptStatusFdExtractor {
+    #[must_use]
+    pub fn dl_items_done(&self) -> Option<u64> {
+        self.dl_items_done
+    }
+
+    #[must_use]
+    pub fn last_dl_msg(&self) -> Option<&str> {
+        self.last_dl_msg.as_deref()
+    }
+
+    #[must_use]
+    pub fn last_warning(&self) -> Option<&str> {
+        self.last_warning.as_deref()
+    }
+
     /// Parses one colon-delimited line from `APT::Status-Fd`.
     pub fn observe_status_line(&mut self, line: &str, state: &mut ProgressState) {
         let trimmed = line.trim();
@@ -415,9 +430,17 @@ impl AptStatusFdExtractor {
             "dlstatus" => {
                 // `dlstatus:<AlreadyDownloaded>:<TotalPercentage>:<msg>`
                 // Note: TotalPercentage = 0.8 * bytes% + 0.2 * items% (NOT raw bytes!).
-                let (_idx, Some(pct_s), _msg) = (parts.next(), parts.next(), parts.next()) else {
+                let (Some(idx_s), Some(pct_s), msg_opt) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
                     return;
                 };
+                if let Ok(idx) = idx_s.trim().parse::<u64>() {
+                    self.dl_items_done = Some(self.dl_items_done.map_or(idx, |prev| prev.max(idx)));
+                }
+                if let Some(msg) = msg_opt.map(str::trim).filter(|m| !m.is_empty()) {
+                    self.last_dl_msg = Some(CompactString::new(msg));
+                }
                 if let Ok(pct) = pct_s.trim().parse::<f64>() {
                     let bp = (pct.clamp(0.0, 100.0) * 100.0).round() as u64;
                     if bp >= self.max_dl_bp {
@@ -501,13 +524,30 @@ impl AptStatusFdExtractor {
                 }
             }
             "pmerror" => {
-                if let Some(pkg_raw) = parts.next() {
+                let pkg_raw = parts.next();
+                let _pct = parts.next();
+                let err_msg = parts.next().map(str::trim).filter(|m| !m.is_empty());
+                if let Some(pkg_raw) = pkg_raw {
                     let pkg_name = pkg_raw.split(':').next().unwrap_or(pkg_raw).trim();
                     if !pkg_name.is_empty() {
                         let key = PkgKey::new(BackendId::Apt, "apt", PkgScope::System, pkg_name);
                         state.observe_pkg_step(key, PkgStep::Failed, observed_at);
                     }
                 }
+                if let Some(msg) = err_msg {
+                    self.last_warning = Some(CompactString::new(msg));
+                }
+            }
+            "pmconffile" => {
+                // UNVERIFIED: no real `pmconffile:` capture exists yet; format per APT `doc/progress-reporting.md`.
+                let conffile = parts.next().map(str::trim).unwrap_or("");
+                let msg = if conffile.is_empty() {
+                    CompactString::const_new("conffile prompt received")
+                } else {
+                    CompactString::new(format!("conffile prompt for {conffile}"))
+                };
+                self.last_warning = Some(msg);
+                state.last_observation = Some(observed_at);
             }
             _ => {}
         }
@@ -516,12 +556,13 @@ impl AptStatusFdExtractor {
 
 impl ProgressExtractor for AptStatusFdExtractor {
     fn observe_line(&mut self, line: &str, state: &mut ProgressState) {
-        if line.starts_with("dlstatus:")
-            || line.starts_with("pmstatus:")
-            || line.starts_with("pmerror:")
-            || line.starts_with("pmconffile:")
+        let trimmed = line.trim();
+        if trimmed.starts_with("dlstatus:")
+            || trimmed.starts_with("pmstatus:")
+            || trimmed.starts_with("pmerror:")
+            || trimmed.starts_with("pmconffile:")
         {
-            self.observe_status_line(line, state);
+            self.observe_status_line(trimmed, state);
         }
     }
 }
@@ -571,7 +612,6 @@ pub fn parse_apt_cache_dumpavail(stdout: &str) -> Vec<Package> {
             continue;
         };
         let ver = fields.get("Version").map(String::as_str).unwrap_or("");
-        let repo = fields.get("Section").map(String::as_str).unwrap_or("main");
         let desc = fields.get("Description").map(String::as_str).unwrap_or("");
         let download_size = fields
             .get("Size")
@@ -582,8 +622,9 @@ pub fn parse_apt_cache_dumpavail(stdout: &str) -> Vec<Package> {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(|kib| ByteSize(kib.saturating_mul(1024)));
 
+        // Use canonical `"apt"` repo across catalog, `plan_tx`, and progress (Debian `Section` is a category).
         pkgs.push(Package {
-            key: PkgKey::new(BackendId::Apt, repo, PkgScope::System, name.as_str()),
+            key: PkgKey::new(BackendId::Apt, "apt", PkgScope::System, name.as_str()),
             version: CompactString::new(ver),
             installed_version: None,
             desc: CompactString::new(desc),
@@ -601,15 +642,21 @@ pub fn parse_apt_cache_dumpavail(stdout: &str) -> Vec<Package> {
 
 #[must_use]
 pub fn parse_deb822_detail(stdout: &str) -> PkgDetail {
-    let first = stdout.split("\n\n").next().unwrap_or(stdout);
+    let first = stdout
+        .split("\n\n")
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(stdout);
     let fields = parse_deb822_fields(first);
     PkgDetail {
         maintainer: fields.get("Maintainer").map(CompactString::new),
         license: None,
         url: fields.get("Homepage").map(CompactString::new),
+        architecture: fields.get("Architecture").map(CompactString::new),
+        provides: split_deb_dep_list(fields.get("Provides")),
         depends: split_deb_dep_list(fields.get("Depends")),
         required_by: Vec::new(),
         conflicts: split_deb_dep_list(fields.get("Conflicts")),
+        replaces: split_deb_dep_list(fields.get("Replaces")),
         installed_size: fields
             .get("Installed-Size")
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -618,12 +665,14 @@ pub fn parse_deb822_detail(stdout: &str) -> PkgDetail {
             .get("Size")
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(ByteSize),
+        ..PkgDetail::default()
     }
 }
 
 fn parse_deb822_fields(stanza: &str) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
-    for line in stanza.lines() {
+    for raw_line in stanza.lines() {
+        let line = raw_line.trim_end_matches('\r');
         if line.starts_with([' ', '\t']) || line.trim().is_empty() {
             continue;
         }
@@ -722,20 +771,6 @@ pub fn default_apt_source_stamps(status_file: &Path, lists_dir: &Path) -> Vec<So
     stamps
 }
 
-fn shell_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -793,11 +828,24 @@ mod tests {
                 interactive: false,
                 no_color: true,
             },
-            Path::new("/tmp/rig-fifo/status.fifo"),
+            Path::new("/tmp/rig-fifo/status$(touch /tmp/pwn)'.fifo"),
         );
         assert_eq!(cmd.program, "/bin/sh");
-        assert!(cmd.args[1].contains("APT::Status-Fd=3"));
-        assert!(cmd.args[1].contains("3>'/tmp/rig-fifo/status.fifo'"));
+        assert_eq!(cmd.args[0], "-c");
+        assert_eq!(
+            cmd.args[1],
+            "[ -p \"$1\" ] || exit 1; exec 3>\"$1\"; shift; exec \"$@\""
+        );
+        assert_eq!(cmd.args[2], "_");
+        assert_eq!(cmd.args[3], "/tmp/rig-fifo/status$(touch /tmp/pwn)'.fifo");
+        assert!(
+            !cmd.args[1].contains("status"),
+            "FIFO path must never be interpolated into sh -c script"
+        );
+        assert_eq!(cmd.args[4], "/usr/bin/apt-get");
+        assert_eq!(cmd.args[5], "-o");
+        assert_eq!(cmd.args[6], "APT::Status-Fd=3");
+        assert!(cmd.args.contains(&"curl".to_owned()));
         assert!(
             cmd.env
                 .iter()
@@ -834,14 +882,37 @@ Conf figlet (2.2.5-3+b2 Debian:13.8/stable [amd64])
         let mut ext = AptStatusFdExtractor::default();
         let mut state = ProgressState::new(Some(1));
         for line in status_install.lines() {
-            ext.observe_status_line(line, &mut state);
+            ext.observe_line(&format!("  {line}"), &mut state);
         }
         assert!(state.finished_pkgs <= 1);
+        assert_eq!(ext.dl_items_done(), Some(1));
+        assert_eq!(ext.last_dl_msg(), Some("Retrieving file 1 of 1"));
         assert!(
             !state.pkgs.keys().any(|k| k.name.as_str() == "dpkg-exec"),
             "dpkg-exec pseudo-package must not appear in pkgs"
         );
         assert_eq!(state.finished_pkgs, 1);
+
+        // `pmconffile:` and `pmerror:` surface warnings without corrupting progress counts.
+        ext.observe_line(
+            "pmconffile:/etc/figlet.conf:50.0000:'/etc/figlet.conf' '/etc/figlet.conf.dpkg-new' 1 1",
+            &mut state,
+        );
+        assert!(
+            ext.last_warning()
+                .is_some_and(|w| w.contains("/etc/figlet.conf"))
+        );
+        assert_eq!(state.finished_pkgs, 1);
+
+        let status_already =
+            include_str!("../../../tests/fixtures/apt/install-already-statusfd.statusfd");
+        let mut ext_al = AptStatusFdExtractor::default();
+        let mut state_al = ProgressState::new(None);
+        for line in status_already.lines() {
+            ext_al.observe_status_line(line, &mut state_al);
+        }
+        assert_eq!(state_al.finished_pkgs, 0);
+        assert!(state_al.pkgs.is_empty());
 
         let status_remove =
             include_str!("../../../tests/fixtures/apt/remove-figlet-statusfd.statusfd");
@@ -852,20 +923,116 @@ Conf figlet (2.2.5-3+b2 Debian:13.8/stable [amd64])
         }
         assert!(state_rm.finished_pkgs <= 1);
 
-        let pty_install =
-            include_bytes!("../../../tests/fixtures/apt/install-figlet-statusfd.bytes");
-        let mut outputs = Vec::new();
-        for chunk_size in [1_usize, 7, 4096, pty_install.len()] {
-            let mut emu = AvtEmulator::new(100, 30, 500);
-            for chunk in pty_install.chunks(chunk_size) {
-                emu.feed_bytes(chunk);
+        let pty_cases: &[(&[u8], &str)] = &[
+            (
+                include_bytes!("../../../tests/fixtures/apt/install-figlet-statusfd.bytes"),
+                "Setting up figlet",
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/apt/remove-figlet-statusfd.bytes"),
+                "Removing figlet",
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/apt/install-already-statusfd.bytes"),
+                "figlet is already the newest version",
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/apt/fail-not-found.bytes"),
+                "Unable to locate package definitely-nonexistent-rig-pkg",
+            ),
+        ];
+        for (pty_bytes, expected) in pty_cases {
+            let mut outputs = Vec::new();
+            for chunk_size in [1_usize, 7, 4096, pty_bytes.len()] {
+                let mut emu = AvtEmulator::new(100, 30, 500);
+                for chunk in pty_bytes.chunks(chunk_size) {
+                    emu.feed_bytes(chunk);
+                }
+                outputs.push(emu.screen_text_lines().join("\n"));
             }
-            outputs.push(emu.screen_text_lines().join("\n"));
+            for out in &outputs[1..] {
+                assert_eq!(out, &outputs[0], "APT PTY rendering differed by chunk size");
+            }
+            assert!(
+                outputs[0].contains(expected),
+                "expected {expected:?} in:\n{}",
+                outputs[0]
+            );
         }
-        for out in &outputs[1..] {
-            assert_eq!(out, &outputs[0], "APT PTY rendering differed by chunk size");
+    }
+
+    #[test]
+    fn parses_deb822_detail_and_canonical_apt_repo() {
+        let stanza = "\n\n\
+Package: figlet
+Section: text
+Version: 2.2.5-3+b2
+Architecture: amd64
+Maintainer: Debian QA Group <packages@qa.debian.org>
+Provides: figlet-virtual
+Depends: libc6 (>= 2.34)
+Conflicts: figlet-old
+Replaces: figlet-old
+Size: 136000
+Installed-Size: 763
+Homepage: http://www.figlet.org/
+";
+        let pkgs = parse_apt_cache_dumpavail(stanza.trim_start());
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].key.repo, "apt");
+        assert_eq!(pkgs[0].download_size, Some(ByteSize(136_000)));
+        assert_eq!(pkgs[0].installed_size, Some(ByteSize(763 * 1024)));
+
+        let detail = parse_deb822_detail(stanza);
+        assert_eq!(detail.provides, vec![CompactString::from("figlet-virtual")]);
+        assert_eq!(detail.depends, vec![CompactString::from("libc6 (>= 2.34)")]);
+        assert_eq!(detail.conflicts, vec![CompactString::from("figlet-old")]);
+        assert_eq!(detail.replaces, vec![CompactString::from("figlet-old")]);
+        assert_eq!(detail.download_size, Some(ByteSize(136_000)));
+        assert_eq!(detail.installed_size, Some(ByteSize(763 * 1024)));
+    }
+
+    #[tokio::test]
+    async fn sync_snapshot_propagates_dumpavail_failure_and_plan_tx_rejects_mixed() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let ok_sh = dir.path().join("ok.sh");
+        let fail_sh = dir.path().join("fail.sh");
+        fs::write(&ok_sh, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&fail_sh, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+        for p in [&ok_sh, &fail_sh] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
         }
-        assert!(outputs[0].contains("Setting up figlet"));
+        let backend = AptBackend::new(AptBackendConfig {
+            apt_get_bin: ok_sh.clone(),
+            apt_cache_bin: fail_sh,
+            apt_mark_bin: None,
+            dpkg_query_bin: ok_sh,
+            status_file: dir.path().join("status"),
+            lists_dir: dir.path().join("lists"),
+            extra_protected: Vec::new(),
+        });
+        let res = backend
+            .sync_snapshot(&QueryContext::new(), &CancellationToken::new())
+            .await;
+        assert!(matches!(res, Err(BackendError::Command(_))));
+
+        let mixed = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![PkgKey::new(BackendId::Apt, "apt", PkgScope::System, "curl")],
+                    remove: vec![PkgKey::new(BackendId::Apt, "apt", PkgScope::System, "wget")],
+                    upgrade: false,
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("mixed plan");
+        assert!(!mixed.conflicts.is_empty());
     }
 
     proptest! {

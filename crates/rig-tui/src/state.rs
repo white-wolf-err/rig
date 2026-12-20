@@ -3,12 +3,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use compact_str::CompactString;
+use rig_core::config::ExecMode;
 use rig_core::{
-    Catalog, Package, PkgDetail, PkgKey, ProgressState, QueryAst, RepoSummary, Tab, TermSnapshot,
-    TxPlan, TxRequest,
+    AppliedChange, ByteSize, Catalog, Config, Package, PkgDetail, PkgKey, ProgressState, QueryAst,
+    RepoSummary, SearchConfig, Tab, TermSnapshot, TxPlan, TxRequest,
 };
 use tui_input::Input;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::keymap::Keymap;
 use crate::theme::{BUILTIN_THEMES, ColorDepth, IconSet, ResolvedTheme, resolve_theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,12 +54,201 @@ impl RemoveFilter {
     }
 }
 
+const INITIAL_SECRET_CAP: usize = 256;
+
+/// Zeroizing single-line secret buffer that wipes memory on reset, shrink, growth, and drop.
+/// Never exposes plaintext via `Debug`.
+#[derive(Clone)]
+pub struct PasswordBuffer {
+    buf: Zeroizing<String>,
+    cursor: usize, // char index in 0..=char_len
+}
+
+impl Default for PasswordBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for PasswordBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.buf.as_str() == other.buf.as_str() && self.cursor == other.cursor
+    }
+}
+
+impl Eq for PasswordBuffer {}
+
+impl fmt::Debug for PasswordBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl PasswordBuffer {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            buf: Zeroizing::new(String::with_capacity(INITIAL_SECRET_CAP)),
+            cursor: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn char_count(&self) -> usize {
+        self.buf.chars().count()
+    }
+
+    #[must_use]
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn byte_index_for_char(&self, char_idx: usize) -> usize {
+        self.buf
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.buf.len(), |(b, _)| b)
+    }
+
+    fn replace_contents(&mut self, next: Zeroizing<String>, next_cursor: usize) {
+        let mut old = std::mem::replace(&mut self.buf, next);
+        old.zeroize();
+        self.cursor = next_cursor;
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        let needed = self.buf.len() + ch.len_utf8();
+        let byte_idx = self.byte_index_for_char(self.cursor);
+        if needed > self.buf.capacity() {
+            // Grow explicitly so the old heap buffer is zeroized before freeing.
+            let new_cap = (self.buf.capacity().max(INITIAL_SECRET_CAP) * 2).max(needed);
+            let mut next = Zeroizing::new(String::with_capacity(new_cap));
+            next.push_str(&self.buf[..byte_idx]);
+            next.push(ch);
+            next.push_str(&self.buf[byte_idx..]);
+            self.replace_contents(next, self.cursor + 1);
+        } else {
+            self.buf.insert(byte_idx, ch);
+            self.cursor += 1;
+        }
+    }
+
+    pub fn delete_prev_char(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev_idx = self.byte_index_for_char(self.cursor - 1);
+        let cur_idx = self.byte_index_for_char(self.cursor);
+        let mut next = Zeroizing::new(String::with_capacity(
+            self.buf.capacity().max(INITIAL_SECRET_CAP),
+        ));
+        next.push_str(&self.buf[..prev_idx]);
+        next.push_str(&self.buf[cur_idx..]);
+        self.replace_contents(next, self.cursor - 1);
+    }
+
+    pub fn delete_next_char(&mut self) {
+        let total = self.char_count();
+        if self.cursor >= total {
+            return;
+        }
+        let cur_idx = self.byte_index_for_char(self.cursor);
+        let next_idx = self.byte_index_for_char(self.cursor + 1);
+        let mut next = Zeroizing::new(String::with_capacity(
+            self.buf.capacity().max(INITIAL_SECRET_CAP),
+        ));
+        next.push_str(&self.buf[..cur_idx]);
+        next.push_str(&self.buf[next_idx..]);
+        self.replace_contents(next, self.cursor);
+    }
+
+    pub fn delete_prev_word(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prefix: Vec<char> = self.buf.chars().take(self.cursor).collect();
+        let mut new_cursor = prefix.len();
+        while new_cursor > 0 && prefix[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        while new_cursor > 0 && !prefix[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        let start_b = self.byte_index_for_char(new_cursor);
+        let end_b = self.byte_index_for_char(self.cursor);
+        let mut next = Zeroizing::new(String::with_capacity(
+            self.buf.capacity().max(INITIAL_SECRET_CAP),
+        ));
+        next.push_str(&self.buf[..start_b]);
+        next.push_str(&self.buf[end_b..]);
+        self.replace_contents(next, new_cursor);
+    }
+
+    pub fn delete_from_start(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let cur_idx = self.byte_index_for_char(self.cursor);
+        let mut next = Zeroizing::new(String::with_capacity(
+            self.buf.capacity().max(INITIAL_SECRET_CAP),
+        ));
+        next.push_str(&self.buf[cur_idx..]);
+        self.replace_contents(next, 0);
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        let max = self.char_count();
+        if self.cursor < max {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn move_start(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.char_count();
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.zeroize();
+        self.cursor = 0;
+    }
+
+    /// Moves the `Zeroizing<String>` out without creating a plain `String` clone.
+    pub fn take(&mut self) -> Zeroizing<String> {
+        self.cursor = 0;
+        std::mem::replace(
+            &mut self.buf,
+            Zeroizing::new(String::with_capacity(INITIAL_SECRET_CAP)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expose_for_test(&self) -> &str {
+        self.buf.as_str()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecCompletion {
     pub exit_code: Option<i32>,
     pub interrupted: bool,
     pub success: bool,
     pub tail_lines: Vec<String>,
+    pub applied: Vec<AppliedChange>,
+    pub download_size: Option<ByteSize>,
+    pub net_size_delta: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +257,8 @@ pub struct ExecModalState {
     pub running: bool,
     pub interactive: bool,
     pub term_expanded: bool,
+    pub full_log_view: bool,
+    pub confirm_cancel: bool,
     pub scroll_offset: usize,
     pub spinner_frame: usize,
     pub progress: ProgressState,
@@ -86,6 +280,8 @@ impl ExecModalState {
             running: true,
             interactive,
             term_expanded: true,
+            full_log_view: false,
+            confirm_cancel: false,
             scroll_offset: 0,
             spinner_frame: 0,
             progress,
@@ -103,6 +299,8 @@ pub struct ConfirmModalState {
     pub plan: TxPlan,
     pub protected_targets: Vec<PkgKey>,
     pub confirm_input: Input,
+    pub scroll_offset: usize,
+    pub default_interactive: bool,
 }
 
 impl PartialEq for ConfirmModalState {
@@ -111,6 +309,8 @@ impl PartialEq for ConfirmModalState {
             && self.plan == other.plan
             && self.protected_targets == other.protected_targets
             && self.confirm_input.value() == other.confirm_input.value()
+            && self.scroll_offset == other.scroll_offset
+            && self.default_interactive == other.default_interactive
     }
 }
 
@@ -135,12 +335,12 @@ impl ConfirmModalState {
 }
 
 /// Masked privilege escalation modal (`Brief §5.4` / `RT-17`).
-/// Never logs or exposes entered password text via `Debug`.
+/// Never logs or exposes entered password text via `Debug`, and zeroizes on reset/drop.
 #[derive(Clone)]
 pub struct PasswordModalState {
     pub prompt_title: String,
     pub error_banner: Option<String>,
-    pub input: Input,
+    pub input: PasswordBuffer,
     pub pending_plan: TxPlan,
     pub pending_interactive: bool,
 }
@@ -149,7 +349,7 @@ impl PartialEq for PasswordModalState {
     fn eq(&self, other: &Self) -> bool {
         self.prompt_title == other.prompt_title
             && self.error_banner == other.error_banner
-            && self.input.value() == other.input.value()
+            && self.input == other.input
             && self.pending_plan == other.pending_plan
             && self.pending_interactive == other.pending_interactive
     }
@@ -177,6 +377,76 @@ pub enum ModalState {
     Exec(Box<ExecModalState>),
 }
 
+/// Precomputed real counts derived from the loaded `Catalog` (recomputed only on data change).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CatalogCounts {
+    pub total: usize,
+    pub installed: usize,
+    pub updates: usize,
+    pub explicit: usize,
+    pub orphans: usize,
+    pub foreign: usize,
+}
+
+impl CatalogCounts {
+    #[must_use]
+    pub fn from_catalog(catalog: &Catalog) -> Self {
+        let mut counts = Self {
+            total: catalog.packages.len(),
+            ..Self::default()
+        };
+        for pkg in &catalog.packages {
+            if pkg.installed {
+                counts.installed += 1;
+                if pkg.explicit {
+                    counts.explicit += 1;
+                }
+            }
+            if pkg.has_update {
+                counts.updates += 1;
+            }
+            if pkg.orphan {
+                counts.orphans += 1;
+            }
+            if pkg.foreign {
+                counts.foreign += 1;
+            }
+        }
+        counts
+    }
+}
+
+/// Horizontal quick filter chips navigated with `h`/`l` (or `←`/`→`) in the `Filter [h/l]` bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChipFilter {
+    All,
+    Installed,
+    Updates,
+    NotInstalled,
+    Explicit,
+    Orphans,
+    Foreign,
+    Repo(CompactString),
+    Aur,
+}
+
+impl ChipFilter {
+    #[must_use]
+    pub fn label(&self) -> CompactString {
+        match self {
+            Self::All => CompactString::const_new("All"),
+            Self::Installed => CompactString::const_new("Installed"),
+            Self::Updates => CompactString::const_new("Updates"),
+            Self::NotInstalled => CompactString::const_new("Not Installed"),
+            Self::Explicit => CompactString::const_new("Explicit"),
+            Self::Orphans => CompactString::const_new("Orphans"),
+            Self::Foreign => CompactString::const_new("Foreign"),
+            Self::Repo(repo) => repo.clone(),
+            Self::Aur => CompactString::const_new("AUR"),
+        }
+    }
+}
+
 /// Single source of truth for the TEA UI state.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -185,28 +455,41 @@ pub struct AppState {
     pub modal: Option<ModalState>,
     pub distro_label: CompactString,
     pub backends_label: CompactString,
+    pub has_aur_helper: bool,
     pub catalog: Arc<Catalog>,
+    pub catalog_id: u64,
+    pub counts: CatalogCounts,
     pub catalog_loading: bool,
     pub sync_generation: u64,
     pub remove_filter: RemoveFilter,
+    pub active_chip: ChipFilter,
+    pub available_chips: Vec<ChipFilter>,
     pub filtered: Vec<usize>,
     pub match_highlights: BTreeMap<usize, Vec<u32>>,
     pub search_generation: u64,
     pub search_running: bool,
     pub repo_counts: Vec<RepoSummary>,
     pub selected_idx: Option<usize>,
+    pub detail_scroll: usize,
     pub marked: BTreeSet<PkgKey>,
+    pub queue_size_cache: Option<ByteSize>,
     pub detail_cache: HashMap<PkgKey, PkgDetail>,
     pub detail_loading: Option<PkgKey>,
     pub planning: bool,
     pub last_exec_plan: Option<TxPlan>,
     pub search_input: Input,
     pub parsed_query: QueryAst,
+    pub search_config: SearchConfig,
+    pub keymap: Keymap,
+    pub show_terminal_pane: bool,
+    pub default_exec_mode: ExecMode,
+    pub remove_flags: Vec<String>,
     pub theme: ResolvedTheme,
     pub theme_index: usize,
     pub color_depth: ColorDepth,
     pub icons: IconSet,
     pub reduced_motion: bool,
+    pub spinner_frame: usize,
     pub viewport: (u16, u16),
     pub status_notice: Option<String>,
     pub dirty: bool,
@@ -227,39 +510,169 @@ impl AppState {
             .iter()
             .position(|&id| id == theme.id)
             .unwrap_or(0);
-        Self {
+        let mut state = Self {
             active_tab: Tab::Install,
             focus: FocusPane::List,
             modal: None,
             distro_label: distro_label.into(),
             backends_label: backends_label.into(),
+            has_aur_helper: false,
             catalog: Arc::new(Catalog::default()),
+            catalog_id: 0,
+            counts: CatalogCounts::default(),
             catalog_loading: false,
             sync_generation: 0,
             remove_filter: RemoveFilter::All,
+            active_chip: ChipFilter::All,
+            available_chips: Vec::new(),
             filtered: Vec::new(),
             match_highlights: BTreeMap::new(),
             search_generation: 0,
             search_running: false,
             repo_counts: Vec::new(),
             selected_idx: None,
+            detail_scroll: 0,
             marked: BTreeSet::new(),
+            queue_size_cache: None,
             detail_cache: HashMap::new(),
             detail_loading: None,
             planning: false,
             last_exec_plan: None,
             search_input: Input::default(),
             parsed_query: QueryAst::default(),
+            search_config: SearchConfig::default(),
+            keymap: Keymap::default(),
+            show_terminal_pane: true,
+            default_exec_mode: ExecMode::NonInteractive,
+            remove_flags: Vec::new(),
             theme,
             theme_index,
             color_depth,
             icons,
             reduced_motion,
+            spinner_frame: 0,
             viewport: (120, 40),
             status_notice: None,
             dirty: true,
             should_quit: false,
+        };
+        state.recompute_chips();
+        state
+    }
+
+    /// Wires behavioral `[general]`, `[search]`, and `[keys]` settings from `Config`.
+    /// Returns any human-readable warnings produced while parsing `[keys]` overrides.
+    pub fn apply_config(&mut self, cfg: &Config) -> Vec<String> {
+        self.reduced_motion = cfg.general.reduced_motion;
+        self.show_terminal_pane = cfg.general.show_terminal_pane;
+        self.default_exec_mode = cfg.general.default_exec_mode;
+        self.remove_flags = cfg.general.remove_flags.clone();
+        self.search_config = cfg.search.clone();
+        let warnings = self.keymap.apply_key_overrides(&cfg.keys);
+        self.dirty = true;
+        warnings
+    }
+
+    pub fn bump_catalog_id(&mut self) {
+        self.catalog_id = self.catalog_id.wrapping_add(1);
+    }
+
+    pub fn recompute_queue_size(&mut self) {
+        if self.marked.is_empty() {
+            self.queue_size_cache = None;
+            return;
         }
+        let mut sum: u64 = 0;
+        let mut matched = 0usize;
+        for pkg in &self.catalog.packages {
+            if !self.marked.contains(&pkg.key) {
+                continue;
+            }
+            let sz = match self.active_tab {
+                Tab::Remove => pkg.installed_size,
+                Tab::Install | Tab::Updates => pkg.download_size.or(pkg.installed_size),
+            };
+            let Some(sz) = sz else {
+                self.queue_size_cache = None;
+                return;
+            };
+            sum = sum.saturating_add(sz.as_u64());
+            matched += 1;
+            if matched == self.marked.len() {
+                self.queue_size_cache = Some(ByteSize(sum));
+                return;
+            }
+        }
+        self.queue_size_cache = None;
+    }
+
+    pub fn recompute_chips(&mut self) {
+        let mut chips = Vec::new();
+        match self.active_tab {
+            Tab::Install => {
+                // Fixed order: All, optional host-available backends (AUR; Flatpak omitted
+                // until implemented), state chips with matches, then real present repos.
+                chips.push(ChipFilter::All);
+                if self.has_aur_helper {
+                    chips.push(ChipFilter::Aur);
+                }
+                if self.counts.total == 0 || self.counts.installed > 0 {
+                    chips.push(ChipFilter::Installed);
+                }
+                if self.counts.total == 0 || self.counts.updates > 0 {
+                    chips.push(ChipFilter::Updates);
+                }
+                if self.counts.total == 0 || self.counts.total > self.counts.installed {
+                    chips.push(ChipFilter::NotInstalled);
+                }
+                for repo in &self.repo_counts {
+                    if repo.count > 0 {
+                        chips.push(ChipFilter::Repo(repo.repo.clone()));
+                    }
+                }
+            }
+            Tab::Remove => {
+                chips.push(ChipFilter::All);
+                if self.counts.installed == 0 || self.counts.explicit > 0 {
+                    chips.push(ChipFilter::Explicit);
+                }
+                if self.counts.installed == 0 || self.counts.orphans > 0 {
+                    chips.push(ChipFilter::Orphans);
+                }
+                if self.counts.installed == 0 || self.counts.foreign > 0 {
+                    chips.push(ChipFilter::Foreign);
+                }
+                let mut repos = BTreeSet::new();
+                for pkg in &self.catalog.packages {
+                    if pkg.installed {
+                        repos.insert(pkg.key.repo.clone());
+                    }
+                }
+                for repo in repos {
+                    chips.push(ChipFilter::Repo(repo));
+                }
+            }
+            Tab::Updates => {
+                chips.push(ChipFilter::All);
+                let mut repos = BTreeSet::new();
+                for pkg in &self.catalog.packages {
+                    if pkg.has_update {
+                        repos.insert(pkg.key.repo.clone());
+                    }
+                }
+                for repo in repos {
+                    chips.push(ChipFilter::Repo(repo));
+                }
+            }
+        }
+        if !chips.contains(&self.active_chip) {
+            self.active_chip = ChipFilter::All;
+        }
+        self.available_chips = chips;
+    }
+
+    pub fn recompute_counts(&mut self) {
+        self.counts = CatalogCounts::from_catalog(&self.catalog);
     }
 
     pub fn cycle_theme(&mut self) {

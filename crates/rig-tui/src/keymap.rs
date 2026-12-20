@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use rig_core::{KeyCode, KeyEvent, KeyModifiers, Tab};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,10 +22,14 @@ impl KeyContext {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     MoveDown,
     MoveUp,
+    PrevFilter,
+    NextFilter,
+    ScrollDetailDown,
+    ScrollDetailUp,
     HalfPageDown,
     HalfPageUp,
     GoTop,
@@ -45,6 +51,75 @@ pub enum Action {
     Quit,
 }
 
+impl Action {
+    /// Parses a `[keys]` config action name (snake_case or kebab-case).
+    #[must_use]
+    pub fn from_config_name(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "move_down" => Some(Self::MoveDown),
+            "move_up" => Some(Self::MoveUp),
+            "prev_filter" => Some(Self::PrevFilter),
+            "next_filter" => Some(Self::NextFilter),
+            "scroll_detail_down" => Some(Self::ScrollDetailDown),
+            "scroll_detail_up" => Some(Self::ScrollDetailUp),
+            "half_page_down" => Some(Self::HalfPageDown),
+            "half_page_up" => Some(Self::HalfPageUp),
+            "go_top" => Some(Self::GoTop),
+            "go_bottom" => Some(Self::GoBottom),
+            "next_tab" => Some(Self::NextTab),
+            "prev_tab" => Some(Self::PrevTab),
+            "switch_install" | "tab_install" => Some(Self::SwitchTab(Tab::Install)),
+            "switch_remove" | "tab_remove" => Some(Self::SwitchTab(Tab::Remove)),
+            "switch_updates" | "tab_updates" => Some(Self::SwitchTab(Tab::Updates)),
+            "focus_search" => Some(Self::FocusSearch),
+            "toggle_detail" => Some(Self::ToggleDetail),
+            "toggle_help" => Some(Self::ToggleHelp),
+            "cycle_theme" => Some(Self::CycleTheme),
+            "toggle_reduced_motion" => Some(Self::ToggleReducedMotion),
+            "primary_action" => Some(Self::PrimaryAction),
+            "toggle_mark" => Some(Self::ToggleMark),
+            "system_upgrade" => Some(Self::SystemUpgrade),
+            "refresh_catalog" => Some(Self::RefreshCatalog),
+            "cycle_remove_filter" => Some(Self::CycleRemoveFilter),
+            "back_out" => Some(Self::BackOut),
+            "quit" => Some(Self::Quit),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn context(self) -> KeyContext {
+        match self {
+            Self::MoveDown
+            | Self::MoveUp
+            | Self::PrevFilter
+            | Self::NextFilter
+            | Self::ScrollDetailDown
+            | Self::ScrollDetailUp
+            | Self::HalfPageDown
+            | Self::HalfPageUp
+            | Self::GoTop
+            | Self::GoBottom
+            | Self::ToggleMark
+            | Self::PrimaryAction
+            | Self::SystemUpgrade
+            | Self::RefreshCatalog
+            | Self::CycleRemoveFilter => KeyContext::List,
+            Self::BackOut => KeyContext::Overlay,
+            Self::NextTab
+            | Self::PrevTab
+            | Self::SwitchTab(_)
+            | Self::FocusSearch
+            | Self::ToggleDetail
+            | Self::ToggleHelp
+            | Self::CycleTheme
+            | Self::ToggleReducedMotion
+            | Self::Quit => KeyContext::Global,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBinding {
     pub context: KeyContext,
@@ -53,6 +128,29 @@ pub struct KeyBinding {
     pub description: &'static str,
     pub show_in_footer: bool,
     pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedKeyBinding {
+    pub context: KeyContext,
+    pub keys_label: String,
+    pub short_label: &'static str,
+    pub description: &'static str,
+    pub show_in_footer: bool,
+    pub action: Action,
+}
+
+impl From<&KeyBinding> for ResolvedKeyBinding {
+    fn from(b: &KeyBinding) -> Self {
+        Self {
+            context: b.context,
+            keys_label: b.keys_label.to_owned(),
+            short_label: b.short_label,
+            description: b.description,
+            show_in_footer: b.show_in_footer,
+            action: b.action,
+        }
+    }
 }
 
 /// Single-source-of-truth keymap (`lazygit` pattern, `F-22` / `RT-30`).
@@ -73,6 +171,38 @@ pub const KEYBINDINGS: &[KeyBinding] = &[
         description: "Move selection up",
         show_in_footer: false,
         action: Action::MoveUp,
+    },
+    KeyBinding {
+        context: KeyContext::List,
+        keys_label: "h / ←",
+        short_label: "Filter-",
+        description: "Previous filter chip",
+        show_in_footer: false,
+        action: Action::PrevFilter,
+    },
+    KeyBinding {
+        context: KeyContext::List,
+        keys_label: "l / →",
+        short_label: "Filter",
+        description: "Next filter chip",
+        show_in_footer: false,
+        action: Action::NextFilter,
+    },
+    KeyBinding {
+        context: KeyContext::List,
+        keys_label: "J",
+        short_label: "Info+",
+        description: "Scroll Package Info pane down",
+        show_in_footer: false,
+        action: Action::ScrollDetailDown,
+    },
+    KeyBinding {
+        context: KeyContext::List,
+        keys_label: "K",
+        short_label: "Info-",
+        description: "Scroll Package Info pane up",
+        show_in_footer: false,
+        action: Action::ScrollDetailUp,
     },
     KeyBinding {
         context: KeyContext::List,
@@ -157,7 +287,7 @@ pub const KEYBINDINGS: &[KeyBinding] = &[
     KeyBinding {
         context: KeyContext::Global,
         keys_label: "Tab / 1-3",
-        short_label: "Tab",
+        short_label: "Tabs",
         description: "Switch Install / Remove / Updates",
         show_in_footer: true,
         action: Action::NextTab,
@@ -252,6 +382,10 @@ pub fn lookup_action(in_search: bool, has_modal: bool, key: &KeyEvent) -> Option
     match (key.code, key.modifiers) {
         (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => Some(Action::MoveDown),
         (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => Some(Action::MoveUp),
+        (KeyCode::Char('h') | KeyCode::Left, KeyModifiers::NONE) => Some(Action::PrevFilter),
+        (KeyCode::Char('l') | KeyCode::Right, KeyModifiers::NONE) => Some(Action::NextFilter),
+        (KeyCode::Char('J'), _) => Some(Action::ScrollDetailDown),
+        (KeyCode::Char('K'), _) => Some(Action::ScrollDetailUp),
         (KeyCode::Char('d'), KeyModifiers::CTRL) | (KeyCode::PageDown, _) => {
             Some(Action::HalfPageDown)
         }
@@ -302,4 +436,393 @@ pub fn help_sections() -> [(KeyContext, Vec<&'static KeyBinding>); 3] {
         (KeyContext::List, list),
         (KeyContext::Overlay, overlay),
     ]
+}
+
+/// Parses a human-readable key specification such as `Ctrl+q`, `Alt+j`, `Shift+Tab`, `F1`, `Space`, or `n`.
+pub fn parse_key_spec(raw: &str) -> Result<KeyEvent, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty key binding".to_owned());
+    }
+    let mut mods = KeyModifiers::NONE;
+    let mut parts: Vec<&str> = Vec::new();
+    let mut rest = trimmed;
+    loop {
+        if let Some(after) = rest
+            .strip_prefix("C-")
+            .or_else(|| rest.strip_prefix("c-"))
+            .or_else(|| rest.strip_prefix("Ctrl+"))
+            .or_else(|| rest.strip_prefix("ctrl+"))
+            .or_else(|| rest.strip_prefix("CTRL+"))
+        {
+            mods.ctrl = true;
+            rest = after;
+        } else if let Some(after) = rest
+            .strip_prefix("M-")
+            .or_else(|| rest.strip_prefix("m-"))
+            .or_else(|| rest.strip_prefix("Alt+"))
+            .or_else(|| rest.strip_prefix("alt+"))
+            .or_else(|| rest.strip_prefix("ALT+"))
+        {
+            mods.alt = true;
+            rest = after;
+        } else if let Some(after) = rest
+            .strip_prefix("S-")
+            .or_else(|| rest.strip_prefix("s-"))
+            .or_else(|| rest.strip_prefix("Shift+"))
+            .or_else(|| rest.strip_prefix("shift+"))
+            .or_else(|| rest.strip_prefix("SHIFT+"))
+        {
+            mods.shift = true;
+            rest = after;
+        } else {
+            parts.push(rest);
+            break;
+        }
+    }
+    let key_tok = parts.pop().unwrap_or("");
+    if key_tok.is_empty() {
+        return Err(format!("missing key name in '{raw}'"));
+    }
+
+    let code = match key_tok.to_ascii_lowercase().as_str() {
+        "enter" | "return" | "ret" => KeyCode::Enter,
+        "esc" | "escape" => KeyCode::Esc,
+        "tab" if mods.shift => {
+            mods.shift = false;
+            KeyCode::BackTab
+        }
+        "tab" => KeyCode::Tab,
+        "backtab" => KeyCode::BackTab,
+        "space" | "spc" => KeyCode::Char(' '),
+        "backspace" | "bs" => KeyCode::Backspace,
+        "delete" | "del" => KeyCode::Delete,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pgup" | "pageup" | "page_up" => KeyCode::PageUp,
+        "pgdn" | "pagedown" | "page_down" => KeyCode::PageDown,
+        other if other.starts_with('f') && other.len() <= 3 => {
+            if let Ok(n) = other[1..].parse::<u8>()
+                && (1..=12).contains(&n)
+            {
+                KeyCode::F(n)
+            } else {
+                return Err(format!("invalid function key '{raw}'"));
+            }
+        }
+        _ => {
+            let mut chars = key_tok.chars();
+            let Some(ch) = chars.next() else {
+                return Err(format!("missing key character in '{raw}'"));
+            };
+            if chars.next().is_some() {
+                return Err(format!("unknown key token '{key_tok}' in '{raw}'"));
+            }
+            if mods.ctrl {
+                KeyCode::Char(ch.to_ascii_lowercase())
+            } else {
+                KeyCode::Char(ch)
+            }
+        }
+    };
+    Ok(KeyEvent::new(code, mods))
+}
+
+/// Formats a `KeyEvent` into a compact human-readable label for footers and help screens.
+#[must_use]
+pub fn format_key_event(key: &KeyEvent) -> String {
+    let mut out = String::new();
+    if key.modifiers.ctrl {
+        out.push_str("Ctrl+");
+    }
+    if key.modifiers.alt {
+        out.push_str("Alt+");
+    }
+    if key.modifiers.shift && !matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase()) {
+        out.push_str("Shift+");
+    }
+    match key.code {
+        KeyCode::Char(' ') => out.push_str("Space"),
+        KeyCode::Char(c) => out.push(c),
+        KeyCode::Enter => out.push_str("Enter"),
+        KeyCode::Esc => out.push_str("Esc"),
+        KeyCode::Tab => out.push_str("Tab"),
+        KeyCode::BackTab => out.push_str("Shift+Tab"),
+        KeyCode::Backspace => out.push_str("Backspace"),
+        KeyCode::Delete => out.push_str("Del"),
+        KeyCode::Up => out.push('↑'),
+        KeyCode::Down => out.push('↓'),
+        KeyCode::Left => out.push('←'),
+        KeyCode::Right => out.push('→'),
+        KeyCode::Home => out.push_str("Home"),
+        KeyCode::End => out.push_str("End"),
+        KeyCode::PageUp => out.push_str("PgUp"),
+        KeyCode::PageDown => out.push_str("PgDn"),
+        KeyCode::F(n) => out.push_str(&format!("F{n}")),
+    }
+    out
+}
+
+fn key_matches_override(expected: &KeyEvent, actual: &KeyEvent) -> bool {
+    if expected.code != actual.code {
+        return false;
+    }
+    if expected.modifiers.ctrl != actual.modifiers.ctrl
+        || expected.modifiers.alt != actual.modifiers.alt
+    {
+        return false;
+    }
+    // Terminals vary on whether uppercase ASCII chars include SHIFT.
+    if matches!(expected.code, KeyCode::Char(c) if c.is_ascii_uppercase()) {
+        return true;
+    }
+    expected.modifiers.shift == actual.modifiers.shift
+}
+
+/// Configurable keymap built from `KEYBINDINGS` plus optional `[keys]` overrides.
+/// Drives input dispatch, footer hints, and the `?` help modal from a single source of truth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keymap {
+    bindings: Vec<ResolvedKeyBinding>,
+    overrides: Vec<(Action, KeyEvent)>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self {
+            bindings: KEYBINDINGS.iter().map(ResolvedKeyBinding::from).collect(),
+            overrides: Vec::new(),
+        }
+    }
+}
+
+impl Keymap {
+    /// Applies `[keys]` config overrides (`action_name = key_spec`).
+    /// Returns human-readable warnings for invalid actions, invalid keys, or conflicts.
+    pub fn apply_key_overrides(&mut self, map: &BTreeMap<String, String>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (raw_action, raw_key) in map {
+            let Some(action) = Action::from_config_name(raw_action) else {
+                warnings.push(format!("Unknown keybinding action '{raw_action}' ignored."));
+                continue;
+            };
+            let key = match parse_key_spec(raw_key) {
+                Ok(k) => k,
+                Err(err) => {
+                    warnings.push(format!(
+                        "Invalid key '{raw_key}' for action '{raw_action}': {err}."
+                    ));
+                    continue;
+                }
+            };
+            // Warn if another overridden action in the same or global context claims this key.
+            let action_ctx = action.context();
+            for &(other_act, other_key) in &self.overrides {
+                if other_act != action
+                    && key_matches_override(&other_key, &key)
+                    && (other_act.context() == action_ctx
+                        || other_act.context() == KeyContext::Global
+                        || action_ctx == KeyContext::Global)
+                {
+                    warnings.push(format!(
+                        "Key '{raw_key}' for '{raw_action}' conflicts with overridden action {:?}.",
+                        other_act
+                    ));
+                }
+            }
+            if let Some(entry) = self.overrides.iter_mut().find(|(a, _)| *a == action) {
+                entry.1 = key;
+            } else {
+                self.overrides.push((action, key));
+            }
+            let label = format_key_event(&key);
+            if let Some(binding) = self.bindings.iter_mut().find(|b| b.action == action) {
+                binding.keys_label = label;
+            }
+        }
+        warnings
+    }
+
+    #[must_use]
+    pub fn lookup_action(
+        &self,
+        in_search: bool,
+        has_modal: bool,
+        key: &KeyEvent,
+    ) -> Option<Action> {
+        // 1. Check explicit user overrides first (latest override wins on conflict).
+        for &(action, bound) in self.overrides.iter().rev() {
+            if !key_matches_override(&bound, key) {
+                continue;
+            }
+            if has_modal {
+                if matches!(
+                    action,
+                    Action::Quit
+                        | Action::BackOut
+                        | Action::ToggleHelp
+                        | Action::ToggleDetail
+                        | Action::CycleTheme
+                ) {
+                    return Some(action);
+                }
+                continue;
+            }
+            if in_search {
+                let is_chord = bound.modifiers.ctrl || bound.modifiers.alt;
+                let is_nav = matches!(
+                    bound.code,
+                    KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab | KeyCode::F(_)
+                );
+                if matches!(
+                    action,
+                    Action::BackOut | Action::NextTab | Action::PrevTab | Action::Quit
+                ) || (action.context() == KeyContext::Global && (is_chord || is_nav))
+                {
+                    return Some(action);
+                }
+                continue;
+            }
+            return Some(action);
+        }
+
+        // 2. Fall back to default bindings, skipping any action that was rebound away.
+        let default_action = lookup_action(in_search, has_modal, key)?;
+        if self.has_override(default_action) {
+            return None;
+        }
+        Some(default_action)
+    }
+
+    /// Resolves an action against user overrides or defaults regardless of modal state,
+    /// used by `DetailOverlay` to honor custom scroll/navigation bindings.
+    #[must_use]
+    pub fn lookup_list_action(&self, key: &KeyEvent) -> Option<Action> {
+        self.lookup_action(false, false, key)
+    }
+
+    /// Returns the display key label for `action` (reflecting any override).
+    #[must_use]
+    pub fn label_for_action(&self, action: Action) -> Option<&str> {
+        self.bindings
+            .iter()
+            .find(|b| b.action == action)
+            .map(|b| b.keys_label.as_str())
+    }
+
+    #[must_use]
+    pub fn has_override(&self, action: Action) -> bool {
+        self.overrides.iter().any(|(a, _)| *a == action)
+    }
+
+    #[must_use]
+    pub fn footer_hints(&self) -> Vec<&ResolvedKeyBinding> {
+        self.bindings.iter().filter(|b| b.show_in_footer).collect()
+    }
+
+    #[must_use]
+    pub fn help_sections(&self) -> [(KeyContext, Vec<&ResolvedKeyBinding>); 3] {
+        let global = self
+            .bindings
+            .iter()
+            .filter(|b| b.context == KeyContext::Global)
+            .collect();
+        let list = self
+            .bindings
+            .iter()
+            .filter(|b| b.context == KeyContext::List)
+            .collect();
+        let overlay = self
+            .bindings
+            .iter()
+            .filter(|b| b.context == KeyContext::Overlay)
+            .collect();
+        [
+            (KeyContext::Global, global),
+            (KeyContext::List, list),
+            (KeyContext::Overlay, overlay),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_overrides_dispatch_disable_old_default_and_update_labels() {
+        let mut map = BTreeMap::new();
+        map.insert("quit".to_owned(), "Ctrl+q".to_owned());
+        map.insert("move_down".to_owned(), "n".to_owned());
+        map.insert("toggle_help".to_owned(), "F1".to_owned());
+        map.insert("bad_action".to_owned(), "x".to_owned());
+        map.insert("move_up".to_owned(), "Ctrl+".to_owned());
+
+        let mut km = Keymap::default();
+        let warnings = km.apply_key_overrides(&map);
+        assert_eq!(warnings.len(), 2);
+
+        // New bindings dispatch.
+        assert_eq!(
+            km.lookup_action(false, false, &KeyEvent::ctrl('q')),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            km.lookup_action(false, false, &KeyEvent::ch('n')),
+            Some(Action::MoveDown)
+        );
+        assert_eq!(
+            km.lookup_action(false, true, &KeyEvent::key(KeyCode::F(1))),
+            Some(Action::ToggleHelp)
+        );
+
+        // Old defaults are disabled once overridden.
+        assert_eq!(km.lookup_action(false, false, &KeyEvent::ch('q')), None);
+        assert_eq!(km.lookup_action(false, false, &KeyEvent::ch('j')), None);
+        assert_eq!(km.lookup_action(false, false, &KeyEvent::ch('?')), None);
+
+        // Footer and help labels reflect overrides.
+        assert_eq!(km.label_for_action(Action::Quit), Some("Ctrl+q"));
+        assert!(
+            km.footer_hints()
+                .iter()
+                .any(|b| b.action == Action::Quit && b.keys_label == "Ctrl+q")
+        );
+        let help = km.help_sections();
+        assert!(
+            help[0]
+                .1
+                .iter()
+                .any(|b| b.action == Action::ToggleHelp && b.keys_label == "F1")
+        );
+    }
+
+    #[test]
+    fn key_overrides_report_conflicts() {
+        let mut map = BTreeMap::new();
+        map.insert("move_down".to_owned(), "n".to_owned());
+        map.insert("move_up".to_owned(), "n".to_owned());
+        let mut km = Keymap::default();
+        let warnings = km.apply_key_overrides(&map);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("conflicts"));
+    }
+
+    #[test]
+    fn keybindings_include_separate_scroll_detail_up() {
+        assert!(
+            KEYBINDINGS
+                .iter()
+                .any(|b| b.action == Action::ScrollDetailDown)
+        );
+        assert!(
+            KEYBINDINGS
+                .iter()
+                .any(|b| b.action == Action::ScrollDetailUp)
+        );
+    }
 }

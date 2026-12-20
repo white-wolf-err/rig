@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{FlockOperation, flock};
+use rustix::fs::{FlockOperation, OFlags, flock};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -49,6 +49,7 @@ impl InstanceLock {
             .write(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&path)
             .map_err(|source| InstanceLockError::Io {
                 path: path.clone(),
@@ -116,5 +117,25 @@ mod tests {
 
         let reacquired = InstanceLock::try_acquire(&lock_path).unwrap();
         assert_eq!(fs::metadata(reacquired.path()).unwrap().ino(), first_inode);
+    }
+
+    #[test]
+    fn instance_lock_refuses_symlink() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("real.lock");
+        let link = dir.path().join("rig.lock");
+        fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = InstanceLock::try_acquire(&link).expect_err("symlink lock must fail");
+        match err {
+            InstanceLockError::Io { source, .. } => {
+                assert_eq!(
+                    source.raw_os_error(),
+                    Some(rustix::io::Errno::LOOP.raw_os_error())
+                );
+            }
+            other => panic!("expected ELOOP IO error, got {other:?}"),
+        }
     }
 }

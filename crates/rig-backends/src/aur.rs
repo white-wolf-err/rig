@@ -195,15 +195,22 @@ impl AurBackend {
             .cloned()
             .collect();
 
-        if !native_install.is_empty() || !native_upgrade.is_empty() || !native_remove.is_empty() {
+        if !native_install.is_empty() || !native_upgrade.is_empty() {
             let native_plan = TxPlan {
                 explicit_targets: native_install.clone(),
                 to_install: native_install,
                 to_upgrade: native_upgrade,
-                to_remove: native_remove,
                 ..TxPlan::default()
             };
             cmds.push(arch.build_tx_command(&native_plan, opts));
+        }
+
+        if !native_remove.is_empty() {
+            let remove_plan = TxPlan {
+                to_remove: native_remove,
+                ..TxPlan::default()
+            };
+            cmds.push(arch.build_tx_command(&remove_plan, opts));
         }
 
         if !aur_install.is_empty() || !aur_upgrade.is_empty() {
@@ -255,8 +262,9 @@ impl Backend for AurBackend {
         }
     }
 
-    /// Lazy metadata: queries only installed foreign packages via `pacman -Qm` (shared via `QueryContext`),
-    /// never eagerly preloading 130k+ AUR records (`D-09` / `RT-24`).
+    /// Lazy metadata: queries only installed foreign packages via `pacman -Qm` and explicit
+    /// install flags via `pacman -Qe` (both shared via `QueryContext`), never eagerly preloading
+    /// 130k+ AUR records (`D-09` / `RT-24`).
     async fn sync_snapshot(
         &self,
         ctx: &QueryContext,
@@ -267,21 +275,63 @@ impl Backend for AurBackend {
             "never".to_string(),
             "-Qm".to_string(),
         ];
-        let mut key = vec![self.cfg.pacman_bin.to_string_lossy().into_owned()];
-        key.extend(qm_args.iter().cloned());
+        let qe_args = vec![
+            "--color".to_string(),
+            "never".to_string(),
+            "-Qe".to_string(),
+        ];
+        let mut qm_key = vec![self.cfg.pacman_bin.to_string_lossy().into_owned()];
+        qm_key.extend(qm_args.iter().cloned());
+        let mut qe_key = vec![self.cfg.pacman_bin.to_string_lossy().into_owned()];
+        qe_key.extend(qe_args.iter().cloned());
 
-        let pacman = self.cfg.pacman_bin.clone();
-        let cancel_cl = cancel.clone();
-        let out = ctx
-            .get_or_run(key, || async move {
-                run_capture_scrubbed(&pacman, &qm_args, &[0, 1], &cancel_cl).await
-            })
-            .await?;
+        let pacman_qm = self.cfg.pacman_bin.clone();
+        let pacman_qe = self.cfg.pacman_bin.clone();
+        let cancel_qm = cancel.clone();
+        let cancel_qe = cancel.clone();
 
-        let packages = if out.exit_code == 1 && out.stdout.trim().is_empty() {
+        let (qm_res, qe_res) = tokio::join!(
+            ctx.get_or_run(qm_key, || async move {
+                run_capture_scrubbed(&pacman_qm, &qm_args, &[0, 1], &cancel_qm).await
+            }),
+            ctx.get_or_run(qe_key, || async move {
+                run_capture_scrubbed(&pacman_qe, &qe_args, &[0, 1], &cancel_qe).await
+            }),
+        );
+
+        let qm_out = qm_res?;
+        if qm_out.exit_code != 0 && !(qm_out.exit_code == 1 && qm_out.stdout.trim().is_empty()) {
+            return Err(BackendError::Command(format!(
+                "pacman -Qm exited with {}: {}",
+                qm_out.exit_code,
+                qm_out.stderr.trim()
+            )));
+        }
+
+        let qe_out = qe_res?;
+        if qe_out.exit_code != 0 && !(qe_out.exit_code == 1 && qe_out.stdout.trim().is_empty()) {
+            return Err(BackendError::Command(format!(
+                "pacman -Qe exited with {}: {}",
+                qe_out.exit_code,
+                qe_out.stderr.trim()
+            )));
+        }
+
+        let explicit_set: BTreeSet<&str> = if qe_out.exit_code == 1 {
+            BTreeSet::new()
+        } else {
+            qe_out
+                .stdout
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .collect()
+        };
+
+        let packages = if qm_out.exit_code == 1 && qm_out.stdout.trim().is_empty() {
             Vec::new()
         } else {
-            out.stdout
+            qm_out
+                .stdout
                 .lines()
                 .filter_map(|line| {
                     let mut parts = line.split_whitespace();
@@ -295,7 +345,7 @@ impl Backend for AurBackend {
                         installed_size: None,
                         download_size: None,
                         installed: true,
-                        explicit: true,
+                        explicit: explicit_set.contains(name),
                         orphan: false,
                         foreign: true,
                         has_update: false,
@@ -321,7 +371,20 @@ impl Backend for AurBackend {
             "-Sia".to_string(),
             key.name.to_string(),
         ];
-        let out = run_capture_scrubbed(&self.cfg.helper_bin, &args, &[0], cancel).await?;
+        let out = match run_capture_scrubbed(&self.cfg.helper_bin, &args, &[0], cancel).await {
+            Ok(out) => out,
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+            Err(_) => {
+                // Fall back to local `-Qi` when the foreign package is absent from AUR or offline.
+                let fallback = vec![
+                    "--color".to_string(),
+                    "never".to_string(),
+                    "-Qi".to_string(),
+                    key.name.to_string(),
+                ];
+                run_capture_scrubbed(&self.cfg.pacman_bin, &fallback, &[0], cancel).await?
+            }
+        };
         Ok(parse_pacman_info_detail(&out.stdout))
     }
 
@@ -331,6 +394,12 @@ impl Backend for AurBackend {
         _cancel: &CancellationToken,
     ) -> Result<TxPlan, BackendError> {
         let mut plan = TxPlan::default();
+        if (req.upgrade || !req.install.is_empty()) && !req.remove.is_empty() {
+            plan.conflicts.push(
+                "Mixed install/upgrade and remove in a single AUR transaction are not supported; run them as separate transactions.".to_string(),
+            );
+            return Ok(plan);
+        }
         if !req.install.is_empty() {
             plan.explicit_targets.extend(req.install.iter().cloned());
             plan.to_install.extend(req.install.iter().cloned());
@@ -622,6 +691,103 @@ Votes           : 372
         assert!(cmds[1].program.ends_with("paru"));
         assert!(!cmds[1].needs_root, "AUR helper must never run as root");
         assert!(cmds[1].args.contains(&"aur/yay-bin".to_string()));
+
+        // Mixed native install + remove must emit separate commands instead of dropping remove.
+        let rm_key = PkgKey::new(BackendId::Arch, "local", PkgScope::System, "old-pkg");
+        let mixed_plan = TxPlan {
+            explicit_targets: vec![
+                PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "git"),
+                PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "yay-bin"),
+            ],
+            to_remove: vec![rm_key],
+            ..TxPlan::default()
+        };
+        let mixed_cmds = aur.build_mixed_commands(&arch, &mixed_plan, &ExecOpts::default());
+        assert_eq!(mixed_cmds.len(), 3);
+        assert!(mixed_cmds[0].args.contains(&"-S".to_string()));
+        assert!(mixed_cmds[0].needs_root);
+        assert!(mixed_cmds[1].args.contains(&"-R".to_string()));
+        assert!(mixed_cmds[1].args.contains(&"old-pkg".to_string()));
+        assert!(mixed_cmds[1].needs_root);
+        assert!(mixed_cmds[2].program.ends_with("paru"));
+        assert!(!mixed_cmds[2].needs_root);
+    }
+
+    #[tokio::test]
+    async fn sync_snapshot_reports_foreign_deps_non_explicit_and_inspect_falls_back_to_qi() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let pacman = dir.path().join("pacman");
+        fs::write(
+            &pacman,
+            r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    -Qm)
+      echo "yay-bin 13.1.0-1"
+      echo "foreign-dep 0.1.0-1"
+      exit 0
+      ;;
+    -Qe)
+      echo "yay-bin 13.1.0-1"
+      exit 0
+      ;;
+    -Qi)
+      echo "Name            : foreign-dep"
+      echo "Licenses        : MIT"
+      echo "Packager        : local-builder"
+      exit 0
+      ;;
+  esac
+done
+exit 1
+"#,
+        )
+        .expect("write pacman");
+        let mut p = fs::metadata(&pacman).unwrap().permissions();
+        p.set_mode(0o755);
+        fs::set_permissions(&pacman, p).unwrap();
+
+        let helper = dir.path().join("paru");
+        fs::write(&helper, "#!/bin/sh\nexit 1\n").expect("write helper");
+        let mut hp = fs::metadata(&helper).unwrap().permissions();
+        hp.set_mode(0o755);
+        fs::set_permissions(&helper, hp).unwrap();
+
+        let aur = AurBackend::new(AurBackendConfig {
+            helper: AurHelperKind::Paru,
+            helper_bin: helper,
+            pacman_bin: pacman,
+            lock_path: dir.path().join("db.lck"),
+            extra_protected: Vec::new(),
+        });
+
+        let snap = aur
+            .sync_snapshot(&QueryContext::new(), &CancellationToken::new())
+            .await
+            .expect("snapshot");
+        let yay = snap
+            .packages
+            .iter()
+            .find(|pkg| pkg.key.name == "yay-bin")
+            .unwrap();
+        let dep = snap
+            .packages
+            .iter()
+            .find(|pkg| pkg.key.name == "foreign-dep")
+            .unwrap();
+        assert!(yay.explicit);
+        assert!(!dep.explicit);
+
+        let detail = aur
+            .inspect(&dep.key, &CancellationToken::new())
+            .await
+            .expect("fallback -Qi");
+        assert_eq!(detail.license.as_deref(), Some("MIT"));
+        assert_eq!(detail.maintainer.as_deref(), Some("local-builder"));
     }
 
     #[tokio::test]

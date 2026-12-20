@@ -17,7 +17,13 @@ ratatui-widgets.workspace = true
 rig-core.workspace = true
 tui-input.workspace = true
 unicode-width.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 insta.workspace = true
 proptest.workspace = true
+
+[[bench]]
+name = "search_100k"
+harness = false

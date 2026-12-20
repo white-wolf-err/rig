@@ -253,9 +253,18 @@ pub struct PkgDetail {
     pub maintainer: Option<CompactString>,
     pub license: Option<CompactString>,
     pub url: Option<CompactString>,
+    pub architecture: Option<CompactString>,
+    pub build_date: Option<CompactString>,
+    pub install_date: Option<CompactString>,
+    pub install_reason: Option<CompactString>,
+    pub validated_by: Option<CompactString>,
+    pub groups: Vec<CompactString>,
+    pub provides: Vec<CompactString>,
     pub depends: Vec<CompactString>,
+    pub optional_deps: Vec<CompactString>,
     pub required_by: Vec<CompactString>,
     pub conflicts: Vec<CompactString>,
+    pub replaces: Vec<CompactString>,
     pub installed_size: Option<ByteSize>,
     pub download_size: Option<ByteSize>,
 }
@@ -340,6 +349,8 @@ pub fn reconcile_installed(catalog: &mut Catalog, installed: &[InstalledEntry]) 
             pkg.installed_version = None;
             pkg.explicit = false;
             pkg.orphan = false;
+            pkg.foreign = false;
+            pkg.has_update = false;
         }
     }
 }
@@ -353,6 +364,11 @@ pub enum LockStatus {
         holder_pid: Option<u32>,
         holder_cmd: Option<CompactString>,
         possibly_stale: bool,
+    },
+    /// Lock state could not be verified (e.g., `EACCES`/`EPERM` or unexpected I/O error).
+    Unknown {
+        path: CompactString,
+        reason: CompactString,
     },
 }
 
@@ -400,3 +416,75 @@ impl fmt::Display for UserError {
 }
 
 impl std::error::Error for UserError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_installed_clears_all_installed_derived_flags_when_absent() {
+        let kept_key = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep");
+        let removed_key = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "oldpkg");
+        let mut catalog = Catalog {
+            distro_id: "arch".into(),
+            packages: vec![
+                Package {
+                    key: kept_key.clone(),
+                    version: "2.0".into(),
+                    installed_version: Some("1.0".into()),
+                    desc: "fast grep".into(),
+                    installed_size: Some(ByteSize(1024)),
+                    download_size: Some(ByteSize(512)),
+                    installed: true,
+                    explicit: true,
+                    orphan: false,
+                    foreign: true,
+                    has_update: true,
+                },
+                Package {
+                    key: removed_key,
+                    version: "3.0".into(),
+                    installed_version: Some("2.0".into()),
+                    desc: "gone".into(),
+                    installed_size: Some(ByteSize(2048)),
+                    download_size: None,
+                    installed: true,
+                    explicit: true,
+                    orphan: true,
+                    foreign: true,
+                    has_update: true,
+                },
+            ],
+            repo_counts: Vec::new(),
+        };
+
+        reconcile_installed(
+            &mut catalog,
+            &[InstalledEntry {
+                key: kept_key,
+                version: "1.1".into(),
+                explicit: false,
+                orphan: true,
+                foreign: false,
+                installed_size: Some(ByteSize(4096)),
+            }],
+        );
+
+        let kept = &catalog.packages[0];
+        assert!(kept.installed);
+        assert_eq!(kept.installed_version.as_deref(), Some("1.1"));
+        assert!(!kept.explicit);
+        assert!(kept.orphan);
+        assert!(!kept.foreign);
+        assert!(kept.has_update);
+        assert_eq!(kept.installed_size, Some(ByteSize(4096)));
+
+        let removed = &catalog.packages[1];
+        assert!(!removed.installed);
+        assert_eq!(removed.installed_version, None);
+        assert!(!removed.explicit);
+        assert!(!removed.orphan);
+        assert!(!removed.foreign);
+        assert!(!removed.has_update);
+    }
+}

@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rig_core::{
-    BackendId, LockStatus, Package, PkgDetail, PkgKey, ProgressState, ValidationStatus,
+    AppliedChange, BackendId, LockStatus, Package, PkgDetail, PkgKey, ProgressState, TxOp,
+    ValidationStatus,
 };
 pub use rig_core::{TxPlan, TxRequest};
 use thiserror::Error;
@@ -126,7 +127,36 @@ pub trait Backend: Send + Sync {
         req: &TxRequest,
         cancel: &CancellationToken,
     ) -> Result<TxPlan, BackendError>;
+    /// Builds the primary single command for `plan`.
+    ///
+    /// Callers executing plans that may contain both install/upgrade and remove entries
+    /// should prefer [`Self::build_tx_commands`], which never drops `plan.to_remove`.
     fn build_tx_command(&self, plan: &TxPlan, opts: &ExecOpts) -> CommandSpec;
+    /// Builds one or more ordered commands for `plan`, splitting install/upgrade and remove
+    /// into separate commands so `plan.to_remove` is never silently dropped.
+    ///
+    /// Note: `plan_tx` rejects mixed user install/upgrade + remove requests via `plan.conflicts`,
+    /// whereas a single install `plan_tx` result from `apt` or `dnf` may contain solver-computed
+    /// conflict removals already performed by the `install` command itself.
+    fn build_tx_commands(&self, plan: &TxPlan, opts: &ExecOpts) -> Vec<CommandSpec> {
+        let mut cmds = Vec::new();
+        let has_install_or_upgrade = !plan.to_upgrade.is_empty()
+            || !plan.to_install.is_empty()
+            || !plan.explicit_targets.is_empty();
+        if has_install_or_upgrade {
+            let mut inst_plan = plan.clone();
+            inst_plan.to_remove.clear();
+            cmds.push(self.build_tx_command(&inst_plan, opts));
+        }
+        if !plan.to_remove.is_empty() {
+            let rm_plan = TxPlan {
+                to_remove: plan.to_remove.clone(),
+                ..TxPlan::default()
+            };
+            cmds.push(self.build_tx_command(&rm_plan, opts));
+        }
+        cmds
+    }
     fn make_progress_extractor(&self) -> Box<dyn ProgressExtractor>;
     fn check_locks(&self) -> LockStatus;
     fn protected_packages(&self, installed: &[Package]) -> BTreeSet<PkgKey>;
@@ -156,5 +186,102 @@ impl BackendRegistry {
     #[must_use]
     pub fn list(&self) -> &[Arc<dyn Backend>] {
         &self.backends
+    }
+}
+
+/// Derives typed [`AppliedChange`] entries from a planned transaction strictly when `exit_code == 0`.
+/// Never reports applied mutations for a non-zero exit (`F-03` / `RT-26`).
+#[must_use]
+pub fn derive_applied_changes(plan: &TxPlan, exit_code: i32) -> Vec<AppliedChange> {
+    if exit_code != 0 {
+        return Vec::new();
+    }
+    let mut changes =
+        Vec::with_capacity(plan.to_install.len() + plan.to_upgrade.len() + plan.to_remove.len());
+    for key in &plan.to_install {
+        changes.push(AppliedChange {
+            op: TxOp::Install,
+            key: key.clone(),
+            old_ver: None,
+            new_ver: None,
+        });
+    }
+    for key in &plan.to_upgrade {
+        changes.push(AppliedChange {
+            op: TxOp::Upgrade,
+            key: key.clone(),
+            old_ver: None,
+            new_ver: None,
+        });
+    }
+    for key in &plan.to_remove {
+        changes.push(AppliedChange {
+            op: TxOp::Remove,
+            key: key.clone(),
+            old_ver: None,
+            new_ver: None,
+        });
+    }
+    changes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig_core::PkgScope;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn derive_applied_changes_emits_strictly_on_zero_exit() {
+        let inst = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "figlet");
+        let upg = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "bash");
+        let rem = PkgKey::new(BackendId::Arch, "local", PkgScope::System, "oldpkg");
+        let plan = TxPlan {
+            explicit_targets: vec![inst.clone()],
+            to_install: vec![inst.clone()],
+            to_upgrade: vec![upg.clone()],
+            to_remove: vec![rem.clone()],
+            ..TxPlan::default()
+        };
+
+        assert!(derive_applied_changes(&plan, 1).is_empty());
+        assert!(derive_applied_changes(&plan, -1).is_empty());
+
+        let changes = derive_applied_changes(&plan, 0);
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].op, TxOp::Install);
+        assert_eq!(changes[0].key, inst);
+        assert_eq!(changes[1].op, TxOp::Upgrade);
+        assert_eq!(changes[1].key, upg);
+        assert_eq!(changes[2].op, TxOp::Remove);
+        assert_eq!(changes[2].key, rem);
+
+        // Already-up-to-date plan with only explicit_targets must emit zero changes.
+        let noop_plan = TxPlan {
+            explicit_targets: vec![inst],
+            ..TxPlan::default()
+        };
+        assert!(derive_applied_changes(&noop_plan, 0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn query_context_deduplicates_concurrent_calls() {
+        let ctx = QueryContext::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let run = || {
+            let calls = Arc::clone(&calls);
+            ctx.get_or_run(vec!["echo".into(), "ok".into()], move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(CachedCommandOutput {
+                    exit_code: 0,
+                    stdout: Arc::new("ok\n".into()),
+                    stderr: Arc::new(String::new()),
+                })
+            })
+        };
+        let (a, b) = tokio::join!(run(), run());
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

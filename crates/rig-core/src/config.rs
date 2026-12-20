@@ -55,13 +55,13 @@ impl Tab {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeId {
-    #[default]
     TokyoNight,
     CatppuccinMocha,
     GruvboxDark,
     Nord,
     RosePine,
     KanagawaWave,
+    #[default]
     Terminal,
     #[serde(untagged)]
     Custom(String),
@@ -188,7 +188,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            theme: ThemeId::TokyoNight,
+            theme: ThemeId::Terminal,
             color: ColorMode::Auto,
             icons: IconMode::Auto,
             reduced_motion: false,

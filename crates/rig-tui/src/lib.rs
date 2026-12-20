@@ -10,21 +10,27 @@ pub mod update;
 pub mod view;
 
 pub use keymap::{
-    Action, KEYBINDINGS, KeyBinding, KeyContext, footer_hints, help_sections, lookup_action,
+    Action, KEYBINDINGS, KeyBinding, KeyContext, Keymap, ResolvedKeyBinding, footer_hints,
+    format_key_event, help_sections, lookup_action, parse_key_spec,
 };
-pub use progress_view::{exec_term_inner_size, format_subcell_bar};
+pub use progress_view::{exec_term_inner_size, format_speed_sparkline, format_subcell_bar};
 pub use search::{
-    NucleoSearchEngine, SearchEngine, SearchOutcome, filter_indices, filter_indices_with_remove,
-    matches_remove_filter, matches_tab_and_filters,
+    NucleoSearchEngine, SearchEngine, SearchOutcome, filter_indices, filter_indices_with_chip,
+    filter_indices_with_remove, matches_chip_filter, matches_remove_filter,
+    matches_tab_and_filters,
 };
 pub use state::{
-    AppState, ConfirmModalState, ExecCompletion, ExecModalState, FocusPane, ModalState,
-    PasswordModalState, RemoveFilter,
+    AppState, CatalogCounts, ChipFilter, ConfirmModalState, ExecCompletion, ExecModalState,
+    FocusPane, ModalState, PasswordBuffer, PasswordModalState, RemoveFilter,
 };
 pub use term_pane::TermPaneWidget;
 pub use theme::{
-    BUILTIN_THEMES, ColorDepth, ColorEnv, IconSet, PaletteSpec, ResolvedTheme, detect_color_depth,
-    detect_icon_mode, resolve_theme,
+    BUILTIN_THEMES, ColorDepth, ColorEnv, IconSet, PaletteSpec, ResolvedTheme, ThemeOverride,
+    builtin_palette, detect_color_depth, detect_icon_mode, parse_hex_rgb, resolve_custom_theme,
+    resolve_theme, rgb_to_xterm256,
 };
 pub use update::{Effect, Msg, update};
-pub use view::view;
+pub use view::{
+    ChipHit, HitTarget, LayoutBreakpoint, LayoutRects, TabHit, confirm_max_scroll,
+    detail_max_scroll, hit_test, point_in_detail_pane, view,
+};

@@ -1,22 +1,29 @@
 use std::env;
-use std::fs::{self, Permissions};
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use rig_core::config::{AskpassMode, EscalatorMode};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::OFlags;
 use rustix::net::sockopt::socket_peercred;
-use rustix::process::getuid;
+use rustix::process::{Uid, getuid};
 use secrecy::{ExposeSecret, SecretString};
 use tempfile::{Builder, TempDir};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::pty_engine::PtyCommandSpec;
+
+const CRED_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_ASKPASS_LEN: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscalatorKind {
@@ -67,25 +74,47 @@ pub fn detect_escalator(mode: EscalatorMode) -> Option<EscalatorKind> {
     }
 }
 
+fn run_probe_with_timeout(program: &Path, args: &[&str], timeout: Duration) -> bool {
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Non-interactive probe (`sudo -n true` / `doas -n true`) to check whether credentials are cached.
+/// Resolves binaries via `PATH` and enforces a short timeout so hung probes never block startup/UI.
 #[must_use]
 pub fn has_cached_credentials(kind: EscalatorKind) -> bool {
     match kind {
         EscalatorKind::DirectRoot => true,
-        EscalatorKind::Sudo => Command::new("sudo")
-            .args(["-n", "true"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success()),
-        EscalatorKind::Doas => Command::new("doas")
-            .args(["-n", "true"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success()),
+        EscalatorKind::Sudo => find_in_path("sudo")
+            .is_some_and(|bin| run_probe_with_timeout(&bin, &["-n", "true"], CRED_PROBE_TIMEOUT)),
+        EscalatorKind::Doas => find_in_path("doas")
+            .is_some_and(|bin| run_probe_with_timeout(&bin, &["-n", "true"], CRED_PROBE_TIMEOUT)),
     }
 }
 
@@ -106,6 +135,14 @@ impl AskpassSocketGuard {
     /// `<rig_exe> --askpass-client <sock_path>`, and serves the `SecretString` strictly once to
     /// peers matching `getuid()`.
     pub fn start(rig_exe: &Path, secret: SecretString) -> Result<Self, ElevatorError> {
+        Self::start_with_expected_uid(rig_exe, secret, getuid())
+    }
+
+    fn start_with_expected_uid(
+        rig_exe: &Path,
+        secret: SecretString,
+        expected_uid: Uid,
+    ) -> Result<Self, ElevatorError> {
         let dir = Builder::new()
             .prefix("rig-askpass-")
             .permissions(Permissions::from_mode(0o700))
@@ -122,10 +159,16 @@ impl AskpassSocketGuard {
             shell_quote(&rig_exe.to_string_lossy()),
             shell_quote(&sock_path.to_string_lossy()),
         );
-        fs::write(&script_path, script_body)?;
-        fs::set_permissions(&script_path, Permissions::from_mode(0o700))?;
+        let mut script_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o700)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&script_path)?;
+        script_file.write_all(script_body.as_bytes())?;
+        script_file.flush()?;
+        drop(script_file);
 
-        let expected_uid = getuid();
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
 
@@ -134,20 +177,32 @@ impl AskpassSocketGuard {
             .spawn(move || {
                 // Keep secret inside this thread only; zeroized on drop via SecretString.
                 let secret = secret;
+                let poll_timeout = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 100_000_000,
+                };
                 while !thread_shutdown.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            if thread_shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
                             if let Ok(cred) = socket_peercred(&stream)
                                 && cred.uid == expected_uid
                             {
                                 let _ = stream.write_all(secret.expose_secret().as_bytes());
                                 let _ = stream.write_all(b"\n");
                                 let _ = stream.flush();
+                                break;
                             }
-                            break;
+                            // Wrong-UID or unreadable peercred: drop connection without ending server.
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(std::time::Duration::from_millis(15));
+                            let mut pfds = [PollFd::new(&listener, PollFlags::IN)];
+                            match poll(&mut pfds, Some(&poll_timeout)) {
+                                Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+                                Err(_) => break,
+                            }
                         }
                         Err(_) => break,
                     }
@@ -188,13 +243,71 @@ impl Drop for AskpassSocketGuard {
 
 /// Client side executed by `rig --askpass-client <sock_path>` under `SUDO_ASKPASS`.
 pub fn run_askpass_client(sock_path: &Path) -> io::Result<()> {
-    let stream = UnixStream::connect(sock_path)?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let mut stdout = io::stdout();
-    stdout.write_all(line.as_bytes())?;
-    stdout.flush()
+    let mut stdout = io::stdout().lock();
+    run_askpass_client_to(sock_path, getuid(), &mut stdout)
+}
+
+fn run_askpass_client_to(
+    sock_path: &Path,
+    expected_uid: Uid,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let meta = fs::symlink_metadata(sock_path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlink askpass socket",
+        ));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "askpass path is not a Unix domain socket",
+        ));
+    }
+
+    let mut stream = UnixStream::connect(sock_path)?;
+    let cred = socket_peercred(&stream).map_err(io::Error::from)?;
+    if cred.uid != expected_uid && !cred.uid.is_root() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "askpass socket server peer UID mismatch",
+        ));
+    }
+
+    // Read directly into a zeroizing buffer with no BufReader copy, bounded to MAX_ASKPASS_LEN.
+    let mut raw = Zeroizing::new(Vec::with_capacity(64));
+    let mut byte = Zeroizing::new([0_u8; 1]);
+    loop {
+        match stream.read(byte.as_mut()) {
+            Ok(0) => break,
+            Ok(_) => {
+                if raw.len() >= MAX_ASKPASS_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "askpass response exceeded maximum length",
+                    ));
+                }
+                let b = byte[0];
+                raw.push(b);
+                if b == b'\n' {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    if std::str::from_utf8(raw.as_slice()).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "askpass response was not valid UTF-8",
+        ));
+    }
+
+    out.write_all(raw.as_slice())?;
+    out.flush()
 }
 
 /// Builds a `PtyCommandSpec` that wraps privilege escalation cleanly (`RT-17`, `RT-19`):
@@ -218,6 +331,12 @@ pub fn build_elevated_pty_spec(
     match escalator {
         EscalatorKind::DirectRoot => {
             let mut spec = PtyCommandSpec::new(program).args(args.iter().cloned());
+            spec.env.push(("LC_ALL".to_owned(), "C".to_owned()));
+            spec.env.push(("LANG".to_owned(), "C".to_owned()));
+            if debian_noninteractive {
+                spec.env
+                    .push(("DEBIAN_FRONTEND".to_owned(), "noninteractive".to_owned()));
+            }
             spec.scrub_askpass_env = true;
             spec
         }
@@ -273,7 +392,10 @@ fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::MetadataExt;
+
+    use crate::pty_engine::PtyHandle;
 
     use super::*;
 
@@ -290,14 +412,143 @@ mod tests {
         assert_eq!(sock_mode, 0o600);
         assert_eq!(script_mode, 0o700);
 
-        let stream = UnixStream::connect(guard.socket_path()).unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut got = String::new();
-        reader.read_line(&mut got).unwrap();
-        assert_eq!(got, "test-passphrase-never-in-env\n");
+        let mut out = Zeroizing::new(Vec::new());
+        run_askpass_client_to(guard.socket_path(), getuid(), &mut *out).unwrap();
+        assert_eq!(out.as_slice(), b"test-passphrase-never-in-env\n");
 
         drop(guard);
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn rt17_wrong_uid_probe_receives_no_secret_and_does_not_terminate_server() {
+        let wrong_uid = Uid::from_raw(getuid().as_raw().wrapping_add(1));
+        let secret = SecretString::from("must-not-leak-to-wrong-uid");
+        let guard =
+            AskpassSocketGuard::start_with_expected_uid(Path::new("/bin/true"), secret, wrong_uid)
+                .unwrap();
+
+        // First probe has our UID != expected_uid: must receive EOF without secret.
+        let stream1 = UnixStream::connect(guard.socket_path()).unwrap();
+        let mut reader1 = BufReader::new(stream1);
+        let mut got1 = String::new();
+        reader1.read_line(&mut got1).unwrap();
+        assert!(got1.is_empty(), "wrong UID received data: {got1:?}");
+
+        // Server must still be alive accepting subsequent connections (break moved inside uid branch).
+        let stream2 = UnixStream::connect(guard.socket_path()).unwrap();
+        let mut reader2 = BufReader::new(stream2);
+        let mut got2 = String::new();
+        reader2.read_line(&mut got2).unwrap();
+        assert!(got2.is_empty());
+
+        let dir_path = guard.script_path().parent().unwrap().to_path_buf();
+        assert!(!guard.handle.as_ref().unwrap().is_finished());
+        drop(guard);
+        assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn rt17_askpass_client_rejects_symlink_wrong_server_uid_and_oversized_response() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("srv.sock");
+        let link_path = dir.path().join("link.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        std::os::unix::fs::symlink(&sock_path, &link_path).unwrap();
+
+        let mut out = Vec::new();
+        let sym_err = run_askpass_client_to(&link_path, getuid(), &mut out).unwrap_err();
+        assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Wrong server peer UID (unless running as root, since root peer is allowed).
+        if !getuid().is_root() {
+            let fake_expected = Uid::from_raw(getuid().as_raw().wrapping_add(1));
+            let srv = thread::spawn(move || {
+                let _ = listener.accept();
+            });
+            let uid_err = run_askpass_client_to(&sock_path, fake_expected, &mut out).unwrap_err();
+            assert_eq!(uid_err.kind(), io::ErrorKind::PermissionDenied);
+            let _ = srv.join();
+        } else {
+            drop(listener);
+        }
+
+        // Oversized response > MAX_ASKPASS_LEN must be rejected.
+        let big_sock = dir.path().join("big.sock");
+        let big_listener = UnixListener::bind(&big_sock).unwrap();
+        let big_srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = big_listener.accept() {
+                let payload = vec![b'A'; MAX_ASKPASS_LEN + 16];
+                let _ = stream.write_all(&payload);
+            }
+        });
+        let big_err = run_askpass_client_to(&big_sock, getuid(), &mut out).unwrap_err();
+        assert_eq!(big_err.kind(), io::ErrorKind::InvalidData);
+        let _ = big_srv.join();
+    }
+
+    #[test]
+    fn rt18_direct_root_env_args_and_child_proc_environ_isolation() {
+        let args = ["apt-get".to_owned(), "update".to_owned()];
+        let root_spec =
+            build_elevated_pty_spec(EscalatorKind::DirectRoot, None, "apt-get", &args[1..], true);
+        assert!(root_spec.scrub_askpass_env);
+        assert!(
+            root_spec
+                .env
+                .contains(&("LC_ALL".to_owned(), "C".to_owned()))
+        );
+        assert!(root_spec.env.contains(&("LANG".to_owned(), "C".to_owned())));
+        assert!(
+            root_spec
+                .env
+                .contains(&("DEBIAN_FRONTEND".to_owned(), "noninteractive".to_owned()))
+        );
+
+        let root_interactive = build_elevated_pty_spec(
+            EscalatorKind::DirectRoot,
+            None,
+            "apt-get",
+            &args[1..],
+            false,
+        );
+        assert!(
+            !root_interactive
+                .env
+                .iter()
+                .any(|(k, _)| k == "DEBIAN_FRONTEND")
+        );
+
+        // Spawn an unprivileged child inspecting `/proc/self/environ` directly.
+        let mut spec = PtyCommandSpec::new("sh").args([
+            "-c",
+            "tr '\\0' '\\n' < /proc/self/environ | grep -E '^(RIG_SUDO_PASS|SUDO_ASKPASS|SSH_ASKPASS|COLUMNS|LINES)=' || echo ENV_CLEAN",
+        ]);
+        spec.env.push(("RIG_SUDO_PASS".into(), "secret".into()));
+        spec.env.push(("SUDO_ASKPASS".into(), "/tmp/evil".into()));
+        spec.env
+            .push(("SSH_ASKPASS".into(), "/tmp/evil-ssh".into()));
+        spec.env.push(("COLUMNS".into(), "999".into()));
+        spec.env.push(("LINES".into(), "999".into()));
+        let done = PtyHandle::spawn(spec).unwrap().wait().unwrap();
+        assert!(done.exit_status.success());
+        assert!(
+            done.tail_lines.iter().any(|l| l == "ENV_CLEAN"),
+            "unexpected env leak in {:?}",
+            done.tail_lines
+        );
+    }
+
+    #[test]
+    fn credential_probe_timeout_kills_hung_command() {
+        let t0 = Instant::now();
+        let ok = run_probe_with_timeout(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 10"],
+            Duration::from_millis(120),
+        );
+        assert!(!ok);
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

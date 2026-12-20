@@ -4,34 +4,43 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use compact_str::CompactString;
 use rig_backends::{
-    AptBackend, ArchBackend, AurBackend, Backend, BackendError, BackendRegistry, CacheReadOutcome,
-    CachedCatalog, CommandSpec, DnfBackend, ExecOpts, ProgressExtractor, QueryContext,
-    load_catalog_validated, read_os_release, with_validated_archive, write_catalog_atomic,
+    AptBackend, AptStatusFdExtractor, ArchBackend, AurBackend, Backend, BackendError,
+    BackendRegistry, CacheReadOutcome, CachedCatalog, CommandSpec, DnfBackend, ExecOpts,
+    ProgressExtractor, QueryContext, SourceStamp, load_catalog_validated, read_os_release,
+    with_validated_archive, write_catalog_atomic,
 };
 use rig_core::{
-    AurHelperMode, BackendId, Catalog, Config, LockStatus, Package, PkgKey, PkgScope,
-    ProgressState, Tab, TermSnapshot, TxPlan, TxRequest, format_bytes_iec, parse_query,
+    AskpassMode, AurHelperMode, BackendId, Catalog, Config, LockStatus, Package, PhaseStatus,
+    PkgKey, PkgScope, ProgressSignal, ProgressState, SearchConfig, Tab, TermSnapshot, TxPlan,
+    TxRequest, format_bytes_iec, parse_query,
 };
 use rig_exec::{
-    AskpassSocketGuard, EscalatorKind, PtyCommandSpec, PtyHandle, build_elevated_pty_spec,
-    detect_escalator, has_cached_credentials,
+    AskpassSocketGuard, EscalatorKind, PtyCommandSpec, PtyController, PtyHandle,
+    build_elevated_pty_spec, detect_escalator, has_cached_credentials,
 };
-use rig_tui::{NucleoSearchEngine, SearchEngine};
+use rig_tui::{ChipFilter, NucleoSearchEngine, SearchEngine};
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{FileType, Mode, mknodat};
 use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
 use secrecy::SecretString;
 use tempfile::{Builder, TempDir};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 /// Discovered host backends filtered by optional `--backend` / `--source` scoping (`RT-20`).
+#[derive(Clone)]
 pub struct HostBackends {
     pub arch: Option<Arc<ArchBackend>>,
     pub aur: Option<Arc<AurBackend>>,
     pub apt: Option<Arc<AptBackend>>,
     pub dnf: Option<Arc<DnfBackend>>,
+    pub aur_scoped: bool,
 }
 
 impl HostBackends {
@@ -49,30 +58,35 @@ impl HostBackends {
                     aur: None,
                     apt: None,
                     dnf: None,
+                    aur_scoped: false,
                 },
                 "aur" => Self {
                     arch: Some(Arc::new(ArchBackend::default())),
                     aur: AurBackend::probe_system(aur_mode).map(Arc::new),
                     apt: None,
                     dnf: None,
+                    aur_scoped: true,
                 },
                 "apt" => Self {
                     arch: None,
                     aur: None,
                     apt: AptBackend::probe_system().map(Arc::new),
                     dnf: None,
+                    aur_scoped: false,
                 },
-                "dnf" | "dnf5" => Self {
+                "dnf" | "dnf5" | "dnf4" => Self {
                     arch: None,
                     aur: None,
                     apt: None,
                     dnf: DnfBackend::probe_system().map(Arc::new),
+                    aur_scoped: false,
                 },
                 _ => Self {
                     arch: None,
                     aur: None,
                     apt: None,
                     dnf: None,
+                    aur_scoped: false,
                 },
             };
         }
@@ -105,6 +119,7 @@ impl HostBackends {
             aur,
             apt,
             dnf,
+            aur_scoped: false,
         }
     }
 
@@ -124,6 +139,68 @@ impl HostBackends {
             reg.register(d.clone() as Arc<dyn Backend>);
         }
         reg
+    }
+
+    /// Returns the primary system backend (`arch` -> `apt` -> `dnf`) as a trait object.
+    #[must_use]
+    pub fn primary_backend(&self) -> Option<Arc<dyn Backend>> {
+        if let Some(a) = &self.arch {
+            return Some(a.clone() as Arc<dyn Backend>);
+        }
+        if let Some(a) = &self.apt {
+            return Some(a.clone() as Arc<dyn Backend>);
+        }
+        if let Some(d) = &self.dnf {
+            return Some(d.clone() as Arc<dyn Backend>);
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn primary_source_stamps(&self) -> Vec<SourceStamp> {
+        if let Some(a) = &self.arch {
+            return a.source_stamps();
+        }
+        if let Some(a) = &self.apt {
+            return a.source_stamps();
+        }
+        if let Some(d) = &self.dnf {
+            return d.source_stamps();
+        }
+        Vec::new()
+    }
+
+    #[must_use]
+    pub fn primary_backend_id(&self) -> Option<BackendId> {
+        self.primary_backend().map(|b| b.id())
+    }
+}
+
+/// Active `APT::Status-Fd=3` FIFO reader handle shared by CLI and TUI execution paths.
+pub struct StatusFdSession {
+    pub fifo_path: PathBuf,
+    pub rx: watch::Receiver<ProgressState>,
+    _dir: TempDir,
+    done: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl StatusFdSession {
+    /// Signals the reader thread to exit after draining buffered bytes and joins it.
+    pub fn finish(mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StatusFdSession {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -146,26 +223,95 @@ pub fn create_status_fd_fifo() -> io::Result<(TempDir, PathBuf)> {
     Ok((dir, fifo_path))
 }
 
+/// Spawns a non-blocking `O_RDONLY | O_NONBLOCK` reader on a private `APT::Status-Fd=3` FIFO
+/// and publishes extracted `ProgressState` updates over a coalesced `watch` channel.
+pub fn spawn_apt_statusfd_session() -> io::Result<StatusFdSession> {
+    let (dir, fifo_path) = create_status_fd_fifo()?;
+    let reader_fd = rustix::fs::open(
+        &fifo_path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let mut reader_file = File::from(reader_fd);
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_done = Arc::clone(&done);
+    let initial = ProgressState::new(None);
+    let (tx, rx) = watch::channel(initial.clone());
+
+    let reader = std::thread::Builder::new()
+        .name("rig-apt-statusfd".to_owned())
+        .spawn(move || {
+            let mut extractor = AptStatusFdExtractor::default();
+            let mut state = initial;
+            let mut buf = [0u8; 4096];
+            let mut pending = String::new();
+            loop {
+                match reader_file.read(&mut buf) {
+                    Ok(0) => {
+                        if reader_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(n) => {
+                        pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        let mut changed = false;
+                        while let Some(pos) = pending.find('\n') {
+                            let line = pending[..pos].to_owned();
+                            pending.drain(..=pos);
+                            extractor.observe_status_line(&line, &mut state);
+                            changed = true;
+                        }
+                        if changed {
+                            let _ = tx.send(state.clone());
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if reader_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if !pending.is_empty() {
+                extractor.observe_status_line(&pending, &mut state);
+                let _ = tx.send(state);
+            }
+        })?;
+
+    Ok(StatusFdSession {
+        fifo_path,
+        rx,
+        _dir: dir,
+        done,
+        reader: Some(reader),
+    })
+}
+
 /// Loads a stamp-validated `rkyv` catalog when fresh, or returns `None` if cold/stale/corrupt.
 #[must_use]
-pub fn try_load_warm_catalog(arch: &ArchBackend, cache_file: Option<&Path>) -> Option<Catalog> {
+pub fn try_load_warm_catalog(stamps: &[SourceStamp], cache_file: Option<&Path>) -> Option<Catalog> {
     let path = cache_file?;
-    let stamps = arch.source_stamps();
-    match load_catalog_validated(path, &stamps) {
+    match load_catalog_validated(path, stamps) {
         CacheReadOutcome::Hit(cat) => Some(cat),
         CacheReadOutcome::Miss(_) => None,
     }
 }
 
-/// Synchronizes fresh catalog state from the Arch backend and atomically updates `cache_file`.
+/// Synchronizes fresh catalog state from any `Backend` and atomically updates `cache_file`.
 pub async fn sync_and_cache_catalog(
-    arch: &ArchBackend,
+    backend: &dyn Backend,
+    stamps: Vec<SourceStamp>,
     cache_file: Option<&Path>,
     distro_id: &str,
     cancel: &CancellationToken,
 ) -> Result<Catalog, BackendError> {
     let ctx = QueryContext::new();
-    let snap = arch.sync_snapshot(&ctx, cancel).await?;
+    let snap = backend.sync_snapshot(&ctx, cancel).await?;
     let mut catalog = Catalog {
         distro_id: CompactString::new(distro_id),
         packages: snap.packages,
@@ -174,7 +320,6 @@ pub async fn sync_and_cache_catalog(
     catalog.recompute_repo_counts();
 
     if let Some(path) = cache_file {
-        let stamps = arch.source_stamps();
         let cached = CachedCatalog {
             stamps,
             catalog: catalog.clone(),
@@ -188,15 +333,16 @@ pub async fn sync_and_cache_catalog(
 }
 
 pub async fn load_or_sync_catalog(
-    arch: &ArchBackend,
+    backend: &dyn Backend,
+    stamps: Vec<SourceStamp>,
     cache_file: Option<&Path>,
     distro_id: &str,
     cancel: &CancellationToken,
 ) -> Result<Arc<Catalog>, BackendError> {
-    if let Some(cat) = try_load_warm_catalog(arch, cache_file) {
+    if let Some(cat) = try_load_warm_catalog(&stamps, cache_file) {
         return Ok(Arc::new(cat));
     }
-    let fresh = sync_and_cache_catalog(arch, cache_file, distro_id, cancel).await?;
+    let fresh = sync_and_cache_catalog(backend, stamps, cache_file, distro_id, cancel).await?;
     Ok(Arc::new(fresh))
 }
 
@@ -205,14 +351,26 @@ pub fn resolve_pkg_keys(
     catalog: &Catalog,
     specs: &[String],
     prefer_installed: bool,
+    default_backend: BackendId,
 ) -> Vec<PkgKey> {
     let mut keys = Vec::with_capacity(specs.len());
     for raw in specs {
         if let Some((repo, name)) = raw.split_once('/') {
-            let backend = if repo.eq_ignore_ascii_case("aur") {
-                BackendId::Aur
-            } else {
-                BackendId::Arch
+            let backend = match repo.to_ascii_lowercase().as_str() {
+                "aur" => BackendId::Aur,
+                "apt" => BackendId::Apt,
+                "dnf" | "dnf5" | "dnf4" => BackendId::Dnf,
+                _ => {
+                    if let Some(pkg) = catalog
+                        .packages
+                        .iter()
+                        .find(|p| p.key.repo.eq_ignore_ascii_case(repo) && p.key.name == name)
+                    {
+                        keys.push(pkg.key.clone());
+                        continue;
+                    }
+                    default_backend
+                }
             };
             keys.push(PkgKey::new(backend, repo, PkgScope::System, name));
             continue;
@@ -229,9 +387,15 @@ pub fn resolve_pkg_keys(
         if let Some(pkg) = found {
             keys.push(pkg.key.clone());
         } else {
+            let fallback_repo = match default_backend {
+                BackendId::Apt => "apt",
+                BackendId::Dnf => "dnf",
+                BackendId::Aur => "aur",
+                _ => "",
+            };
             keys.push(PkgKey::new(
-                BackendId::Arch,
-                "",
+                default_backend,
+                fallback_repo,
                 PkgScope::System,
                 raw.as_str(),
             ));
@@ -240,14 +404,14 @@ pub fn resolve_pkg_keys(
     keys
 }
 
-/// Computes `protected_targets` present in `plan.to_remove`.
+/// Computes `protected_targets` present in `plan.to_remove` across any backend.
 #[must_use]
 pub fn protected_targets_for_plan(
-    arch: &ArchBackend,
+    backend: &dyn Backend,
     catalog: &Catalog,
     plan: &TxPlan,
 ) -> Vec<PkgKey> {
-    let protected_set = arch.protected_packages(&catalog.packages);
+    let protected_set = backend.protected_packages(&catalog.packages);
     let protected_names: BTreeSet<&str> = protected_set.iter().map(|k| k.name.as_str()).collect();
     plan.to_remove
         .iter()
@@ -267,11 +431,22 @@ pub fn observe_snapshot_progress(
     }
 }
 
-/// Formats lock errors clearly without deleting lockfiles (`RT-27b`).
+/// Result of checking database lock state before planning or executing a mutation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LockDecision {
+    Clear,
+    /// Unprivileged caller could not inspect the lockfile (e.g. `0640 root:root` dpkg lock):
+    /// warn honestly and let the elevated package manager enforce its own lock.
+    Warn(String),
+    /// Confirmed active (or stale pacman) lockfile: hard-block without deleting it (`RT-27b`).
+    Block(String),
+}
+
+/// Evaluates lock status honestly without deleting lockfiles (`RT-27b`).
 #[must_use]
-pub fn format_lock_error(lock: &LockStatus) -> Option<String> {
+pub fn evaluate_lock(lock: &LockStatus) -> LockDecision {
     match lock {
-        LockStatus::Unlocked => None,
+        LockStatus::Unlocked => LockDecision::Clear,
         LockStatus::Locked {
             path,
             holder_pid,
@@ -282,13 +457,26 @@ pub fn format_lock_error(lock: &LockStatus) -> Option<String> {
                 (Some(pid), Some(cmd)) => format!("held by pid {pid} ({cmd})"),
                 (Some(pid), None) => format!("held by pid {pid}"),
                 _ if *possibly_stale => {
-                    "no active pacman process detected — possibly stale; inspect before removing manually"
+                    "no active package-manager process detected — possibly stale; inspect before removing manually"
                         .to_owned()
                 }
                 _ => "active database lock".to_owned(),
             };
-            Some(format!("Database locked at {path} ({pid_info})"))
+            LockDecision::Block(format!("Database locked at {path} ({pid_info})"))
         }
+        LockStatus::Unknown { path, reason } => LockDecision::Warn(format!(
+            "Could not pre-check database lock at {path} ({reason}); the package manager will enforce it under elevation"
+        )),
+    }
+}
+
+/// Formats lock errors clearly when hard-blocking (tests & callers).
+#[cfg(test)]
+#[must_use]
+pub fn format_lock_error(lock: &LockStatus) -> Option<String> {
+    match evaluate_lock(lock) {
+        LockDecision::Clear => None,
+        LockDecision::Warn(msg) | LockDecision::Block(msg) => Some(msg),
     }
 }
 
@@ -305,6 +493,9 @@ pub fn wrap_command_with_privilege(
         let mut spec = PtyCommandSpec::new(&cmd.program)
             .args(cmd.args.iter().cloned())
             .size(pty_size.0, pty_size.1);
+        for (k, v) in &cmd.env {
+            spec.env.push((k.clone(), v.clone()));
+        }
         spec.no_color = no_color;
         spec.scrollback_rows = scrollback_rows;
         spec.scrub_askpass_env = true;
@@ -317,12 +508,36 @@ pub fn wrap_command_with_privilege(
         .env
         .iter()
         .any(|(k, v)| k == "DEBIAN_FRONTEND" && v == "noninteractive");
+    let extra_env: Vec<String> = cmd
+        .env
+        .iter()
+        .filter(|(k, _)| {
+            k != "DEBIAN_FRONTEND"
+                && k != "LC_ALL"
+                && k != "LANG"
+                && k != "COLUMNS"
+                && k != "LINES"
+                && k != "RIG_SUDO_PASS"
+                && k != "SUDO_ASKPASS"
+                && k != "SSH_ASKPASS"
+        })
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+
+    let (eff_prog, eff_args) = if escalator != EscalatorKind::DirectRoot && !extra_env.is_empty() {
+        let mut args = extra_env;
+        args.push(cmd.program.clone());
+        args.extend(cmd.args.iter().cloned());
+        ("env".to_owned(), args)
+    } else {
+        (cmd.program.clone(), cmd.args.clone())
+    };
 
     let mut spec = build_elevated_pty_spec(
         escalator,
-        askpass_guard.map(|g| (g, rig_core::AskpassMode::Socket)),
-        &cmd.program,
-        &cmd.args,
+        askpass_guard.map(|g| (g, AskpassMode::Socket)),
+        &eff_prog,
+        &eff_args,
         debian_noninteractive,
     )
     .size(pty_size.0, pty_size.1);
@@ -336,25 +551,37 @@ pub fn wrap_command_with_privilege(
     Ok((spec, escalator))
 }
 
-/// Prints matching packages cleanly in headless `rig search <query>` mode.
+/// Prints matching packages cleanly in headless `rig search <query>` mode across any backend.
 pub async fn run_cli_search(
-    arch: &ArchBackend,
+    backend: &dyn Backend,
+    stamps: Vec<SourceStamp>,
     cache_file: Option<&Path>,
     distro_id: &str,
+    search_cfg: SearchConfig,
     query: &str,
 ) -> color_eyre::Result<()> {
     let cancel = CancellationToken::new();
-    let catalog = load_or_sync_catalog(arch, cache_file, distro_id, &cancel).await?;
+    let catalog = load_or_sync_catalog(backend, stamps, cache_file, distro_id, &cancel).await?;
     let ast = parse_query(query);
-    let mut engine = NucleoSearchEngine::new(Arc::new(|| {}));
+    let mut engine = NucleoSearchEngine::with_config(Arc::new(|| {}), search_cfg);
     engine.set_catalog(&catalog);
 
-    let mut outcome = engine.query(&catalog, Tab::Install, &ast, 50);
+    let mut outcome = engine.query(&catalog, Tab::Install, &ChipFilter::All, &ast, 50);
     while outcome.running {
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        outcome = engine.tick(&catalog, Tab::Install, &ast, 20);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        outcome = engine.tick(&catalog, Tab::Install, &ChipFilter::All, &ast, 20);
     }
 
+    for diag in &ast.diagnostics {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: filter '{}' ignored — {}",
+            diag.token,
+            diag.message
+        );
+    }
+
+    let mut out = io::stdout().lock();
     for &idx in &outcome.indices {
         let pkg = &catalog.packages[idx];
         let mut tags = Vec::new();
@@ -372,12 +599,16 @@ pub async fn run_cli_search(
         } else {
             format!(" [{}]", tags.join(", "))
         };
-        println!(
+        if let Err(err) = writeln!(
+            out,
             "{}/{} {}{} — {}",
             pkg.key.repo, pkg.key.name, pkg.version, tag_str, pkg.desc
-        );
+        ) && err.kind() == io::ErrorKind::BrokenPipe
+        {
+            return Ok(());
+        }
     }
-    println!("({} matches)", outcome.indices.len());
+    let _ = writeln!(out, "({} matches)", outcome.indices.len());
     Ok(())
 }
 
@@ -385,10 +616,15 @@ pub async fn run_cli_search(
 pub async fn run_cli_aur_search(aur: &AurBackend, query: &str) -> color_eyre::Result<()> {
     let cancel = CancellationToken::new();
     let results = aur.search_aur(query, &cancel).await?;
+    let mut out = io::stdout().lock();
     for pkg in &results {
-        println!("aur/{} {} — {}", pkg.key.name, pkg.version, pkg.desc);
+        if let Err(err) = writeln!(out, "aur/{} {} — {}", pkg.key.name, pkg.version, pkg.desc)
+            && err.kind() == io::ErrorKind::BrokenPipe
+        {
+            return Ok(());
+        }
     }
-    println!("({} AUR matches)", results.len());
+    let _ = writeln!(out, "({} AUR matches)", results.len());
     Ok(())
 }
 
@@ -403,13 +639,15 @@ pub struct CliListOpts {
 }
 
 pub async fn run_cli_list(
-    arch: &ArchBackend,
+    backend: &dyn Backend,
+    stamps: Vec<SourceStamp>,
     cache_file: Option<&Path>,
     distro_id: &str,
     opts: CliListOpts,
 ) -> color_eyre::Result<()> {
     let cancel = CancellationToken::new();
-    let catalog = load_or_sync_catalog(arch, cache_file, distro_id, &cancel).await?;
+    let catalog = load_or_sync_catalog(backend, stamps, cache_file, distro_id, &cancel).await?;
+    let mut out = io::stdout().lock();
     let mut count = 0usize;
     for pkg in &catalog.packages {
         if opts.installed && !pkg.installed {
@@ -427,26 +665,35 @@ pub async fn run_cli_list(
         if opts.foreign && !pkg.foreign {
             continue;
         }
-        println!("{}/{} {}", pkg.key.repo, pkg.key.name, pkg.version);
+        if let Err(err) = writeln!(out, "{}/{} {}", pkg.key.repo, pkg.key.name, pkg.version)
+            && err.kind() == io::ErrorKind::BrokenPipe
+        {
+            return Ok(());
+        }
         count += 1;
     }
-    println!("({count} packages)");
+    let _ = writeln!(out, "({count} packages)");
     Ok(())
 }
 
 /// Cache-only zero-copy shell completion output (`< 50 ms`, zero subprocess or network calls, `RT-21`).
-pub fn run_cli_complete(arch: &ArchBackend, cache_file: Option<&Path>, scope: &str, prefix: &str) {
+pub fn run_cli_complete(
+    stamps: &[SourceStamp],
+    cache_file: Option<&Path>,
+    scope: &str,
+    prefix: &str,
+) {
     let Some(path) = cache_file else {
         return;
     };
-    let stamps = arch.source_stamps();
     let lower_prefix = prefix.to_ascii_lowercase();
     let only_installed = scope.eq_ignore_ascii_case("remove");
     let only_updates = scope.eq_ignore_ascii_case("update");
 
-    let _ = with_validated_archive(path, &stamps, |archived| {
+    let _ = with_validated_archive(path, stamps, |archived| {
         let mut emitted = 0usize;
         let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut out = io::stdout().lock();
         for pkg in archived.catalog.packages.iter() {
             if only_installed && !pkg.installed {
                 continue;
@@ -459,7 +706,9 @@ pub fn run_cli_complete(arch: &ArchBackend, cache_file: Option<&Path>, scope: &s
                 continue;
             }
             if seen.insert(name) {
-                println!("{name}");
+                if writeln!(out, "{name}").is_err() {
+                    break;
+                }
                 emitted += 1;
                 if emitted >= 200 {
                     break;
@@ -469,17 +718,18 @@ pub fn run_cli_complete(arch: &ArchBackend, cache_file: Option<&Path>, scope: &s
     });
 }
 
-/// Prints `pacman -Si`/`-Qi` or `paru`/`yay -Sia` detail cleanly in headless `rig info <pkg>` mode.
+/// Prints detailed package metadata cleanly in headless `rig info <pkg>` mode across any backend.
 pub async fn run_cli_info(
-    arch: &ArchBackend,
+    backend: &dyn Backend,
     aur: Option<&AurBackend>,
+    stamps: Vec<SourceStamp>,
     cache_file: Option<&Path>,
     distro_id: &str,
     package: &str,
 ) -> color_eyre::Result<()> {
     let cancel = CancellationToken::new();
-    let catalog = load_or_sync_catalog(arch, cache_file, distro_id, &cancel).await?;
-    let key = resolve_pkg_keys(&catalog, &[package.to_owned()], false)
+    let catalog = load_or_sync_catalog(backend, stamps, cache_file, distro_id, &cancel).await?;
+    let key = resolve_pkg_keys(&catalog, &[package.to_owned()], false, backend.id())
         .into_iter()
         .next()
         .expect("one resolved key");
@@ -487,39 +737,64 @@ pub async fn run_cli_info(
         let helper = aur.ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper found in $PATH"))?;
         helper.inspect(&key, &cancel).await?
     } else {
-        arch.inspect(&key, &cancel).await?
+        backend.inspect(&key, &cancel).await?
     };
 
-    println!("Package   : {}/{}", key.repo, key.name);
+    println!("Package     : {}/{}", key.repo, key.name);
+    if let Some(a) = detail.architecture {
+        println!("Architecture: {a}");
+    }
     if let Some(m) = detail.maintainer {
-        println!("Packager  : {m}");
+        println!("Packager    : {m}");
     }
     if let Some(l) = detail.license {
-        println!("License   : {l}");
+        println!("License     : {l}");
     }
     if let Some(u) = detail.url {
-        println!("URL       : {u}");
+        println!("URL         : {u}");
+    }
+    if let Some(d) = detail.build_date {
+        println!("Build Date  : {d}");
+    }
+    if let Some(d) = detail.install_date {
+        println!("Install Date: {d}");
+    }
+    if let Some(r) = detail.install_reason {
+        println!("Reason      : {r}");
+    }
+    if let Some(v) = detail.validated_by {
+        println!("Validated By: {v}");
     }
     println!(
-        "Download  : {}",
+        "Download    : {}",
         detail
             .download_size
             .map_or_else(|| "unknown".to_owned(), format_bytes_iec)
     );
     println!(
-        "Installed : {}",
+        "Installed   : {}",
         detail
             .installed_size
             .map_or_else(|| "unknown".to_owned(), format_bytes_iec)
     );
-    if !detail.depends.is_empty() {
-        let deps: Vec<&str> = detail.depends.iter().map(|d| d.as_str()).collect();
-        println!("Depends   : {}", deps.join("  "));
+    let print_list = |label: &str, items: &[CompactString]| {
+        if !items.is_empty() {
+            let vals: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
+            println!("{label:<12}: {}", vals.join("  "));
+        }
+    };
+    print_list("Groups", &detail.groups);
+    print_list("Provides", &detail.provides);
+    print_list("Depends", &detail.depends);
+    if !detail.optional_deps.is_empty() {
+        println!("Optional    :");
+        for opt in &detail.optional_deps {
+            println!("  {opt}");
+        }
     }
-    if !detail.conflicts.is_empty() {
-        let c: Vec<&str> = detail.conflicts.iter().map(|s| s.as_str()).collect();
-        println!("Conflicts : {}", c.join("  "));
-    }
+    print_list("Required By", &detail.required_by);
+    print_list("Conflicts", &detail.conflicts);
+    print_list("Replaces", &detail.replaces);
     Ok(())
 }
 
@@ -529,6 +804,12 @@ pub struct CliTxOpts {
     pub dry_run: bool,
     pub yes: bool,
     pub no_color: bool,
+    pub aur_scoped: bool,
+}
+
+fn should_use_interactive_pty(escalator: EscalatorKind, askpass_mode: AskpassMode) -> bool {
+    matches!(escalator, EscalatorKind::Doas)
+        || (escalator == EscalatorKind::Sudo && askpass_mode == AskpassMode::Pty)
 }
 
 /// Plans, checks locks/protected targets, and executes native/mixed-AUR transactions via `PtyHandle`.
@@ -541,17 +822,26 @@ pub async fn run_cli_tx(
     req_builder: impl FnOnce(&Catalog) -> TxRequest,
     opts: CliTxOpts,
 ) -> color_eyre::Result<i32> {
+    let aur_scoped = opts.aur_scoped;
     let cancel = CancellationToken::new();
-    if let Some(lock_err) = format_lock_error(&arch.check_locks()) {
-        eprintln!("error: {lock_err}");
-        return Ok(1);
+    if !opts.dry_run {
+        match evaluate_lock(&arch.check_locks()) {
+            LockDecision::Clear => {}
+            LockDecision::Warn(msg) => eprintln!("warning: {msg}"),
+            LockDecision::Block(lock_err) => {
+                eprintln!("error: {lock_err}");
+                return Ok(1);
+            }
+        }
     }
 
-    let catalog = load_or_sync_catalog(arch, cache_file, distro_id, &cancel).await?;
+    let catalog =
+        load_or_sync_catalog(arch, arch.source_stamps(), cache_file, distro_id, &cancel).await?;
     let req = req_builder(&catalog);
-    let has_aur = req.install.iter().any(|k| k.backend == BackendId::Aur);
+    let has_aur = req.install.iter().any(|k| k.backend == BackendId::Aur)
+        || (aur_scoped && req.upgrade && aur.is_some());
 
-    let remote_updates = if req.upgrade {
+    let remote_updates = if req.upgrade && !aur_scoped {
         let ctx = QueryContext::new();
         let updates = arch.query_remote_updates(&ctx, &cancel).await?;
         if updates.is_empty() {
@@ -563,7 +853,7 @@ pub async fn run_cli_tx(
         None
     };
 
-    let mut plan = if has_aur {
+    let mut plan = if has_aur && !(aur_scoped && req.upgrade) {
         let native_req = TxRequest {
             install: req
                 .install
@@ -591,6 +881,13 @@ pub async fn run_cli_tx(
                 .to_owned(),
         );
         p
+    } else if aur_scoped && req.upgrade {
+        let mut p = arch.plan_tx(&req, &cancel).await?;
+        p.warnings.push(
+            "Full native + AUR upgrade delegated to configured AUR helper (unprivileged, askpass env scrubbed)."
+                .to_owned(),
+        );
+        p
     } else {
         arch.plan_tx(&req, &cancel).await?
     };
@@ -611,11 +908,101 @@ pub async fn run_cli_tx(
         && plan.to_upgrade.is_empty()
         && plan.to_remove.is_empty()
         && plan.conflicts.is_empty()
+        && !(aur_scoped && req.upgrade)
     {
         println!("Nothing to apply.");
         return Ok(0);
     }
 
+    print_plan_summary(&plan);
+    if !plan.conflicts.is_empty() {
+        for c in &plan.conflicts {
+            eprintln!("conflict: {c}");
+        }
+        return Ok(1);
+    }
+
+    if opts.dry_run {
+        return Ok(0);
+    }
+
+    let protected = protected_targets_for_plan(arch, &catalog, &plan);
+    if !confirm_cli_plan(&protected, opts.yes)? {
+        return Ok(1);
+    }
+
+    let cmds: Vec<CommandSpec> = if aur_scoped && req.upgrade {
+        let helper = aur.ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper found in $PATH"))?;
+        vec![helper.build_tx_command(
+            &plan,
+            &ExecOpts {
+                interactive: true,
+                no_color: opts.no_color,
+            },
+        )]
+    } else if has_aur {
+        let helper = aur.ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper found in $PATH"))?;
+        helper.build_mixed_commands(
+            arch,
+            &plan,
+            &ExecOpts {
+                interactive: true,
+                no_color: opts.no_color,
+            },
+        )
+    } else {
+        // Keep package-manager flags non-interactive (--noconfirm) after plan confirmation;
+        // PTY stdin forwarding for sudo/doas password prompts is tracked separately below.
+        arch.build_tx_commands(
+            &plan,
+            &ExecOpts {
+                interactive: false,
+                no_color: opts.no_color,
+            },
+        )
+    };
+
+    let mut exit_code = 0;
+    for cmd in cmds {
+        let mut askpass_guard = None;
+        let mut interactive_pty = !cmd.needs_root;
+        if cmd.needs_root {
+            let escalator = detect_escalator(cfg.general.privilege_escalator)
+                .ok_or_else(|| color_eyre::eyre::eyre!("Neither sudo nor doas found in $PATH"))?;
+            interactive_pty = should_use_interactive_pty(escalator, cfg.general.sudo_askpass_mode);
+            if escalator == EscalatorKind::Sudo
+                && cfg.general.sudo_askpass_mode == AskpassMode::Socket
+                && !has_cached_credentials(EscalatorKind::Sudo)
+            {
+                let secret = read_password_from_tty("[rig] sudo password: ")?;
+                let exe = std::env::current_exe()?;
+                askpass_guard = Some(AskpassSocketGuard::start(&exe, secret)?);
+            }
+        }
+
+        let term_size = crossterm::terminal::size().unwrap_or((100, 30));
+        let (pty_spec, _) = wrap_command_with_privilege(
+            &cmd,
+            cfg,
+            askpass_guard.as_ref(),
+            cfg.general.scrollback_rows,
+            opts.no_color,
+            term_size,
+        )
+        .map_err(|e| color_eyre::eyre::eyre!(e))?;
+
+        let handle = PtyHandle::spawn(pty_spec)?;
+        exit_code = run_pty_streaming(handle, interactive_pty, None).await?;
+        drop(askpass_guard);
+        if exit_code != 0 {
+            break;
+        }
+    }
+
+    Ok(exit_code)
+}
+
+fn print_plan_summary(plan: &TxPlan) {
     println!("Transaction Plan (dry-run):");
     if !plan.to_install.is_empty() {
         println!(
@@ -643,45 +1030,44 @@ pub async fn run_cli_tx(
         plan.download_size
             .map_or_else(|| "unknown".to_owned(), format_bytes_iec)
     );
-
+    if let Some(delta) = plan.installed_size_delta {
+        let sign = if delta >= 0 { "+" } else { "-" };
+        println!(
+            "  Net size     : {sign}{}",
+            format_bytes_iec(rig_core::ByteSize(delta.unsigned_abs()))
+        );
+    }
     for w in &plan.warnings {
         eprintln!("warning: {w}");
     }
-    if !plan.conflicts.is_empty() {
-        for c in &plan.conflicts {
-            eprintln!("conflict: {c}");
-        }
-        return Ok(1);
-    }
+}
 
-    if opts.dry_run {
-        return Ok(0);
-    }
-
-    let protected = protected_targets_for_plan(arch, &catalog, &plan);
+fn confirm_cli_plan(protected: &[PkgKey], yes: bool) -> color_eyre::Result<bool> {
     if !protected.is_empty() {
         if !io::stdin().is_terminal() {
             eprintln!(
                 "error: protected packages ({}) require interactive CONFIRM verification.",
-                format_keys(&protected)
+                format_keys(protected)
             );
-            return Ok(1);
+            return Ok(false);
         }
         eprint!(
             "Protected targets: {}. Type exact CONFIRM to proceed: ",
-            format_keys(&protected)
+            format_keys(protected)
         );
         io::stderr().flush()?;
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line)?;
         if line.trim() != "CONFIRM" {
             println!("Cancelled.");
-            return Ok(1);
+            return Ok(false);
         }
-    } else if !opts.yes {
+        return Ok(true);
+    }
+    if !yes {
         if !io::stdin().is_terminal() {
             eprintln!("error: non-interactive execution requires --yes.");
-            return Ok(1);
+            return Ok(false);
         }
         eprint!("Proceed? [y/N] ");
         io::stderr().flush()?;
@@ -690,73 +1076,106 @@ pub async fn run_cli_tx(
         let ans = line.trim().to_ascii_lowercase();
         if ans != "y" && ans != "yes" {
             println!("Cancelled.");
-            return Ok(1);
+            return Ok(false);
         }
     }
-
-    let cmds: Vec<CommandSpec> = if has_aur {
-        let helper = aur.ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper found in $PATH"))?;
-        helper.build_mixed_commands(
-            arch,
-            &plan,
-            &ExecOpts {
-                interactive: true,
-                no_color: opts.no_color,
-            },
-        )
-    } else {
-        let escalator = detect_escalator(cfg.general.privilege_escalator)
-            .ok_or_else(|| color_eyre::eyre::eyre!("Neither sudo nor doas found in $PATH"))?;
-        let interactive_pty = matches!(escalator, EscalatorKind::Doas);
-        vec![arch.build_tx_command(
-            &plan,
-            &ExecOpts {
-                interactive: interactive_pty,
-                no_color: opts.no_color,
-            },
-        )]
-    };
-
-    let mut exit_code = 0;
-    for cmd in cmds {
-        let mut askpass_guard = None;
-        if cmd.needs_root {
-            let escalator = detect_escalator(cfg.general.privilege_escalator)
-                .ok_or_else(|| color_eyre::eyre::eyre!("Neither sudo nor doas found in $PATH"))?;
-            if escalator == EscalatorKind::Sudo && !has_cached_credentials(EscalatorKind::Sudo) {
-                let secret = read_password_from_tty("[rig] sudo password: ")?;
-                let exe = std::env::current_exe()?;
-                askpass_guard = Some(AskpassSocketGuard::start(&exe, secret)?);
-            }
-        }
-
-        let term_size = crossterm::terminal::size().unwrap_or((100, 30));
-        let (pty_spec, _) = wrap_command_with_privilege(
-            &cmd,
-            cfg,
-            askpass_guard.as_ref(),
-            cfg.general.scrollback_rows,
-            opts.no_color,
-            term_size,
-        )
-        .map_err(|e| color_eyre::eyre::eyre!(e))?;
-
-        let handle = PtyHandle::spawn(pty_spec)?;
-        exit_code = run_pty_streaming(handle).await?;
-        drop(askpass_guard);
-        if exit_code != 0 {
-            break;
-        }
-    }
-
-    Ok(exit_code)
+    Ok(true)
 }
 
-async fn run_pty_streaming(handle: PtyHandle) -> color_eyre::Result<i32> {
+fn spawn_stdin_forwarder(ctrl: PtyController, stop: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
+    if !io::stdin().is_terminal() {
+        return None;
+    }
+    std::thread::Builder::new()
+        .name("rig-stdin-fwd".to_owned())
+        .spawn(move || {
+            let mut buf = [0u8; 256];
+            while !stop.load(Ordering::Acquire) && !ctrl.has_exited() {
+                let stdin = io::stdin();
+                let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+                match poll(
+                    &mut fds,
+                    Some(&rustix::event::Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 100_000_000,
+                    }),
+                ) {
+                    Ok(n) if n > 0 && fds[0].revents().contains(PollFlags::IN) => {
+                        match rustix::io::read(&stdin, &mut buf) {
+                            Ok(0) => break,
+                            Ok(read_n) => {
+                                if ctrl.write_input(&buf[..read_n]).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(rustix::io::Errno::INTR) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok()
+}
+
+fn print_statusfd_milestone(state: &ProgressState, last_label: &mut String) {
+    let mut parts = Vec::new();
+    for phase in &state.phases {
+        match &phase.status {
+            PhaseStatus::Active(ProgressSignal::Determinate {
+                done,
+                total,
+                speed_bps,
+                eta_secs,
+                ..
+            }) if *total > 0 => {
+                let pct = ((*done).min(*total) as f64 / *total as f64 * 100.0).round() as u32;
+                let mut extra = String::new();
+                if let Some(spd) = speed_bps {
+                    extra.push_str(&format!(
+                        " {}/s",
+                        format_bytes_iec(rig_core::ByteSize(*spd))
+                    ));
+                }
+                if let Some(eta) = eta_secs {
+                    extra.push_str(&format!(" ETA {eta}s"));
+                }
+                parts.push(format!("{}: {pct}%{extra}", phase.kind.label()));
+            }
+            PhaseStatus::Active(ProgressSignal::Indeterminate { label }) => {
+                parts.push(format!("{}: {label}", phase.kind.label()));
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let summary = parts.join(" | ");
+    if summary != *last_label {
+        *last_label = summary.clone();
+        let _ = writeln!(io::stderr(), "[status] {summary}");
+    }
+}
+
+async fn run_pty_streaming(
+    handle: PtyHandle,
+    interactive: bool,
+    mut statusfd_rx: Option<watch::Receiver<ProgressState>>,
+) -> color_eyre::Result<i32> {
     let ctrl = handle.controller();
     let mut snap_rx = handle.subscribe_snapshots();
+    let stdin_stop = Arc::new(AtomicBool::new(false));
+    let stdin_handle = if interactive {
+        spawn_stdin_forwarder(ctrl.clone(), Arc::clone(&stdin_stop))
+    } else {
+        None
+    };
     let mut wait_task = tokio::task::spawn_blocking(move || handle.wait());
     let mut emitter = StreamLineEmitter::default();
+    let mut last_status_label = String::new();
 
     let completion = loop {
         tokio::select! {
@@ -778,8 +1197,27 @@ async fn run_pty_streaming(handle: PtyHandle) -> color_eyre::Result<i32> {
                     }
                 }
             }
+            s_changed = async {
+                if let Some(rx) = statusfd_rx.as_mut() {
+                    rx.changed().await
+                } else {
+                    std::future::pending().await
+                }
+            }, if statusfd_rx.is_some() => {
+                if s_changed.is_ok() && let Some(rx) = statusfd_rx.as_ref() {
+                    let st = rx.borrow().clone();
+                    print_statusfd_milestone(&st, &mut last_status_label);
+                } else {
+                    statusfd_rx = None;
+                }
+            }
         }
     };
+
+    stdin_stop.store(true, Ordering::Release);
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
 
     let final_lines = extract_non_empty_lines(&completion.final_snapshot);
     for line in emitter.finish(&final_lines) {
@@ -814,7 +1252,8 @@ impl StreamLineEmitter {
         }
 
         // Multi-line in-place redraw (e.g. `dnf5` updating a progress row above a separator):
-        // if the top lines match the previous snapshot, do not re-emit unchanged headers.
+        // suppress unchanged top headers and same-index percentage redraws, but emit newly
+        // appended non-progress lines live instead of holding them until `finish()`.
         let common_prefix = self
             .last_snapshot
             .iter()
@@ -822,6 +1261,23 @@ impl StreamLineEmitter {
             .take_while(|(a, b)| a == b)
             .count();
         if common_prefix >= 2 {
+            for (idx, line) in lines.iter().enumerate().skip(common_prefix) {
+                let prev = self.last_snapshot.get(idx);
+                let is_progress_redraw =
+                    prev.is_some() && (line.contains('%') || prev.is_some_and(|p| p.contains('%')));
+                if !is_progress_redraw
+                    && prev != Some(line)
+                    && !self
+                        .emitted_history
+                        .iter()
+                        .rev()
+                        .take(64)
+                        .any(|e| e == line)
+                {
+                    out.push(line.clone());
+                }
+            }
+            self.record_emitted(&out);
             self.last_snapshot = lines.to_vec();
             return out;
         }
@@ -949,12 +1405,12 @@ fn read_password_from_tty(prompt: &str) -> color_eyre::Result<SecretString> {
     tcsetattr(&tty, OptionalActions::Now, &hidden)?;
     let _guard = EchoGuard { file: &tty, orig };
 
-    let mut buf = String::new();
+    let mut buf = zeroize::Zeroizing::new(String::new());
     io::BufReader::new(&tty).read_line(&mut buf)?;
     while buf.ends_with(['\n', '\r']) {
         buf.pop();
     }
-    Ok(SecretString::from(buf))
+    Ok(SecretString::from(buf.to_string()))
 }
 
 /// Executes an `apt` or `dnf` CLI transaction through the unified PTY engine.
@@ -968,9 +1424,15 @@ pub async fn run_cli_non_arch_tx(
     opts: CliTxOpts,
 ) -> color_eyre::Result<i32> {
     let cancel = CancellationToken::new();
-    if let Some(lock_err) = format_lock_error(&backend.check_locks()) {
-        eprintln!("error: {lock_err}");
-        return Ok(1);
+    if !opts.dry_run {
+        match evaluate_lock(&backend.check_locks()) {
+            LockDecision::Clear => {}
+            LockDecision::Warn(msg) => eprintln!("warning: {msg}"),
+            LockDecision::Block(lock_err) => {
+                eprintln!("error: {lock_err}");
+                return Ok(1);
+            }
+        }
     }
 
     let plan = backend.plan_tx(&req, &cancel).await?;
@@ -983,33 +1445,7 @@ pub async fn run_cli_non_arch_tx(
         return Ok(0);
     }
 
-    println!("Transaction Plan (dry-run):");
-    if !plan.to_install.is_empty() {
-        println!(
-            "  Install ({}): {}",
-            plan.to_install.len(),
-            format_keys(&plan.to_install)
-        );
-    }
-    if !plan.to_upgrade.is_empty() {
-        println!(
-            "  Upgrade ({}): {}",
-            plan.to_upgrade.len(),
-            format_keys(&plan.to_upgrade)
-        );
-    }
-    if !plan.to_remove.is_empty() {
-        println!(
-            "  Remove ({}):  {}",
-            plan.to_remove.len(),
-            format_keys(&plan.to_remove)
-        );
-    }
-    println!(
-        "  Download size: {}",
-        plan.download_size
-            .map_or_else(|| "unknown".to_owned(), format_bytes_iec)
-    );
+    print_plan_summary(&plan);
     if !plan.conflicts.is_empty() {
         for c in &plan.conflicts {
             eprintln!("conflict: {c}");
@@ -1023,23 +1459,27 @@ pub async fn run_cli_non_arch_tx(
     let protected = if !plan.to_remove.is_empty() {
         let installed_pkgs = match backend.sync_snapshot(&QueryContext::new(), &cancel).await {
             Ok(snap) => snap.packages,
-            Err(_) => plan
-                .to_remove
-                .iter()
-                .map(|k| Package {
-                    key: k.clone(),
-                    version: CompactString::new(""),
-                    installed_version: None,
-                    desc: CompactString::new(""),
-                    installed_size: None,
-                    download_size: None,
-                    installed: true,
-                    explicit: false,
-                    orphan: false,
-                    foreign: false,
-                    has_update: false,
-                })
-                .collect(),
+            Err(err) => {
+                eprintln!(
+                    "warning: could not query installed package versions ({err}); checking protected names only (running-kernel version match unavailable)"
+                );
+                plan.to_remove
+                    .iter()
+                    .map(|k| Package {
+                        key: k.clone(),
+                        version: CompactString::new(""),
+                        installed_version: None,
+                        desc: CompactString::new(""),
+                        installed_size: None,
+                        download_size: None,
+                        installed: true,
+                        explicit: false,
+                        orphan: false,
+                        foreign: false,
+                        has_update: false,
+                    })
+                    .collect()
+            }
         };
         let protected_set = backend.protected_packages(&installed_pkgs);
         let protected_names: BTreeSet<&str> =
@@ -1053,129 +1493,93 @@ pub async fn run_cli_non_arch_tx(
         Vec::new()
     };
 
-    if !protected.is_empty() {
-        if !io::stdin().is_terminal() {
-            eprintln!(
-                "error: protected packages ({}) require interactive CONFIRM verification.",
-                format_keys(&protected)
-            );
-            return Ok(1);
-        }
-        eprint!(
-            "Protected targets: {}. Type exact CONFIRM to proceed: ",
-            format_keys(&protected)
-        );
-        io::stderr().flush()?;
-        let mut line = String::new();
-        io::stdin().lock().read_line(&mut line)?;
-        if line.trim() != "CONFIRM" {
-            println!("Cancelled.");
-            return Ok(1);
-        }
-    } else if !opts.yes {
-        if !io::stdin().is_terminal() {
-            eprintln!("error: non-interactive execution requires --yes.");
-            return Ok(1);
-        }
-        eprint!("Proceed? [y/N] ");
-        io::stderr().flush()?;
-        let mut line = String::new();
-        io::stdin().lock().read_line(&mut line)?;
-        let ans = line.trim().to_ascii_lowercase();
-        if ans != "y" && ans != "yes" {
-            println!("Cancelled.");
-            return Ok(1);
-        }
+    if !confirm_cli_plan(&protected, opts.yes)? {
+        return Ok(1);
     }
 
+    let escalator = detect_escalator(cfg.general.privilege_escalator)
+        .ok_or_else(|| color_eyre::eyre::eyre!("Neither sudo nor doas found in $PATH"))?;
+    let pty_stdin_interactive =
+        should_use_interactive_pty(escalator, cfg.general.sudo_askpass_mode);
+    // Keep package-manager flags non-interactive (-y / --assumeyes) after plan confirmation / --yes;
+    // `pty_stdin_interactive` only forwards stdin for sudo/doas password prompts.
     let exec_opts = ExecOpts {
         interactive: false,
         no_color: opts.no_color,
     };
-    let (_fifo_dir, cmd, fifo_reader) = if let Some(apt) = apt_for_fifo {
-        let (dir, fifo_path) = create_status_fd_fifo()?;
-        let reader_fd = rustix::fs::open(
-            &fifo_path,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        let mut reader_file = File::from(reader_fd);
-        let fifo_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reader_done = Arc::clone(&fifo_done);
-        let reader = std::thread::Builder::new()
-            .name("rig-apt-statusfd".to_owned())
-            .spawn(move || {
-                let mut extractor = rig_backends::AptStatusFdExtractor::default();
-                let mut state = ProgressState::new(None);
-                let mut buf = [0u8; 4096];
-                let mut pending = String::new();
-                loop {
-                    match reader_file.read(&mut buf) {
-                        Ok(0) => {
-                            if reader_done.load(std::sync::atomic::Ordering::Acquire) {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        Ok(n) => {
-                            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            while let Some(pos) = pending.find('\n') {
-                                let line = pending[..pos].to_owned();
-                                pending.drain(..=pos);
-                                extractor.observe_status_line(&line, &mut state);
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            if reader_done.load(std::sync::atomic::Ordering::Acquire) {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-                if !pending.is_empty() {
-                    extractor.observe_status_line(&pending, &mut state);
-                }
-            })
-            .ok();
-        let spec = apt.build_status_fd_fifo_command(&plan, &exec_opts, &fifo_path);
-        (Some((dir, fifo_done)), spec, reader)
+
+    let cmds = if let Some(apt) = apt_for_fifo {
+        let mut sessions = Vec::new();
+        let mut out = Vec::new();
+        if !plan.to_remove.is_empty() {
+            let rm_plan = TxPlan {
+                to_remove: plan.to_remove.clone(),
+                ..TxPlan::default()
+            };
+            let sess = spawn_apt_statusfd_session()?;
+            let spec = apt.build_status_fd_fifo_command(&rm_plan, &exec_opts, &sess.fifo_path);
+            sessions.push(Some(sess));
+            out.push(spec);
+        }
+        if !plan.to_install.is_empty() || !plan.to_upgrade.is_empty() {
+            let add_plan = TxPlan {
+                to_install: plan.to_install.clone(),
+                to_upgrade: plan.to_upgrade.clone(),
+                ..TxPlan::default()
+            };
+            let sess = spawn_apt_statusfd_session()?;
+            let spec = apt.build_status_fd_fifo_command(&add_plan, &exec_opts, &sess.fifo_path);
+            sessions.push(Some(sess));
+            out.push(spec);
+        }
+        if out.is_empty() {
+            let sess = spawn_apt_statusfd_session()?;
+            let spec = apt.build_status_fd_fifo_command(&plan, &exec_opts, &sess.fifo_path);
+            sessions.push(Some(sess));
+            out.push(spec);
+        }
+        out.into_iter().zip(sessions).collect::<Vec<_>>()
     } else {
-        (None, backend.build_tx_command(&plan, &exec_opts), None)
+        backend
+            .build_tx_commands(&plan, &exec_opts)
+            .into_iter()
+            .map(|c| (c, None))
+            .collect()
     };
 
-    let mut askpass_guard = None;
-    if cmd.needs_root {
-        let escalator = detect_escalator(cfg.general.privilege_escalator)
-            .ok_or_else(|| color_eyre::eyre::eyre!("Neither sudo nor doas found in $PATH"))?;
-        if escalator == EscalatorKind::Sudo && !has_cached_credentials(EscalatorKind::Sudo) {
+    let mut exit_code = 0;
+    for (cmd, sess) in cmds {
+        let mut askpass_guard = None;
+        if cmd.needs_root
+            && escalator == EscalatorKind::Sudo
+            && cfg.general.sudo_askpass_mode == AskpassMode::Socket
+            && !has_cached_credentials(EscalatorKind::Sudo)
+        {
             let secret = read_password_from_tty("[rig] sudo password: ")?;
             let exe = std::env::current_exe()?;
             askpass_guard = Some(AskpassSocketGuard::start(&exe, secret)?);
         }
-    }
 
-    let term_size = crossterm::terminal::size().unwrap_or((100, 30));
-    let (pty_spec, _) = wrap_command_with_privilege(
-        &cmd,
-        cfg,
-        askpass_guard.as_ref(),
-        cfg.general.scrollback_rows,
-        opts.no_color,
-        term_size,
-    )
-    .map_err(|e| color_eyre::eyre::eyre!(e))?;
+        let term_size = crossterm::terminal::size().unwrap_or((100, 30));
+        let (pty_spec, _) = wrap_command_with_privilege(
+            &cmd,
+            cfg,
+            askpass_guard.as_ref(),
+            cfg.general.scrollback_rows,
+            opts.no_color,
+            term_size,
+        )
+        .map_err(|e| color_eyre::eyre::eyre!(e))?;
 
-    let handle = PtyHandle::spawn(pty_spec)?;
-    let exit_code = run_pty_streaming(handle).await?;
-    drop(askpass_guard);
-    if let Some((_dir, fifo_done)) = _fifo_dir {
-        fifo_done.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(r) = fifo_reader {
-            let _ = r.join();
+        let status_rx = sess.as_ref().map(|s| s.rx.clone());
+        let handle = PtyHandle::spawn(pty_spec)?;
+        exit_code = run_pty_streaming(handle, pty_stdin_interactive, status_rx).await?;
+        drop(askpass_guard);
+        if let Some(s) = sess {
+            s.finish();
+        }
+        if exit_code != 0 {
+            break;
         }
     }
     Ok(exit_code)
@@ -1221,6 +1625,7 @@ mod tests {
         let out1 = emitter.observe_live(&frame1);
         let out2 = emitter.observe_live(&frame2);
         let out3 = emitter.finish(&frame_final);
+        assert!(!out2.iter().any(|l| l.contains("45%")));
         let all: Vec<String> = out1.into_iter().chain(out2).chain(out3).collect();
         let hdr_count = all
             .iter()
@@ -1228,5 +1633,82 @@ mod tests {
             .count();
         assert_eq!(hdr_count, 1, "header duplicated in {all:?}");
         assert!(all.iter().any(|l| l == "Complete!"));
+    }
+
+    #[test]
+    fn stream_emitter_emits_new_lines_below_common_prefix() {
+        let mut emitter = StreamLineEmitter::default();
+        let frame1 = vec![
+            "Header A".to_owned(),
+            "Header B".to_owned(),
+            "[1/1] pkg 10%".to_owned(),
+        ];
+        let frame2 = vec![
+            "Header A".to_owned(),
+            "Header B".to_owned(),
+            "[1/1] pkg 80%".to_owned(),
+            "error: checksum mismatch".to_owned(),
+        ];
+        let _ = emitter.observe_live(&frame1);
+        let out2 = emitter.observe_live(&frame2);
+        assert_eq!(out2, vec!["error: checksum mismatch".to_owned()]);
+    }
+
+    #[test]
+    fn format_lock_error_surfaces_unknown_as_warn_not_block() {
+        let lock = LockStatus::Unknown {
+            path: "/var/lib/dpkg/lock-frontend".into(),
+            reason: "Permission denied".into(),
+        };
+        assert!(matches!(evaluate_lock(&lock), LockDecision::Warn(_)));
+        let msg = format_lock_error(&lock).expect("unknown lock should warn");
+        assert!(msg.contains("Permission denied"));
+        assert!(msg.contains("/var/lib/dpkg/lock-frontend"));
+        let locked = LockStatus::Locked {
+            path: "/var/lib/pacman/db.lck".into(),
+            holder_pid: Some(42),
+            holder_cmd: Some("pacman".into()),
+            possibly_stale: false,
+        };
+        assert!(matches!(evaluate_lock(&locked), LockDecision::Block(_)));
+    }
+
+    #[test]
+    fn resolve_pkg_keys_respects_default_backend() {
+        let cat = Catalog::default();
+        let apt_keys = resolve_pkg_keys(&cat, &["figlet".to_owned()], false, BackendId::Apt);
+        assert_eq!(apt_keys[0].backend, BackendId::Apt);
+        assert_eq!(apt_keys[0].repo, "apt");
+        let dnf_keys = resolve_pkg_keys(&cat, &["fedora/figlet".to_owned()], false, BackendId::Dnf);
+        assert_eq!(dnf_keys[0].backend, BackendId::Dnf);
+        assert_eq!(dnf_keys[0].repo, "fedora");
+    }
+
+    #[test]
+    fn wrap_command_forwards_extra_env_via_env_wrapper() {
+        let cmd = CommandSpec {
+            program: "apt-get".to_owned(),
+            args: vec!["install".to_owned(), "-y".to_owned(), "figlet".to_owned()],
+            env: vec![
+                ("DEBIAN_FRONTEND".to_owned(), "noninteractive".to_owned()),
+                ("CUSTOM_FLAG".to_owned(), "1".to_owned()),
+            ],
+            needs_root: true,
+        };
+        let mut cfg = Config::default();
+        cfg.general.privilege_escalator = rig_core::EscalatorMode::Sudo;
+        if let Ok((spec, escalator)) =
+            wrap_command_with_privilege(&cmd, &cfg, None, 1000, false, (100, 30))
+        {
+            if escalator != EscalatorKind::DirectRoot {
+                assert!(
+                    spec.args.iter().any(|a| a == "CUSTOM_FLAG=1"),
+                    "missing CUSTOM_FLAG=1 in {:?}",
+                    spec.args
+                );
+            } else {
+                assert!(spec.env.iter().any(|(k, v)| k == "CUSTOM_FLAG" && v == "1"));
+            }
+        }
     }
 }

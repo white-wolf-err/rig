@@ -56,9 +56,8 @@ impl DnfBackendConfig {
 
 /// Fedora / RHEL `dnf5` & `dnf4` backend (`M5`).
 ///
-/// UNVERIFIED: Container matrix (`podman`) is unavailable on this host, so `dnf`/`dnf5` CLI
-/// parsers follow upstream docs (`docs/phase-r/research-arch-pty.md` §4.3) and remain marked
-/// unverified pending live Fedora container verification.
+/// Verified against Fedora 45 `dnf5` (`5.4.10.0`) rootless `podman` fixtures under
+/// `tests/fixtures/dnf5/`. `dnf4` CLI branches remain marked UNVERIFIED pending live capture.
 #[derive(Debug, Clone)]
 pub struct DnfBackend {
     cfg: DnfBackendConfig,
@@ -150,13 +149,29 @@ impl Backend for DnfBackend {
             "--qf".to_owned(),
             "%{NAME}\t%{EVR}\t%{SIZE}\t%{SUMMARY}\n".to_owned(),
         ];
-        let rq_args = vec![
-            "repoquery".to_owned(),
-            "--available".to_owned(),
-            "--qf".to_owned(),
-            "%{name}\t%{evr}\t%{repoid}\t%{downloadsize}\t%{installsize}\t%{summary}\n".to_owned(),
-        ];
-        let upd_args = vec!["check-update".to_owned(), "--color=never".to_owned()];
+        let rq_args = match self.cfg.flavor {
+            DnfFlavor::Dnf5 => vec![
+                "repoquery".to_owned(),
+                "--available".to_owned(),
+                "--qf".to_owned(),
+                "%{name}\t%{evr}\t%{repoid}\t%{downloadsize}\t%{installsize}\t%{summary}\n"
+                    .to_owned(),
+            ],
+            // UNVERIFIED: dnf4 repoquery `--qf` tags and output format have no recorded fixture yet.
+            DnfFlavor::Dnf4 => vec![
+                "repoquery".to_owned(),
+                "--color=never".to_owned(),
+                "--available".to_owned(),
+                "--qf".to_owned(),
+                "%{name}\t%{evr}\t%{repoid}\t%{downloadsize}\t%{installsize}\t%{summary}\n"
+                    .to_owned(),
+            ],
+        };
+        let upd_args = match self.cfg.flavor {
+            DnfFlavor::Dnf5 => vec!["check-update".to_owned(), "--color=never".to_owned()],
+            // UNVERIFIED: dnf4 `check-update` output format has no recorded fixture yet.
+            DnfFlavor::Dnf4 => vec!["check-update".to_owned(), "--color=never".to_owned()],
+        };
 
         let (rpm_res, rq_res, upd_res) = tokio::join!(
             self.run_cached(ctx, &self.cfg.rpm_bin, &rpm_args, &[0], cancel),
@@ -166,12 +181,8 @@ impl Backend for DnfBackend {
         );
 
         let installed_map = parse_rpm_qa(&rpm_res?.stdout);
-        let updates = upd_res
-            .map(|o| parse_dnf_check_update(&o.stdout))
-            .unwrap_or_default();
-        let mut packages = rq_res
-            .map(|o| parse_dnf_repoquery(&o.stdout))
-            .unwrap_or_default();
+        let updates = parse_dnf_check_update(&upd_res?.stdout);
+        let mut packages = parse_dnf_repoquery(&rq_res?.stdout);
 
         let mut seen: HashSet<String> = HashSet::with_capacity(packages.len());
         for pkg in &mut packages {
@@ -215,11 +226,19 @@ impl Backend for DnfBackend {
         key: &PkgKey,
         cancel: &CancellationToken,
     ) -> Result<PkgDetail, BackendError> {
-        let args = vec![
-            "info".to_owned(),
-            "--color=never".to_owned(),
-            key.name.to_string(),
-        ];
+        let args = match self.cfg.flavor {
+            DnfFlavor::Dnf5 => vec![
+                "info".to_owned(),
+                "--color=never".to_owned(),
+                key.name.to_string(),
+            ],
+            // UNVERIFIED: dnf4 `info` output format has no recorded fixture yet.
+            DnfFlavor::Dnf4 => vec![
+                "info".to_owned(),
+                "--color=never".to_owned(),
+                key.name.to_string(),
+            ],
+        };
         let out = run_capture(&self.cfg.dnf_bin, &args, &[0], cancel).await?;
         Ok(parse_dnf_info(&out.stdout))
     }
@@ -229,21 +248,48 @@ impl Backend for DnfBackend {
         req: &TxRequest,
         cancel: &CancellationToken,
     ) -> Result<TxPlan, BackendError> {
-        let mut args = vec!["--assumeno".to_owned(), "--color=never".to_owned()];
-        if req.upgrade {
-            args.push("upgrade".to_owned());
+        if (req.upgrade || !req.install.is_empty()) && !req.remove.is_empty() {
+            let mut plan = TxPlan::default();
+            plan.conflicts.push(
+                "Mixed install/upgrade and remove in a single dnf transaction are not supported; run them as separate transactions.".to_owned(),
+            );
+            return Ok(plan);
+        }
+
+        let mut args = Vec::new();
+        let subcmd = if req.upgrade {
+            "upgrade"
         } else if !req.install.is_empty() {
-            args.push("install".to_owned());
-            for key in &req.install {
-                args.push(key.name.to_string());
-            }
+            "install"
         } else if !req.remove.is_empty() {
-            args.push("remove".to_owned());
-            for key in &req.remove {
-                args.push(key.name.to_string());
-            }
+            "remove"
         } else {
             return Ok(TxPlan::default());
+        };
+
+        match self.cfg.flavor {
+            DnfFlavor::Dnf5 => {
+                // Matches verified Fedora 45 fixture invocation (`dnf5 remove --assumeno rpm`).
+                args.push(subcmd.to_owned());
+                args.push("--assumeno".to_owned());
+                args.push("--color=never".to_owned());
+            }
+            DnfFlavor::Dnf4 => {
+                // UNVERIFIED: dnf4 `--assumeno` solver output has no recorded fixture yet.
+                args.push("--assumeno".to_owned());
+                args.push("--color=never".to_owned());
+                args.push(subcmd.to_owned());
+            }
+        }
+        if !req.upgrade {
+            let targets = if !req.install.is_empty() {
+                &req.install
+            } else {
+                &req.remove
+            };
+            for key in targets {
+                args.push(key.name.to_string());
+            }
         }
 
         // `--assumeno` aborts cleanly with exit code 1 after running the native RPM solver.
@@ -256,11 +302,24 @@ impl Backend for DnfBackend {
 
     fn build_tx_command(&self, plan: &TxPlan, opts: &ExecOpts) -> CommandSpec {
         let mut args = Vec::new();
-        if !opts.interactive {
-            args.push("-y".to_owned());
-        }
-        if opts.no_color {
-            args.push("--color=never".to_owned());
+        match self.cfg.flavor {
+            DnfFlavor::Dnf5 => {
+                if !opts.interactive {
+                    args.push("-y".to_owned());
+                }
+                if opts.no_color {
+                    args.push("--color=never".to_owned());
+                }
+            }
+            DnfFlavor::Dnf4 => {
+                // UNVERIFIED: dnf4 transaction CLI flags have no recorded fixture yet.
+                if !opts.interactive {
+                    args.push("-y".to_owned());
+                }
+                if opts.no_color {
+                    args.push("--color=never".to_owned());
+                }
+            }
         }
 
         let targets = if !plan.explicit_targets.is_empty() {
@@ -421,8 +480,13 @@ pub fn parse_dnf_repoquery(stdout: &str) -> Vec<Package> {
         ) else {
             continue;
         };
+        let repo_name = if repo.trim().is_empty() {
+            "dnf"
+        } else {
+            repo.trim()
+        };
         pkgs.push(Package {
-            key: PkgKey::new(BackendId::Dnf, repo, PkgScope::System, name),
+            key: PkgKey::new(BackendId::Dnf, repo_name, PkgScope::System, name),
             version: CompactString::new(evr),
             installed_version: None,
             desc: CompactString::new(summary.trim()),
@@ -463,21 +527,89 @@ pub fn parse_dnf_check_update(stdout: &str) -> BTreeMap<String, CompactString> {
 
 #[must_use]
 pub fn parse_dnf_info(stdout: &str) -> PkgDetail {
-    let mut fields = BTreeMap::new();
-    for line in stdout.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            fields
-                .entry(k.trim().to_owned())
-                .or_insert_with(|| v.trim().to_owned());
+    const KNOWN_KEYS: &[&str] = &[
+        "Name",
+        "Epoch",
+        "Version",
+        "Release",
+        "Architecture",
+        "Download size",
+        "Installed size",
+        "Size",
+        "Source",
+        "Repository",
+        "From repo",
+        "Summary",
+        "URL",
+        "License",
+        "Description",
+        "Vendor",
+        "Packager",
+        "Provides",
+        "Requires",
+        "Conflicts",
+        "Replaces",
+        "Obsoletes",
+    ];
+    const LIST_KEYS: &[&str] = &["Provides", "Requires", "Conflicts", "Replaces", "Obsoletes"];
+
+    let mut fields: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut current_key: Option<&'static str> = None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            if !fields.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(k) = current_key
+                && LIST_KEYS.contains(&k)
+                && let Some(existing) = fields.get_mut(k)
+            {
+                let cont = line.trim_start();
+                let cont = cont.strip_prefix(':').map_or(cont, str::trim_start).trim();
+                if !cont.is_empty() {
+                    if !existing.is_empty() {
+                        existing.push('\n');
+                    }
+                    existing.push_str(cont);
+                }
+            }
+            continue;
+        }
+        if let Some((raw_k, raw_v)) = line.split_once(':') {
+            let trimmed_k = raw_k.trim();
+            if let Some(&canonical) = KNOWN_KEYS
+                .iter()
+                .find(|k| k.eq_ignore_ascii_case(trimmed_k))
+            {
+                fields
+                    .entry(canonical)
+                    .or_insert_with(|| raw_v.trim().to_owned());
+                current_key = Some(canonical);
+            } else {
+                current_key = None;
+            }
         }
     }
+
+    let replaces = split_dnf_list(fields.get("Replaces").or_else(|| fields.get("Obsoletes")));
     PkgDetail {
-        maintainer: fields.get("Vendor").map(CompactString::new),
+        maintainer: fields
+            .get("Vendor")
+            .or_else(|| fields.get("Packager"))
+            .map(CompactString::new),
         license: fields.get("License").map(CompactString::new),
         url: fields.get("URL").map(CompactString::new),
-        depends: Vec::new(),
+        architecture: fields.get("Architecture").map(CompactString::new),
+        provides: split_dnf_list(fields.get("Provides")),
+        depends: split_dnf_list(fields.get("Requires")),
         required_by: Vec::new(),
-        conflicts: Vec::new(),
+        conflicts: split_dnf_list(fields.get("Conflicts")),
+        replaces,
         installed_size: fields
             .get("Installed size")
             .or_else(|| fields.get("Size"))
@@ -485,7 +617,19 @@ pub fn parse_dnf_info(stdout: &str) -> PkgDetail {
         download_size: fields
             .get("Download size")
             .and_then(|s| parse_bytes(s).ok()),
+        ..PkgDetail::default()
     }
+}
+
+fn split_dnf_list(val: Option<&String>) -> Vec<CompactString> {
+    let Some(s) = val else {
+        return Vec::new();
+    };
+    s.split(['\n', ','])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(CompactString::new)
+        .collect()
 }
 
 /// Parses `dnf4`/`dnf5 --assumeno` solver preview output (including conflict diagnostics).
@@ -549,7 +693,14 @@ pub fn parse_dnf_assumeno_plan(stdout: &str) -> TxPlan {
         let Some(name) = parts.next() else {
             continue;
         };
-        let key = PkgKey::new(BackendId::Dnf, "dnf", PkgScope::System, name);
+        let _arch = parts.next();
+        let _ver = parts.next();
+        let repo = parts
+            .next()
+            .map(|r| r.strip_prefix('@').unwrap_or(r))
+            .filter(|r| !r.is_empty())
+            .unwrap_or("dnf");
+        let key = PkgKey::new(BackendId::Dnf, repo, PkgScope::System, name);
         match section {
             "install" => plan.to_install.push(key),
             "upgrade" => plan.to_upgrade.push(key),
@@ -625,8 +776,10 @@ Transaction Summary:
         let plan = parse_dnf_assumeno_plan(preview);
         assert_eq!(plan.to_install.len(), 1);
         assert_eq!(plan.to_install[0].key_name(), "ripgrep");
+        assert_eq!(plan.to_install[0].repo, "fedora");
         assert_eq!(plan.to_remove.len(), 1);
         assert_eq!(plan.to_remove[0].key_name(), "kernel-core");
+        assert_eq!(plan.to_remove[0].repo, "updates");
         assert!(plan.download_size.is_some());
 
         let backend = DnfBackend::new(DnfBackendConfig {
@@ -647,10 +800,18 @@ Transaction Summary:
 
         let protected_bytes =
             include_bytes!("../../../tests/fixtures/dnf5/fail-protected-rpm.bytes");
-        let mut emu = AvtEmulator::new(100, 30, 500);
-        emu.feed_bytes(protected_bytes);
-        let text = emu.screen_text_lines().join("\n");
-        let plan = parse_dnf_assumeno_plan(&text);
+        let mut protected_screens = Vec::new();
+        for chunk_size in [1_usize, 7, 4096, protected_bytes.len()] {
+            let mut emu = AvtEmulator::new(100, 30, 500);
+            for chunk in protected_bytes.chunks(chunk_size) {
+                emu.feed_bytes(chunk);
+            }
+            protected_screens.push(emu.screen_text_lines().join("\n"));
+        }
+        for s in &protected_screens[1..] {
+            assert_eq!(s, &protected_screens[0]);
+        }
+        let plan = parse_dnf_assumeno_plan(&protected_screens[0]);
         assert!(
             !plan.conflicts.is_empty(),
             "expected dnf5 protected package conflict in plan, got {plan:?}"
@@ -661,36 +822,209 @@ Transaction Summary:
             plan.conflicts
         );
 
-        let install_bytes = include_bytes!("../../../tests/fixtures/dnf5/install-figlet.bytes");
-        let mut screens = Vec::new();
-        for chunk_size in [1_usize, 7, 4096, install_bytes.len()] {
-            let mut e = AvtEmulator::new(100, 30, 500);
-            let mut ext = DnfProgressExtractor;
-            let mut state = ProgressState::new(None);
-            for chunk in install_bytes.chunks(chunk_size) {
-                e.feed_bytes(chunk);
+        let not_found_bytes = include_bytes!("../../../tests/fixtures/dnf5/fail-not-found.bytes");
+        let mut nf_screens = Vec::new();
+        for chunk_size in [1_usize, 7, 4096, not_found_bytes.len()] {
+            let mut emu = AvtEmulator::new(100, 30, 500);
+            for chunk in not_found_bytes.chunks(chunk_size) {
+                emu.feed_bytes(chunk);
             }
-            let lines = e.screen_text_lines();
-            for line in &lines {
-                ext.observe_line(line, &mut state);
+            nf_screens.push(emu.screen_text_lines().join("\n"));
+        }
+        for s in &nf_screens[1..] {
+            assert_eq!(s, &nf_screens[0]);
+        }
+        let nf_plan = parse_dnf_assumeno_plan(&nf_screens[0]);
+        assert!(
+            nf_plan
+                .conflicts
+                .iter()
+                .any(|c| c.contains("No match for argument: definitely-nonexistent-rig-pkg")),
+            "expected not-found conflict in {:?}",
+            nf_plan.conflicts
+        );
+
+        let tx_cases: &[(&[u8], &str)] = &[
+            (
+                include_bytes!("../../../tests/fixtures/dnf5/install-figlet.bytes"),
+                "Complete!",
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/dnf5/remove-figlet.bytes"),
+                "Complete!",
+            ),
+        ];
+        for (bytes, expected) in tx_cases {
+            let mut screens = Vec::new();
+            for chunk_size in [1_usize, 7, 4096, bytes.len()] {
+                let mut e = AvtEmulator::new(100, 30, 500);
+                let mut ext = DnfProgressExtractor;
+                let mut state = ProgressState::new(None);
+                for chunk in bytes.chunks(chunk_size) {
+                    e.feed_bytes(chunk);
+                }
+                let lines = e.screen_text_lines();
+                for line in &lines {
+                    ext.observe_line(line, &mut state);
+                }
+                assert!(
+                    !matches!(
+                        state
+                            .phases
+                            .iter()
+                            .find(|p| p.kind == PhaseKind::Download)
+                            .map(|p| &p.status),
+                        Some(PhaseStatus::Active(ProgressSignal::Determinate { .. }))
+                    ),
+                    "dnf5 CLI extractor must stay honest indeterminate"
+                );
+                assert!(
+                    !matches!(
+                        state
+                            .phases
+                            .iter()
+                            .find(|p| p.kind == PhaseKind::Install)
+                            .map(|p| &p.status),
+                        Some(PhaseStatus::Active(ProgressSignal::Determinate { .. }))
+                    ),
+                    "dnf5 CLI extractor must stay honest indeterminate"
+                );
+                screens.push(lines.join("\n"));
             }
-            assert!(
-                !matches!(
-                    state
-                        .phases
-                        .iter()
-                        .find(|p| p.kind == PhaseKind::Download)
-                        .map(|p| &p.status),
-                    Some(PhaseStatus::Active(ProgressSignal::Determinate { .. }))
-                ),
-                "dnf5 CLI extractor must stay honest indeterminate"
-            );
-            screens.push(lines.join("\n"));
+            for s in &screens[1..] {
+                assert_eq!(s, &screens[0], "dnf5 VT rendering differed by chunk size");
+            }
+            assert!(screens[0].contains(expected));
         }
-        for s in &screens[1..] {
-            assert_eq!(s, &screens[0], "dnf5 VT rendering differed by chunk size");
+    }
+
+    #[test]
+    fn parse_dnf_info_ignores_description_colons_and_second_stanza() {
+        let raw = "\
+Name            : figlet
+Architecture    : x86_64
+Version         : 2.2.5
+Download size   : 139.2 KiB
+Installed size  : 668.7 KiB
+URL             : https://example.org/figlet
+License         : BSD-3-Clause
+Vendor          : Fedora Project
+Provides        : figlet = 2.2.5, figlet(x86-64)
+Requires        : libc.so.6()(64bit)
+                : rtld(GNU_HASH)
+Conflicts       : figlet-legacy
+Replaces        : figlet-old
+Description     : Prints large letters:
+                : See https://example.org/docs for details.
+                : License: ignore-this-line
+
+Name            : other
+License         : GPL-2.0
+";
+        let detail = parse_dnf_info(raw);
+        assert_eq!(detail.url.as_deref(), Some("https://example.org/figlet"));
+        assert_eq!(detail.license.as_deref(), Some("BSD-3-Clause"));
+        assert_eq!(detail.maintainer.as_deref(), Some("Fedora Project"));
+        assert_eq!(
+            detail.provides,
+            vec![
+                CompactString::from("figlet = 2.2.5"),
+                CompactString::from("figlet(x86-64)"),
+            ]
+        );
+        assert_eq!(
+            detail.depends,
+            vec![
+                CompactString::from("libc.so.6()(64bit)"),
+                CompactString::from("rtld(GNU_HASH)"),
+            ]
+        );
+        assert_eq!(detail.conflicts, vec![CompactString::from("figlet-legacy")]);
+        assert_eq!(detail.replaces, vec![CompactString::from("figlet-old")]);
+        assert!(detail.download_size.is_some());
+        assert!(detail.installed_size.is_some());
+    }
+
+    #[tokio::test]
+    async fn sync_snapshot_handles_exit_100_and_propagates_repoquery_error() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let rpm = dir.path().join("rpm");
+        fs::write(
+            &rpm,
+            "#!/bin/sh\necho 'figlet\t2.2.5\t1024\tASCII banners'\n",
+        )
+        .unwrap();
+        let dnf_ok = dir.path().join("dnf-ok");
+        fs::write(
+            &dnf_ok,
+            r#"#!/bin/sh
+case "$1" in
+  repoquery)
+    echo "figlet	2.2.5	fedora	512	1024	ASCII banners"
+    exit 0
+    ;;
+  check-update)
+    echo "figlet.x86_64 2.2.6-1.fc45 updates"
+    exit 100
+    ;;
+esac
+exit 1
+"#,
+        )
+        .unwrap();
+        let dnf_fail = dir.path().join("dnf-fail");
+        fs::write(
+            &dnf_fail,
+            "#!/bin/sh\ncase \"$1\" in\n  repoquery) exit 1 ;;\n  check-update) exit 0 ;;\nesac\n",
+        )
+        .unwrap();
+        for p in [&rpm, &dnf_ok, &dnf_fail] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
         }
-        assert!(screens[0].contains("Complete!"));
+
+        let ok_backend = DnfBackend::new(DnfBackendConfig {
+            dnf_bin: dnf_ok,
+            rpm_bin: rpm.clone(),
+            flavor: DnfFlavor::Dnf5,
+            extra_protected: Vec::new(),
+        });
+        let snap = ok_backend
+            .sync_snapshot(&QueryContext::new(), &CancellationToken::new())
+            .await
+            .expect("exit 100 snapshot");
+        assert_eq!(snap.packages.len(), 1);
+        assert_eq!(snap.packages[0].key.repo, "fedora");
+        assert!(snap.packages[0].has_update);
+
+        let fail_backend = DnfBackend::new(DnfBackendConfig {
+            dnf_bin: dnf_fail,
+            rpm_bin: rpm,
+            flavor: DnfFlavor::Dnf4,
+            extra_protected: Vec::new(),
+        });
+        let err = fail_backend
+            .sync_snapshot(&QueryContext::new(), &CancellationToken::new())
+            .await;
+        assert!(matches!(err, Err(BackendError::Command(_))));
+
+        let mixed = fail_backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![PkgKey::new(BackendId::Dnf, "fedora", PkgScope::System, "a")],
+                    remove: vec![PkgKey::new(BackendId::Dnf, "local", PkgScope::System, "b")],
+                    upgrade: false,
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("mixed plan");
+        assert!(!mixed.conflicts.is_empty());
     }
 
     trait KeyName {
