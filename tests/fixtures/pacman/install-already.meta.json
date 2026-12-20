@@ -1,0 +1,15 @@
+{
+  "command": "pacman -S --noconfirm --needed extra/figlet",
+  "tool_version": "Pacman v7.1.0 - libalpm v16.0.1",
+  "os_release": {
+    "ID": "arch",
+    "PRETTY_NAME": "Arch Linux",
+    "VERSION_ID": "20261213.0.638843"
+  },
+  "cols": 100,
+  "rows": 30,
+  "term": "xterm-256color",
+  "recorded_at": "2026-12-20T09:35:23.241728+00:00",
+  "exit_status": 0,
+  "notes": "Already installed (up to date / reinstalling vs --needed skip) inside archlinux:latest"
+}

@@ -313,15 +313,24 @@ pub fn wrap_command_with_privilege(
 
     let escalator = detect_escalator(cfg.general.privilege_escalator)
         .ok_or_else(|| "Neither sudo nor doas was found in $PATH".to_owned())?;
+    let debian_noninteractive = cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "DEBIAN_FRONTEND" && v == "noninteractive");
 
     let mut spec = build_elevated_pty_spec(
         escalator,
         askpass_guard.map(|g| (g, rig_core::AskpassMode::Socket)),
         &cmd.program,
         &cmd.args,
-        false,
+        debian_noninteractive,
     )
     .size(pty_size.0, pty_size.1);
+    if escalator == EscalatorKind::DirectRoot {
+        for (k, v) in &cmd.env {
+            spec.env.push((k.clone(), v.clone()));
+        }
+    }
     spec.no_color = no_color;
     spec.scrollback_rows = scrollback_rows;
     Ok((spec, escalator))
@@ -747,7 +756,7 @@ async fn run_pty_streaming(handle: PtyHandle) -> color_eyre::Result<i32> {
     let ctrl = handle.controller();
     let mut snap_rx = handle.subscribe_snapshots();
     let mut wait_task = tokio::task::spawn_blocking(move || handle.wait());
-    let mut emitted_history: Vec<String> = Vec::new();
+    let mut emitter = StreamLineEmitter::default();
 
     let completion = loop {
         tokio::select! {
@@ -763,7 +772,9 @@ async fn run_pty_streaming(handle: PtyHandle) -> color_eyre::Result<i32> {
                     let cur_lines = extract_non_empty_lines(&snap);
                     if cur_lines.len() > 1 {
                         let stable = &cur_lines[..cur_lines.len() - 1];
-                        emit_unseen_lines(&mut emitted_history, stable);
+                        for line in emitter.observe_live(stable) {
+                            println!("{line}");
+                        }
                     }
                 }
             }
@@ -771,27 +782,110 @@ async fn run_pty_streaming(handle: PtyHandle) -> color_eyre::Result<i32> {
     };
 
     let final_lines = extract_non_empty_lines(&completion.final_snapshot);
-    emit_unseen_lines(&mut emitted_history, &final_lines);
+    for line in emitter.finish(&final_lines) {
+        println!("{line}");
+    }
     Ok(completion.exit_status.code().unwrap_or(1))
 }
 
-fn emit_unseen_lines(emitted_history: &mut Vec<String>, lines: &[String]) {
-    let max_overlap = emitted_history.len().min(lines.len());
-    let mut overlap = 0;
-    for k in (1..=max_overlap).rev() {
-        if emitted_history[emitted_history.len() - k..] == lines[..k] {
-            overlap = k;
-            break;
+#[derive(Default)]
+struct StreamLineEmitter {
+    emitted_history: Vec<String>,
+    last_snapshot: Vec<String>,
+}
+
+impl StreamLineEmitter {
+    fn observe_live(&mut self, lines: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.emitted_history.is_empty() {
+            out.extend(lines.iter().cloned());
+            self.record_emitted(lines);
+            self.last_snapshot = lines.to_vec();
+            return out;
+        }
+
+        let overlap = suffix_prefix_overlap(&self.emitted_history, lines);
+        if overlap > 0 {
+            let new_slice = &lines[overlap..];
+            out.extend(new_slice.iter().cloned());
+            self.record_emitted(new_slice);
+            self.last_snapshot = lines.to_vec();
+            return out;
+        }
+
+        // Multi-line in-place redraw (e.g. `dnf5` updating a progress row above a separator):
+        // if the top lines match the previous snapshot, do not re-emit unchanged headers.
+        let common_prefix = self
+            .last_snapshot
+            .iter()
+            .zip(lines.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common_prefix >= 2 {
+            self.last_snapshot = lines.to_vec();
+            return out;
+        }
+
+        out.extend(lines.iter().cloned());
+        self.record_emitted(lines);
+        self.last_snapshot = lines.to_vec();
+        out
+    }
+
+    fn finish(&mut self, final_lines: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        let overlap = suffix_prefix_overlap(&self.emitted_history, final_lines);
+        if overlap > 0 {
+            out.extend(final_lines[overlap..].iter().cloned());
+        } else {
+            let start = self
+                .emitted_history
+                .iter()
+                .zip(final_lines.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let last_emitted_prefix = self
+                .last_snapshot
+                .iter()
+                .zip(final_lines.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let skip = start.max(last_emitted_prefix);
+            for line in &final_lines[skip..] {
+                if !self
+                    .emitted_history
+                    .iter()
+                    .rev()
+                    .take(64)
+                    .any(|e| e == line)
+                {
+                    out.push(line.clone());
+                }
+            }
+        }
+        self.record_emitted(&out);
+        out
+    }
+
+    fn record_emitted(&mut self, lines: &[String]) {
+        for line in lines {
+            self.emitted_history.push(line.clone());
+        }
+        if self.emitted_history.len() > 256 {
+            let excess = self.emitted_history.len() - 256;
+            self.emitted_history.drain(..excess);
         }
     }
-    for line in &lines[overlap..] {
-        println!("{line}");
-        emitted_history.push(line.clone());
+}
+
+fn suffix_prefix_overlap(history: &[String], lines: &[String]) -> usize {
+    let max_overlap = history.len().min(lines.len());
+    for k in (1..=max_overlap).rev() {
+        if history[history.len() - k..] == lines[..k] {
+            return k;
+        }
     }
-    if emitted_history.len() > 256 {
-        let excess = emitted_history.len() - 256;
-        emitted_history.drain(..excess);
-    }
+    0
 }
 
 fn extract_non_empty_lines(snap: &TermSnapshot) -> Vec<String> {
@@ -911,6 +1005,11 @@ pub async fn run_cli_non_arch_tx(
             format_keys(&plan.to_remove)
         );
     }
+    println!(
+        "  Download size: {}",
+        plan.download_size
+            .map_or_else(|| "unknown".to_owned(), format_bytes_iec)
+    );
     if !plan.conflicts.is_empty() {
         for c in &plan.conflicts {
             eprintln!("conflict: {c}");
@@ -1101,5 +1200,33 @@ mod tests {
             & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(fifo_mode, 0o600);
+    }
+
+    #[test]
+    fn stream_emitter_suppresses_dnf5_multiline_redraw_spam() {
+        let mut emitter = StreamLineEmitter::default();
+        let hdr = vec![
+            "Updating and loading repositories:".to_owned(),
+            "Repositories loaded.".to_owned(),
+            "Installing: figlet".to_owned(),
+        ];
+        let mut frame1 = hdr.clone();
+        frame1.push("[1/1] figlet 11%".to_owned());
+        let mut frame2 = hdr.clone();
+        frame2.push("[1/1] figlet 45%".to_owned());
+        let mut frame_final = hdr.clone();
+        frame_final.push("[1/1] figlet 100%".to_owned());
+        frame_final.push("Complete!".to_owned());
+
+        let out1 = emitter.observe_live(&frame1);
+        let out2 = emitter.observe_live(&frame2);
+        let out3 = emitter.finish(&frame_final);
+        let all: Vec<String> = out1.into_iter().chain(out2).chain(out3).collect();
+        let hdr_count = all
+            .iter()
+            .filter(|l| l.as_str() == "Repositories loaded.")
+            .count();
+        assert_eq!(hdr_count, 1, "header duplicated in {all:?}");
+        assert!(all.iter().any(|l| l == "Complete!"));
     }
 }

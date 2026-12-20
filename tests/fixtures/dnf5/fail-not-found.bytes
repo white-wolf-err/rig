@@ -1,0 +1,7 @@
+Updating and loading repositories:
+Last metadata expiration check: 0:00:11 ago on 2026-12-20 09:36:17.
+Repositories loaded.
+Failed to resolve the transaction:
+No match for argument: definitely-nonexistent-rig-pkg
+You can try to add to command line:
+  --skip-unavailable to skip unavailable packages

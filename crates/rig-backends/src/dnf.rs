@@ -249,6 +249,7 @@ impl Backend for DnfBackend {
         // `--assumeno` aborts cleanly with exit code 1 after running the native RPM solver.
         let out = run_capture(&self.cfg.dnf_bin, &args, &[0, 1], cancel).await?;
         let mut plan = parse_dnf_assumeno_plan(&out.stdout);
+        collect_dnf_conflicts(&out.stderr, &mut plan.conflicts);
         plan.explicit_targets.extend(req.install.iter().cloned());
         Ok(plan)
     }
@@ -348,9 +349,10 @@ pub struct DnfProgressExtractor;
 impl ProgressExtractor for DnfProgressExtractor {
     fn observe_line(&mut self, line: &str, state: &mut ProgressState) {
         let trimmed = line.trim();
-        // UNVERIFIED: awaiting Fedora container PTY fixture capture.
+        // Verified against Fedora 45 dnf5 5.4.10.0 fixtures (`dnf4` still unverified).
         if trimmed.starts_with("Downloading Packages:")
             || trimmed.starts_with("Downloading packages:")
+            || trimmed.starts_with("Updating and loading repositories:")
         {
             if let Some(step) = state
                 .phases
@@ -486,7 +488,7 @@ pub fn parse_dnf_info(stdout: &str) -> PkgDetail {
     }
 }
 
-/// Parses `dnf4`/`dnf5 --assumeno` solver preview output.
+/// Parses `dnf4`/`dnf5 --assumeno` solver preview output (including conflict diagnostics).
 #[must_use]
 pub fn parse_dnf_assumeno_plan(stdout: &str) -> TxPlan {
     let mut plan = TxPlan::default();
@@ -494,6 +496,23 @@ pub fn parse_dnf_assumeno_plan(stdout: &str) -> TxPlan {
     for raw in stdout.lines() {
         let line = raw.trim();
         if line.is_empty() {
+            if section == "conflict" {
+                section = "";
+            }
+            continue;
+        }
+        if line.starts_with("Failed to resolve the transaction:") {
+            section = "conflict";
+            continue;
+        }
+        if section == "conflict"
+            || line.starts_with("Problem ")
+            || line.starts_with("No match for argument:")
+            || line.starts_with("Error:")
+        {
+            if !plan.conflicts.iter().any(|c| c == line) {
+                plan.conflicts.push(line.to_owned());
+            }
             continue;
         }
         if line.starts_with("Installing:") {
@@ -508,7 +527,10 @@ pub fn parse_dnf_assumeno_plan(stdout: &str) -> TxPlan {
             section = "remove";
             continue;
         }
-        if line.starts_with("Transaction Summary") || line.starts_with("Total ") {
+        if line.starts_with("Transaction Summary")
+            || line.starts_with("Total ")
+            || line.starts_with("Operation aborted")
+        {
             section = "";
             if let Some(sz) = line
                 .strip_prefix("Total download size:")
@@ -536,6 +558,36 @@ pub fn parse_dnf_assumeno_plan(stdout: &str) -> TxPlan {
         }
     }
     plan
+}
+
+fn collect_dnf_conflicts(stderr: &str, conflicts: &mut Vec<String>) {
+    let mut in_conflict = false;
+    for raw in stderr.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            in_conflict = false;
+            continue;
+        }
+        if line.starts_with("Operation aborted")
+            || line.starts_with("Updating and loading repositories:")
+            || line.starts_with("Repositories loaded.")
+            || line.starts_with("Last metadata expiration check:")
+        {
+            continue;
+        }
+        if line.starts_with("Failed to resolve the transaction:") {
+            in_conflict = true;
+            continue;
+        }
+        if (in_conflict
+            || line.starts_with("Problem ")
+            || line.starts_with("No match for argument:")
+            || line.starts_with("Error:"))
+            && !conflicts.iter().any(|c| c == line)
+        {
+            conflicts.push(line.to_owned());
+        }
+    }
 }
 
 #[must_use]
@@ -587,6 +639,58 @@ Transaction Summary:
             backend.validate_config(),
             ValidationStatus::Unverified { .. }
         ));
+    }
+
+    #[test]
+    fn replays_real_fedora_dnf5_fixtures_and_catches_protected_rpm_failure() {
+        use rig_exec::{AvtEmulator, TerminalEmulator};
+
+        let protected_bytes =
+            include_bytes!("../../../tests/fixtures/dnf5/fail-protected-rpm.bytes");
+        let mut emu = AvtEmulator::new(100, 30, 500);
+        emu.feed_bytes(protected_bytes);
+        let text = emu.screen_text_lines().join("\n");
+        let plan = parse_dnf_assumeno_plan(&text);
+        assert!(
+            !plan.conflicts.is_empty(),
+            "expected dnf5 protected package conflict in plan, got {plan:?}"
+        );
+        assert!(
+            plan.conflicts.join("").contains("protected packages: dnf5"),
+            "expected protected dnf5 message in {:?}",
+            plan.conflicts
+        );
+
+        let install_bytes = include_bytes!("../../../tests/fixtures/dnf5/install-figlet.bytes");
+        let mut screens = Vec::new();
+        for chunk_size in [1_usize, 7, 4096, install_bytes.len()] {
+            let mut e = AvtEmulator::new(100, 30, 500);
+            let mut ext = DnfProgressExtractor;
+            let mut state = ProgressState::new(None);
+            for chunk in install_bytes.chunks(chunk_size) {
+                e.feed_bytes(chunk);
+            }
+            let lines = e.screen_text_lines();
+            for line in &lines {
+                ext.observe_line(line, &mut state);
+            }
+            assert!(
+                !matches!(
+                    state
+                        .phases
+                        .iter()
+                        .find(|p| p.kind == PhaseKind::Download)
+                        .map(|p| &p.status),
+                    Some(PhaseStatus::Active(ProgressSignal::Determinate { .. }))
+                ),
+                "dnf5 CLI extractor must stay honest indeterminate"
+            );
+            screens.push(lines.join("\n"));
+        }
+        for s in &screens[1..] {
+            assert_eq!(s, &screens[0], "dnf5 VT rendering differed by chunk size");
+        }
+        assert!(screens[0].contains("Complete!"));
     }
 
     trait KeyName {

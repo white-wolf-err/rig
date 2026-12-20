@@ -1,0 +1,15 @@
+{
+  "command": "dnf5 -y install figlet",
+  "tool_version": "dnf5 version 5.4.10.0",
+  "os_release": {
+    "ID": "fedora",
+    "VERSION_ID": "45",
+    "PRETTY_NAME": "Fedora Linux 45 (Container Image)"
+  },
+  "cols": 100,
+  "rows": 30,
+  "term": "xterm-256color",
+  "recorded_at": "2026-12-20T09:36:27.211167+00:00",
+  "exit_status": 0,
+  "notes": "Fresh install with real dnf5 progress redraws inside rootless podman fedora:latest"
+}

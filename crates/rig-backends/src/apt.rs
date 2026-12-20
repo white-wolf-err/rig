@@ -651,11 +651,17 @@ pub fn parse_apt_simulate_plan(stdout: &str) -> TxPlan {
     let mut plan = TxPlan::default();
     for line in stdout.lines().map(str::trim) {
         if let Some(rest) = line.strip_prefix("Inst ") {
-            let Some(name) = rest.split_whitespace().next() else {
+            let mut parts = rest.split_whitespace();
+            let Some(name) = parts.next() else {
                 continue;
             };
+            // Upgrades look like `Inst pkg [old_ver] (new_ver ...)`; fresh installs put
+            // `[arch]` at the end: `Inst figlet (2.2.5-3+b2 Debian:13.8/stable [amd64])`.
+            let is_upgrade = parts
+                .next()
+                .is_some_and(|tok| tok.starts_with('[') && tok.ends_with(']'));
             let key = PkgKey::new(BackendId::Apt, "apt", PkgScope::System, name);
-            if rest.contains('[') {
+            if is_upgrade {
                 plan.to_upgrade.push(key);
             } else {
                 plan.to_install.push(key);
@@ -797,6 +803,69 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "DEBIAN_FRONTEND" && v == "noninteractive")
         );
+    }
+
+    #[test]
+    fn parses_real_debian_apt_simulate_install_and_upgrade_distinction() {
+        let sim = "\
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following NEW packages will be installed:
+  figlet
+0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.
+Inst figlet (2.2.5-3+b2 Debian:13.8/stable [amd64])
+Inst tzdata [2025a-1] (2025b-1 Debian:13.8/stable [all])
+Conf figlet (2.2.5-3+b2 Debian:13.8/stable [amd64])
+";
+        let plan = parse_apt_simulate_plan(sim);
+        assert_eq!(plan.to_install.len(), 1);
+        assert_eq!(plan.to_install[0].name.as_str(), "figlet");
+        assert_eq!(plan.to_upgrade.len(), 1);
+        assert_eq!(plan.to_upgrade[0].name.as_str(), "tzdata");
+    }
+
+    #[test]
+    fn replays_real_debian_apt_statusfd_and_pty_fixtures() {
+        use rig_exec::{AvtEmulator, TerminalEmulator};
+
+        let status_install =
+            include_str!("../../../tests/fixtures/apt/install-figlet-statusfd.statusfd");
+        let mut ext = AptStatusFdExtractor::default();
+        let mut state = ProgressState::new(Some(1));
+        for line in status_install.lines() {
+            ext.observe_status_line(line, &mut state);
+        }
+        assert!(state.finished_pkgs <= 1);
+        assert!(
+            !state.pkgs.keys().any(|k| k.name.as_str() == "dpkg-exec"),
+            "dpkg-exec pseudo-package must not appear in pkgs"
+        );
+        assert_eq!(state.finished_pkgs, 1);
+
+        let status_remove =
+            include_str!("../../../tests/fixtures/apt/remove-figlet-statusfd.statusfd");
+        let mut ext_rm = AptStatusFdExtractor::default();
+        let mut state_rm = ProgressState::new(Some(1));
+        for line in status_remove.lines() {
+            ext_rm.observe_status_line(line, &mut state_rm);
+        }
+        assert!(state_rm.finished_pkgs <= 1);
+
+        let pty_install =
+            include_bytes!("../../../tests/fixtures/apt/install-figlet-statusfd.bytes");
+        let mut outputs = Vec::new();
+        for chunk_size in [1_usize, 7, 4096, pty_install.len()] {
+            let mut emu = AvtEmulator::new(100, 30, 500);
+            for chunk in pty_install.chunks(chunk_size) {
+                emu.feed_bytes(chunk);
+            }
+            outputs.push(emu.screen_text_lines().join("\n"));
+        }
+        for out in &outputs[1..] {
+            assert_eq!(out, &outputs[0], "APT PTY rendering differed by chunk size");
+        }
+        assert!(outputs[0].contains("Setting up figlet"));
     }
 
     proptest! {

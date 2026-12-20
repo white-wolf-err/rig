@@ -1,0 +1,11 @@
+dlstatus:1:0.0000:Retrieving file 1 of 1
+dlstatus:1:7.5496:Retrieving file 1 of 1
+dlstatus:1:100.0000:Retrieving file 1 of 1
+pmstatus:dpkg-exec:0.0000:Running dpkg
+pmstatus:figlet:0.0000:Preparing figlet (amd64)
+pmstatus:figlet:20.0000:Unpacking figlet (amd64)
+pmstatus:figlet:40.0000:Installing figlet (amd64)
+pmstatus:dpkg-exec:40.0000:Running dpkg
+pmstatus:figlet:40.0000:Preparing to configure figlet (amd64)
+pmstatus:figlet:60.0000:Configuring figlet (amd64)
+pmstatus:figlet:80.0000:Installed figlet (amd64)

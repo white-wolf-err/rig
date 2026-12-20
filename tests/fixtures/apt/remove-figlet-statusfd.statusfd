@@ -1,0 +1,5 @@
+pmstatus:dpkg-exec:0.0000:Running dpkg
+pmstatus:figlet:0.0000:Preparing for removal of figlet (amd64)
+pmstatus:figlet:33.3333:Removing figlet (amd64)
+pmstatus:figlet:66.6667:Removing figlet (amd64)
+pmstatus:dpkg-exec:66.6667:Running dpkg

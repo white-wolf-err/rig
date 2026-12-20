@@ -1,0 +1,15 @@
+{
+  "command": "apt-get -o APT::Status-Fd=3 install -y figlet",
+  "tool_version": "apt 3.0.4 (amd64)",
+  "os_release": {
+    "ID": "debian",
+    "VERSION_ID": "13",
+    "PRETTY_NAME": "Debian GNU/Linux 13 (trixie)"
+  },
+  "cols": 100,
+  "rows": 30,
+  "term": "xterm-256color",
+  "recorded_at": "2026-12-20T09:35:42.444918+00:00",
+  "exit_status": 0,
+  "notes": "Already installed with real APT::Status-Fd=3 stream inside debian:stable"
+}

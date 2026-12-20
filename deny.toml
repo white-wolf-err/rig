@@ -44,11 +44,11 @@ deny = [
     { crate = "alpm", reason = "GPL-3.0 + C libalpm SONAME breaks musl static builds" },
     { crate = "rust-apt", reason = "GPL-3.0 + C++ libapt-pkg FFI breaks musl static builds" },
     # 2025-2026 RustSec minimum version floors
-    { crate = "tokio@<1.54.2", reason = "RUSTSEC-2026-0384, RUSTSEC-2026-0386, RUSTSEC-2025-0023" },
-    { crate = "rkyv@<0.8.18", reason = "RUSTSEC-2026-0001/0122/0233/0234/0235" },
-    { crate = "memmap2@<0.9.12", reason = "RUSTSEC-2026-0186" },
-    { crate = "rustix@<1.1.6", reason = "RUSTSEC-2026-0486" },
-    { crate = "tracing-subscriber@<0.3.24", reason = "RUSTSEC-2025-0055" },
+    { crate = "tokio:<1.54.2", reason = "RUSTSEC-2026-0384, RUSTSEC-2026-0386, RUSTSEC-2025-0023" },
+    { crate = "rkyv:<0.8.18", reason = "RUSTSEC-2026-0001/0122/0233/0234/0235" },
+    { crate = "memmap2:<0.9.12", reason = "RUSTSEC-2026-0186" },
+    { crate = "rustix:<1.1.6", reason = "RUSTSEC-2026-0486" },
+    { crate = "tracing-subscriber:<0.3.24", reason = "RUSTSEC-2025-0055" },
 ]
 
 [sources]

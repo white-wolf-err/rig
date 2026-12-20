@@ -1186,6 +1186,58 @@ mod tests {
     }
 
     #[test]
+    fn replays_real_arch_pacman_install_remove_and_failure_fixtures() {
+        use rig_exec::{AvtEmulator, TerminalEmulator};
+
+        let cases: &[(&[u8], &str)] = &[
+            (
+                include_bytes!("../../../tests/fixtures/pacman/install-figlet.bytes"),
+                "installing figlet...",
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/pacman/install-already.bytes"),
+                "there is nothing to do",
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/pacman/remove-figlet.bytes"),
+                "removing figlet...",
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/pacman/fail-not-found.bytes"),
+                "error: target not found: definitely-nonexistent-rig-pkg",
+            ),
+        ];
+
+        for (bytes, expected) in cases {
+            let mut screens = Vec::new();
+            for chunk_size in [1_usize, 7, 4096, bytes.len()] {
+                let mut emu = AvtEmulator::new(100, 30, 500);
+                let mut ext = PacmanProgressExtractor;
+                let mut state = ProgressState::new(None);
+                for chunk in bytes.chunks(chunk_size) {
+                    emu.feed_bytes(chunk);
+                }
+                let lines = emu.screen_text_lines();
+                for line in &lines {
+                    ext.observe_line(line, &mut state);
+                }
+                if let Some(total) = state.total_pkgs {
+                    assert!(state.finished_pkgs <= total);
+                }
+                screens.push(lines.join("\n"));
+            }
+            for s in &screens[1..] {
+                assert_eq!(s, &screens[0], "pacman VT rendering differed by chunk size");
+            }
+            assert!(
+                screens[0].contains(expected),
+                "expected {expected:?} in:\n{}",
+                screens[0]
+            );
+        }
+    }
+
+    #[test]
     fn pacman_progress_extractor_stays_monotonic_and_bounded() {
         let mut extractor = PacmanProgressExtractor;
         let mut state = ProgressState::new(None);

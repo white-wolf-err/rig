@@ -21,10 +21,10 @@ unsafe_code = "deny"
 all = "warn"
 
 [workspace.dependencies]
-rig-core = { path = "crates/rig-core" }
-rig-exec = { path = "crates/rig-exec" }
-rig-backends = { path = "crates/rig-backends" }
-rig-tui = { path = "crates/rig-tui" }
+rig-core = { version = "0.1.0", path = "crates/rig-core" }
+rig-exec = { version = "0.1.0", path = "crates/rig-exec" }
+rig-backends = { version = "0.1.0", path = "crates/rig-backends" }
+rig-tui = { version = "0.1.0", path = "crates/rig-tui" }
 
 # TUI & terminal
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "macros", "underline-color"] }

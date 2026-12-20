@@ -1,0 +1,6 @@
+Failed to resolve the transaction:
+Problem 1: The operation would result in broken dependencies for the following protected packages: dnf5
+Problem 2: installed package rpm-libs-6.1.0-1.fc45.x86_64 requires rpm = 6.1.0-1.fc45, but none of the providers can be installed
+  - installed package dnf5-5.4.10.0-1.fc45.x86_64 requires librpm.so.10()(64bit), but none of the providers can be installed
+  - conflicting requests
+  - problem with installed package

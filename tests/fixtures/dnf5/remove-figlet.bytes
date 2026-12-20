@@ -1,0 +1,14 @@
+[1mPackage                        [0m [1mArch    [0m [1mVersion                         [0m [1mRepository   [0m [1m        Size[0m
+Removing:
+[31m figlet                        [0m x86_64   0:2.2.5-40.fc45                  fedora           668.7 KiB
+
+Transaction Summary:
+ Removing:           1 package
+
+After this operation, 669 KiB will be freed (install 0 B, remove 669 KiB).
+Running transaction
+[?25l[1/2] Prepare transaction              100% [==================] | 333.0   B/s |   1.0   B |  00m00s]9;4;1;0\[0J[1/2] Prepare transaction                                   100% |  23.0   B/s |   1.0   B |  00m00s
+[2/2] Removing figlet-0:2.2.5-40.fc45.   0% [<=>               ] |   0.0   B/s |   0.0   B |  00m00s]9;4;1;50\[0J[2/2] Removing figlet-0:2.2.5-40.fc45. 100% [==================] |  38.1 KiB/s |  77.0   B |  00m00s]9;4;1;50\[0J[2/2] Removing figlet-0:2.2.5-40.fc45. 100% [==================] |  38.1 KiB/s |  77.0   B |  00m00s
+>>> Running %triggerpostun scriptlet: filesystem-0:3.18-59.fc45.x86_64]9;4;1;50\[1A[0J[2/2] Removing figlet-0:2.2.5-40.fc45. 100% [==================] |  38.1 KiB/s |  77.0   B |  00m00s]9;4;1;50\[0J[2/2] Removing figlet-0:2.2.5-40.fc45. 100% [==================] |  38.1 KiB/s |  77.0   B |  00m00s
+>>> Running %triggerpostun scriptlet: glibc-common-0:2.44-3.fc45.x86_64]9;4;1;50\[1A[0J[2/2] Removing figlet-0:2.2.5-40.fc45. 100% [==================] |  38.1 KiB/s |  77.0   B |  00m00s]9;4;1;50\[0J[2/2] Removing figlet-0:2.2.5-40.fc45.x86_64                100% | 916.0   B/s |  77.0   B |  00m00s
+]9;4;0;0\[?25h]9;4;0;0\[?25hComplete!
