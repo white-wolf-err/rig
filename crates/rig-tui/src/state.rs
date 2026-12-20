@@ -17,6 +17,40 @@ pub enum FocusPane {
     Search,
 }
 
+/// Quick filter chips shown on the Remove tab (`M6`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RemoveFilter {
+    #[default]
+    All,
+    Explicit,
+    Orphans,
+    Foreign,
+}
+
+impl RemoveFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Explicit, Self::Orphans, Self::Foreign];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Explicit => "Explicit",
+            Self::Orphans => "Orphans",
+            Self::Foreign => "Foreign",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Explicit,
+            Self::Explicit => Self::Orphans,
+            Self::Orphans => Self::Foreign,
+            Self::Foreign => Self::All,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecCompletion {
     pub exit_code: Option<i32>,
@@ -153,6 +187,8 @@ pub struct AppState {
     pub backends_label: CompactString,
     pub catalog: Arc<Catalog>,
     pub catalog_loading: bool,
+    pub sync_generation: u64,
+    pub remove_filter: RemoveFilter,
     pub filtered: Vec<usize>,
     pub match_highlights: BTreeMap<usize, Vec<u32>>,
     pub search_generation: u64,
@@ -199,6 +235,8 @@ impl AppState {
             backends_label: backends_label.into(),
             catalog: Arc::new(Catalog::default()),
             catalog_loading: false,
+            sync_generation: 0,
+            remove_filter: RemoveFilter::All,
             filtered: Vec::new(),
             match_highlights: BTreeMap::new(),
             search_generation: 0,

@@ -26,7 +26,8 @@ pub use backend::{
 };
 pub use cache::{
     CACHE_MAGIC, CACHE_SCHEMA_VERSION, CacheHeader, CacheMissReason, CacheReadOutcome,
-    CachedCatalog, SourceStamp, load_catalog_validated, write_catalog_atomic,
+    CachedCatalog, SourceStamp, load_catalog_validated, with_validated_archive,
+    write_catalog_atomic,
 };
 pub use dnf::{
     DnfBackend, DnfBackendConfig, DnfFlavor, DnfProgressExtractor, default_dnf_source_stamps,

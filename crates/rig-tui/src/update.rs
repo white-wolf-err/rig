@@ -11,7 +11,7 @@ use tui_input::InputRequest;
 
 use crate::keymap::{Action, lookup_action};
 use crate::progress_view::exec_term_inner_size;
-use crate::search::filter_indices;
+use crate::search::filter_indices_with_remove;
 use crate::state::{
     AppState, ConfirmModalState, ExecCompletion, ExecModalState, FocusPane, ModalState,
     PasswordModalState,
@@ -24,7 +24,12 @@ pub enum Msg {
     Resize(u16, u16),
     SwitchTab(Tab),
     CatalogLoading,
+    SyncStarted(u64),
     CatalogLoaded(Box<Arc<Catalog>>),
+    CatalogLoadedGen {
+        generation: u64,
+        catalog: Box<Arc<Catalog>>,
+    },
     UpdatesRefreshed(BTreeMap<String, String>),
     BackendsUpdated(String),
     SearchResults {
@@ -122,7 +127,34 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.catalog_loading = true;
             state.dirty = true;
         }
+        Msg::SyncStarted(generation) => {
+            if generation >= state.sync_generation {
+                state.sync_generation = generation;
+                state.catalog_loading = true;
+                state.dirty = true;
+            }
+        }
         Msg::CatalogLoaded(catalog) => {
+            state.catalog_loading = false;
+            if state.status_notice.as_deref() == Some("Refreshing package catalog...") {
+                state.status_notice = None;
+            }
+            state.repo_counts = catalog.repo_counts.clone();
+            state.catalog = *catalog;
+            state.detail_cache.clear();
+            state.detail_loading = None;
+            refresh_filtered_view(state, &mut effects);
+            state.dirty = true;
+        }
+        Msg::CatalogLoadedGen {
+            generation,
+            catalog,
+        } => {
+            // Ignore stale sync payloads arriving out of order (`RT-23`).
+            if generation < state.sync_generation {
+                return effects;
+            }
+            state.sync_generation = generation;
             state.catalog_loading = false;
             if state.status_notice.as_deref() == Some("Refreshing package catalog...") {
                 state.status_notice = None;
@@ -336,7 +368,12 @@ fn switch_tab(state: &mut AppState, tab: Tab, effects: &mut Vec<Effect>) {
 fn refresh_filtered_view(state: &mut AppState, effects: &mut Vec<Effect>) {
     state.search_generation = state.search_generation.saturating_add(1);
     if state.parsed_query.free_text.is_empty() {
-        state.filtered = filter_indices(&state.catalog, state.active_tab, &state.parsed_query);
+        state.filtered = filter_indices_with_remove(
+            &state.catalog,
+            state.active_tab,
+            state.remove_filter,
+            &state.parsed_query,
+        );
         state.match_highlights.clear();
         state.search_running = false;
         clamp_selection_and_inspect(state, effects);
@@ -516,6 +553,12 @@ fn handle_exec_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<
             exec.term_expanded = !exec.term_expanded;
             state.dirty = true;
         }
+        (KeyCode::Char('l'), KeyModifiers::NONE) if !exec.running => {
+            exec.term_expanded = true;
+            exec.scroll_offset = 0;
+            state.dirty = true;
+            effects.push(Effect::TermScroll(0));
+        }
         (KeyCode::Char('i'), KeyModifiers::NONE) if exec.running => {
             exec.interactive = true;
             exec.term_expanded = true;
@@ -665,6 +708,15 @@ fn apply_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>)
             state.dirty = true;
             effects.push(Effect::RefreshCatalog);
         }
+        Action::CycleRemoveFilter => {
+            if state.active_tab != Tab::Remove {
+                state.active_tab = Tab::Remove;
+            }
+            state.remove_filter = state.remove_filter.next();
+            state.status_notice = Some(format!("Remove filter: {}", state.remove_filter.label()));
+            refresh_filtered_view(state, effects);
+            state.dirty = true;
+        }
         Action::SystemUpgrade => {
             if state.catalog.packages.is_empty() {
                 state.status_notice =
@@ -721,11 +773,24 @@ fn apply_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>)
                         upgrade: false,
                     }
                 }
-                Tab::Updates => TxRequest {
-                    install: Vec::new(),
-                    remove: Vec::new(),
-                    upgrade: true,
-                },
+                Tab::Updates => {
+                    let has_arch_partial = !state.marked.is_empty()
+                        && state
+                            .marked
+                            .iter()
+                            .any(|k| k.backend == rig_core::BackendId::Arch);
+                    if has_arch_partial {
+                        state.status_notice = Some(
+                            "Arch prohibits partial upgrades — planning full system upgrade (-Syu)."
+                                .to_owned(),
+                        );
+                    }
+                    TxRequest {
+                        install: Vec::new(),
+                        remove: Vec::new(),
+                        upgrade: true,
+                    }
+                }
             };
 
             state.planning = true;
@@ -1005,6 +1070,48 @@ mod tests {
             }]
         );
         assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn rt23_stale_sync_generation_is_ignored() {
+        let mut state = test_state();
+        let make_cat = |pkg_name: &str| {
+            Arc::new(Catalog {
+                distro_id: "cachyos".into(),
+                packages: vec![Package {
+                    key: PkgKey::new(BackendId::Arch, "core", PkgScope::System, pkg_name),
+                    version: "1.0.0-1".into(),
+                    installed_version: None,
+                    desc: String::new().into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: false,
+                    explicit: false,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                }],
+                repo_counts: Vec::new(),
+            })
+        };
+
+        update(&mut state, Msg::SyncStarted(1));
+        update(&mut state, Msg::SyncStarted(2));
+        update(
+            &mut state,
+            Msg::CatalogLoadedGen {
+                generation: 2,
+                catalog: Box::new(make_cat("gen2-pkg")),
+            },
+        );
+        update(
+            &mut state,
+            Msg::CatalogLoadedGen {
+                generation: 1,
+                catalog: Box::new(make_cat("stale-gen1-pkg")),
+            },
+        );
+        assert_eq!(state.catalog.packages[0].key.name, "gen2-pkg");
     }
 
     #[test]

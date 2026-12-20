@@ -40,6 +40,7 @@ pub enum Action {
     ToggleMark,
     SystemUpgrade,
     RefreshCatalog,
+    CycleRemoveFilter,
     BackOut,
     Quit,
 }
@@ -136,6 +137,14 @@ pub const KEYBINDINGS: &[KeyBinding] = &[
         description: "Refresh package catalog",
         show_in_footer: false,
         action: Action::RefreshCatalog,
+    },
+    KeyBinding {
+        context: KeyContext::List,
+        keys_label: "f",
+        short_label: "Filter",
+        description: "Cycle Remove tab filter chip",
+        show_in_footer: false,
+        action: Action::CycleRemoveFilter,
     },
     KeyBinding {
         context: KeyContext::Global,
@@ -263,6 +272,7 @@ pub fn lookup_action(in_search: bool, has_modal: bool, key: &KeyEvent) -> Option
         (KeyCode::Enter, KeyModifiers::NONE) => Some(Action::PrimaryAction),
         (KeyCode::Char('u'), KeyModifiers::NONE) => Some(Action::SystemUpgrade),
         (KeyCode::Char('r'), KeyModifiers::NONE) => Some(Action::RefreshCatalog),
+        (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Action::CycleRemoveFilter),
         (KeyCode::Char('q'), KeyModifiers::NONE) => Some(Action::Quit),
         _ => None,
     }

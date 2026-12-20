@@ -52,11 +52,32 @@ pub enum Commands {
     },
     /// Search available and installed packages using nucleo + inline filter DSL
     Search {
+        /// Search AUR on demand (unprivileged, scrubbed env; never preloads 130k entries)
+        #[arg(long)]
+        aur: bool,
         /// Free text and/or filter tokens (repo:, is:, size:)
         #[arg(required = true)]
         query: Vec<String>,
     },
-    /// Show detailed metadata for a package (`pkg` or `repo/pkg`)
+    /// List packages from cache/backend with optional status filters
+    List {
+        /// Only installed packages
+        #[arg(long)]
+        installed: bool,
+        /// Only upgradable packages
+        #[arg(long)]
+        updates: bool,
+        /// Only orphan dependencies
+        #[arg(long)]
+        orphans: bool,
+        /// Only explicitly installed packages
+        #[arg(long)]
+        explicit: bool,
+        /// Only foreign / local packages
+        #[arg(long)]
+        foreign: bool,
+    },
+    /// Show detailed metadata for a package (`pkg`, `repo/pkg`, or `aur/pkg`)
     Info {
         /// Package name or `repo/name`
         package: String,
@@ -69,7 +90,7 @@ pub enum Commands {
         /// Skip non-protected confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Packages (`name` or `repo/name`) to install
+        /// Packages (`name`, `repo/name`, or `aur/name`) to install
         #[arg(required = true)]
         packages: Vec<String>,
     },
@@ -94,6 +115,15 @@ pub enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// Fast cache-only completion candidates (< 50 ms, zero subprocess/network calls)
+    #[command(name = "__complete", hide = true)]
+    Complete {
+        /// Completion context (`install`, `remove`, `info`, `update`)
+        scope: String,
+        /// Optional prefix typed so far
+        #[arg(default_value = "")]
+        prefix: String,
+    },
 }
 
 /// rig v2 — cross-distro package manager TUI
@@ -116,8 +146,8 @@ pub struct Cli {
     #[arg(long)]
     pub theme: Option<String>,
 
-    /// Select a specific backend (`pacman`)
-    #[arg(long)]
+    /// Scope execution strictly to one backend (`pacman`, `aur`, `apt`, `dnf`)
+    #[arg(long, alias = "source")]
     pub backend: Option<String>,
 
     /// Disable spinners and animations

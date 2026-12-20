@@ -215,6 +215,17 @@ pub fn render_exec_modal(
             for tail in done.tail_lines.iter().take(6) {
                 lines.push(Line::from(Span::styled(tail.as_str(), theme.muted_style())));
             }
+            if !done.success
+                && done.tail_lines.iter().any(|l| {
+                    l.contains("unable to lock database") || l.contains("could not lock database")
+                })
+            {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "Next step: check running package managers (ps -C pacman), remove stale db.lck manually, then press r.",
+                    Style::default().fg(theme.warning),
+                )));
+            }
             lines
         } else {
             vec![Line::from(Span::styled(
@@ -231,8 +242,10 @@ pub fn render_exec_modal(
         "Interactive PTY input active · Ctrl+] Leave Interactive  PgUp/PgDn Scroll  Ctrl+C Signal"
     } else if exec.running {
         "t Toggle Terminal  i Interactive Mode  PgUp/PgDn Scroll  c Cancel"
+    } else if exec.completion.as_ref().is_some_and(|c| !c.success) {
+        "r Retry Interactively  l Full Log  t Toggle Terminal  PgUp/PgDn Scroll  Enter/Esc Close"
     } else {
-        "t Toggle Terminal  PgUp/PgDn Scroll  Enter/Esc Close"
+        "l Full Log  t Toggle Terminal  PgUp/PgDn Scroll  Enter/Esc Close"
     };
     Paragraph::new(Line::from(Span::styled(footer_text, theme.muted_style())))
         .render(sections[2], buf);

@@ -27,7 +27,7 @@ use rig_exec::{
 };
 use rig_tui::{
     AppState, Effect, Msg, NucleoSearchEngine, SearchEngine, SearchOutcome, exec_term_inner_size,
-    update, view,
+    matches_remove_filter, update, view,
 };
 use secrecy::SecretString;
 use tokio::signal::unix::{SignalKind, signal};
@@ -96,6 +96,7 @@ impl FrameGate {
 
 pub struct RuntimeContext {
     pub arch: Arc<ArchBackend>,
+    pub aur_label: Option<String>,
     pub cfg: Config,
     pub cache_file: Option<PathBuf>,
     pub distro_id: String,
@@ -104,6 +105,7 @@ pub struct RuntimeContext {
 
 struct LoopServices {
     arch: Arc<ArchBackend>,
+    aur_label: Option<String>,
     cfg: Config,
     cache_file: Option<PathBuf>,
     distro_id: String,
@@ -114,6 +116,7 @@ struct LoopServices {
     last_search_tab: Tab,
     last_search_ast: QueryAst,
     last_indexed_catalog: Option<usize>,
+    next_sync_gen: u64,
     detail_debounce: Option<(PkgKey, Instant)>,
     inspect_cancel: Option<CancellationToken>,
     sync_cancel: Option<CancellationToken>,
@@ -133,10 +136,19 @@ impl LoopServices {
         &mut self,
         state: &AppState,
         generation: u64,
-        _tab: Tab,
+        tab: Tab,
         ast: &QueryAst,
-        outcome: SearchOutcome,
+        mut outcome: SearchOutcome,
     ) {
+        if tab == Tab::Remove {
+            outcome.indices.retain(|&idx| {
+                state
+                    .catalog
+                    .packages
+                    .get(idx)
+                    .is_some_and(|p| matches_remove_filter(state.remove_filter, p))
+            });
+        }
         let vis = visible_slice_around_selection(&outcome.indices, state.selected_idx.unwrap_or(0));
         let highlights = self.search.compute_highlights(&state.catalog, ast, &vis);
         let _ = self.msg_tx.try_send(Msg::SearchResults {
@@ -184,6 +196,7 @@ pub async fn run_event_loop(
 
     let mut services = LoopServices {
         arch: Arc::clone(&ctx.arch),
+        aur_label: ctx.aur_label,
         cfg: ctx.cfg,
         cache_file: ctx.cache_file,
         distro_id: ctx.distro_id,
@@ -194,6 +207,7 @@ pub async fn run_event_loop(
         last_search_tab: state.active_tab,
         last_search_ast: QueryAst::default(),
         last_indexed_catalog: None,
+        next_sync_gen: 0,
         detail_debounce: None,
         inspect_cancel: None,
         sync_cancel: None,
@@ -303,14 +317,14 @@ pub async fn run_event_loop(
                 }
             }
             Some(msg) = msg_rx.recv() => {
-                if let Msg::CatalogLoaded(cat) = &msg {
+                if let Msg::CatalogLoaded(cat) | Msg::CatalogLoadedGen { catalog: cat, .. } = &msg {
                     services.sync_search_catalog(cat);
                 }
                 process_msg(state, msg, &mut services);
                 while !state.should_quit {
                     match msg_rx.try_recv() {
                         Ok(extra) => {
-                            if let Msg::CatalogLoaded(cat) = &extra {
+                            if let Msg::CatalogLoaded(cat) | Msg::CatalogLoadedGen { catalog: cat, .. } = &extra {
                                 services.sync_search_catalog(cat);
                             }
                             process_msg(state, extra, &mut services);
@@ -372,7 +386,10 @@ pub async fn run_event_loop(
 fn spawn_startup_load(services: &mut LoopServices) {
     let cancel = CancellationToken::new();
     services.sync_cancel = Some(cancel.clone());
+    services.next_sync_gen = services.next_sync_gen.saturating_add(1);
+    let sync_gen = services.next_sync_gen;
     let arch = Arc::clone(&services.arch);
+    let aur_label = services.aur_label.clone();
     let cache_file = services.cache_file.clone();
     let distro = services.distro_id.clone();
     let tx = services.msg_tx.clone();
@@ -381,9 +398,11 @@ fn spawn_startup_load(services: &mut LoopServices) {
         let det = arch.detect(&cancel).await;
         if det.available {
             let ver = det.version.unwrap_or_else(|| "available".to_owned());
-            let _ = tx
-                .send(Msg::BackendsUpdated(format!("pacman ({ver})")))
-                .await;
+            let label = match aur_label {
+                Some(aur) => format!("pacman ({ver}) · aur ({aur})"),
+                None => format!("pacman ({ver})"),
+            };
+            let _ = tx.send(Msg::BackendsUpdated(label)).await;
         } else {
             let _ = tx
                 .send(Msg::BackendsUpdated("pacman unavailable".to_owned()))
@@ -391,17 +410,25 @@ fn spawn_startup_load(services: &mut LoopServices) {
             return;
         }
 
+        let _ = tx.send(Msg::SyncStarted(sync_gen)).await;
         if let Some(warm) = try_load_warm_catalog(&arch, cache_file.as_deref()) {
-            let _ = tx.send(Msg::CatalogLoaded(Box::new(Arc::new(warm)))).await;
+            let _ = tx
+                .send(Msg::CatalogLoadedGen {
+                    generation: sync_gen,
+                    catalog: Box::new(Arc::new(warm)),
+                })
+                .await;
             spawn_remote_updates_refresh(arch, tx, cancel);
             return;
         }
 
-        let _ = tx.send(Msg::CatalogLoading).await;
         match sync_and_cache_catalog(&arch, cache_file.as_deref(), &distro, &cancel).await {
             Ok(catalog) => {
                 let _ = tx
-                    .send(Msg::CatalogLoaded(Box::new(Arc::new(catalog))))
+                    .send(Msg::CatalogLoadedGen {
+                        generation: sync_gen,
+                        catalog: Box::new(Arc::new(catalog)),
+                    })
                     .await;
                 spawn_remote_updates_refresh(arch, tx, cancel);
             }
@@ -439,16 +466,22 @@ fn spawn_refresh(services: &mut LoopServices) {
     }
     let cancel = CancellationToken::new();
     services.sync_cancel = Some(cancel.clone());
+    services.next_sync_gen = services.next_sync_gen.saturating_add(1);
+    let sync_gen = services.next_sync_gen;
     let arch = Arc::clone(&services.arch);
     let cache_file = services.cache_file.clone();
     let distro = services.distro_id.clone();
     let tx = services.msg_tx.clone();
 
     tokio::spawn(async move {
+        let _ = tx.send(Msg::SyncStarted(sync_gen)).await;
         match sync_and_cache_catalog(&arch, cache_file.as_deref(), &distro, &cancel).await {
             Ok(catalog) => {
                 let _ = tx
-                    .send(Msg::CatalogLoaded(Box::new(Arc::new(catalog))))
+                    .send(Msg::CatalogLoadedGen {
+                        generation: sync_gen,
+                        catalog: Box::new(Arc::new(catalog)),
+                    })
                     .await;
                 spawn_remote_updates_refresh(arch, tx, cancel);
             }

@@ -259,6 +259,51 @@ pub fn load_catalog_validated(path: &Path, expected_stamps: &[SourceStamp]) -> C
     CacheReadOutcome::Hit(decoded.catalog)
 }
 
+/// Validates header, CRC32, `rkyv::access` (`bytecheck`), and source stamps, then invokes `f`
+/// directly on the zero-copy [`ArchivedCachedCatalog`] without heap-deserializing every package.
+#[must_use]
+pub fn with_validated_archive<R, F>(path: &Path, expected_stamps: &[SourceStamp], f: F) -> Option<R>
+where
+    F: FnOnce(&ArchivedCachedCatalog) -> R,
+{
+    let mut file = File::open(path).ok()?;
+    let mut hdr_buf = [0u8; CACHE_HEADER_LEN];
+    file.read_exact(&mut hdr_buf).ok()?;
+    let hdr = CacheHeader::from_bytes(&hdr_buf);
+    if hdr.magic != CACHE_MAGIC
+        || hdr.schema_version != CACHE_SCHEMA_VERSION
+        || hdr.arch_bits_endian != current_arch_bits_endian()
+        || hdr.flags != 0
+    {
+        return None;
+    }
+    let payload_len = usize::try_from(hdr.payload_len).ok()?;
+    if payload_len == 0 || payload_len > MAX_CACHE_PAYLOAD_BYTES {
+        return None;
+    }
+    let mut aligned = AlignedVec::<16>::with_capacity(payload_len);
+    aligned.resize(payload_len, 0);
+    file.read_exact(&mut aligned).ok()?;
+    if crc32_ieee(&aligned) != hdr.payload_crc32 {
+        return None;
+    }
+    let archived = access::<ArchivedCachedCatalog, RkyvError>(&aligned).ok()?;
+    if archived.stamps.len() != expected_stamps.len() {
+        return None;
+    }
+    for (a, e) in archived.stamps.iter().zip(expected_stamps.iter()) {
+        if a.path.as_str() != e.path.as_str()
+            || a.size_bytes.to_native() != e.size_bytes
+            || a.mtime_secs.to_native() != e.mtime_secs
+            || a.mtime_nanos.to_native() != e.mtime_nanos
+            || a.inode.to_native() != e.inode
+        {
+            return None;
+        }
+    }
+    Some(f(archived))
+}
+
 #[cfg(test)]
 mod tests {
     use rig_core::{BackendId, Package, PkgKey, PkgScope};

@@ -5,6 +5,8 @@ use nucleo::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo::{Config as NucleoConfig, Matcher, Nucleo, Utf32Str};
 use rig_core::{Catalog, FilterTerm, Package, QueryAst, SizeCmp, StatusFilter, Tab};
 
+use crate::state::RemoveFilter;
+
 /// Filtered + ranked package search output containing indices into [`Catalog::packages`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchOutcome {
@@ -96,14 +98,39 @@ pub fn matches_tab_and_filters(tab: Tab, ast: &QueryAst, pkg: &Package) -> bool 
     true
 }
 
+/// Evaluates Remove tab quick filter chip (`All`, `Explicit`, `Orphans`, `Foreign`).
+#[must_use]
+pub fn matches_remove_filter(filter: RemoveFilter, pkg: &Package) -> bool {
+    match filter {
+        RemoveFilter::All => true,
+        RemoveFilter::Explicit => pkg.installed && pkg.explicit,
+        RemoveFilter::Orphans => pkg.orphan,
+        RemoveFilter::Foreign => pkg.foreign,
+    }
+}
+
 /// Fast pure filter pass over `&Catalog` when `ast.free_text` is empty.
 #[must_use]
 pub fn filter_indices(catalog: &Catalog, tab: Tab, ast: &QueryAst) -> Vec<usize> {
+    filter_indices_with_remove(catalog, tab, RemoveFilter::All, ast)
+}
+
+/// Fast pure filter pass honoring the Remove tab quick filter chip (`M6`).
+#[must_use]
+pub fn filter_indices_with_remove(
+    catalog: &Catalog,
+    tab: Tab,
+    remove_filter: RemoveFilter,
+    ast: &QueryAst,
+) -> Vec<usize> {
     catalog
         .packages
         .iter()
         .enumerate()
-        .filter_map(|(idx, pkg)| matches_tab_and_filters(tab, ast, pkg).then_some(idx))
+        .filter_map(|(idx, pkg)| {
+            let rm_ok = tab != Tab::Remove || matches_remove_filter(remove_filter, pkg);
+            (rm_ok && matches_tab_and_filters(tab, ast, pkg)).then_some(idx)
+        })
         .collect()
 }
 

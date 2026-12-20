@@ -286,7 +286,13 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
     }
 
     let inner_w = usize::from(inner.width);
-    let (name_w, ver_w, size_w, repo_w) = column_widths(bp, inner_w);
+    let max_repo_len = state
+        .repo_counts
+        .iter()
+        .map(|r| r.repo.len())
+        .max()
+        .unwrap_or(10);
+    let (name_w, ver_w, size_w, repo_w) = column_widths(bp, inner_w, max_repo_len);
 
     let header_line = match bp {
         LayoutBreakpoint::Wide | LayoutBreakpoint::Medium => Line::from(vec![
@@ -317,6 +323,21 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
         Style::default().fg(t.border),
     ));
 
+    let mut remove_chip_line: Option<Line<'_>> = None;
+    if state.active_tab == Tab::Remove {
+        let mut chip_spans = Vec::new();
+        for filter in crate::state::RemoveFilter::ALL {
+            let active = filter == state.remove_filter;
+            chip_spans.push(Span::styled(
+                format!(" {} ", filter.label()),
+                t.tab_style(active),
+            ));
+            chip_spans.push(Span::styled(" ", t.bg_style()));
+        }
+        chip_spans.push(Span::styled("[f Filter]", t.muted_style()));
+        remove_chip_line = Some(Line::from(chip_spans));
+    }
+
     if state.catalog.packages.is_empty() {
         let empty_hint = if state.catalog_loading {
             "Syncing package catalog in background..."
@@ -327,7 +348,11 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
                 Tab::Updates => "No updates checked yet. Press r to refresh.",
             }
         };
-        let lines = vec![
+        let mut lines = Vec::new();
+        if let Some(chip) = remove_chip_line {
+            lines.push(chip);
+        }
+        lines.extend([
             header_line,
             divider_line,
             Line::raw(""),
@@ -342,7 +367,7 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
                 format!("  Active backends: {}", state.backends_label),
                 t.muted_style(),
             )),
-        ];
+        ]);
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .render(inner, buf);
@@ -355,7 +380,11 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
             Tab::Remove => "No installed packages match current filters.",
             Tab::Updates => "System is up to date (0 pending updates matching filters).",
         };
-        let lines = vec![
+        let mut lines = Vec::new();
+        if let Some(chip) = remove_chip_line {
+            lines.push(chip);
+        }
+        lines.extend([
             header_line,
             divider_line,
             Line::raw(""),
@@ -366,15 +395,19 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
                 ),
                 Span::styled(empty_msg, t.muted_style()),
             ]),
-        ];
+        ]);
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .render(inner, buf);
         return;
     }
 
-    let rows_avail = usize::from(inner.height).saturating_sub(2);
-    let mut lines = Vec::with_capacity(rows_avail + 2);
+    let extra_header = usize::from(remove_chip_line.is_some());
+    let rows_avail = usize::from(inner.height).saturating_sub(2 + extra_header);
+    let mut lines = Vec::with_capacity(rows_avail + 2 + extra_header);
+    if let Some(chip) = remove_chip_line {
+        lines.push(chip);
+    }
     lines.push(header_line);
     lines.push(divider_line);
 
@@ -492,12 +525,16 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
     Paragraph::new(lines).render(inner, buf);
 }
 
-fn column_widths(bp: LayoutBreakpoint, inner_w: usize) -> (usize, usize, usize, usize) {
+fn column_widths(
+    bp: LayoutBreakpoint,
+    inner_w: usize,
+    max_repo_len: usize,
+) -> (usize, usize, usize, usize) {
     match bp {
         LayoutBreakpoint::Wide | LayoutBreakpoint::Medium => {
             let fixed = 3 + 3; // ST + spaces
             let avail = inner_w.saturating_sub(fixed);
-            let repo_w = 13.min(avail / 5).max(6);
+            let repo_w = max_repo_len.clamp(8, 18).min(avail / 3).max(6);
             let size_w = 9.min(avail / 6).max(6);
             let ver_w = 16.min(avail / 3).max(8);
             let name_w = avail.saturating_sub(repo_w + size_w + ver_w).max(10);
@@ -506,7 +543,7 @@ fn column_widths(bp: LayoutBreakpoint, inner_w: usize) -> (usize, usize, usize, 
         LayoutBreakpoint::Narrow => {
             let fixed = 3 + 1;
             let avail = inner_w.saturating_sub(fixed);
-            let repo_w = 12.min(avail / 3).max(6);
+            let repo_w = max_repo_len.clamp(6, 12).min(avail / 3).max(6);
             let name_w = avail.saturating_sub(repo_w).max(10);
             (name_w, 0, 0, repo_w)
         }

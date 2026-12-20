@@ -14,11 +14,12 @@ pub use keymap::{
 };
 pub use progress_view::{exec_term_inner_size, format_subcell_bar};
 pub use search::{
-    NucleoSearchEngine, SearchEngine, SearchOutcome, filter_indices, matches_tab_and_filters,
+    NucleoSearchEngine, SearchEngine, SearchOutcome, filter_indices, filter_indices_with_remove,
+    matches_remove_filter, matches_tab_and_filters,
 };
 pub use state::{
     AppState, ConfirmModalState, ExecCompletion, ExecModalState, FocusPane, ModalState,
-    PasswordModalState,
+    PasswordModalState, RemoveFilter,
 };
 pub use term_pane::TermPaneWidget;
 pub use theme::{

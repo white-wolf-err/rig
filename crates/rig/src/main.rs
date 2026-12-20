@@ -22,7 +22,8 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
 use crate::catalog_service::{
-    CliTxOpts, build_registry, resolve_pkg_keys, run_cli_info, run_cli_search, run_cli_tx,
+    CliListOpts, CliTxOpts, HostBackends, resolve_pkg_keys, run_cli_aur_search, run_cli_complete,
+    run_cli_info, run_cli_list, run_cli_non_arch_tx, run_cli_search, run_cli_tx,
 };
 use crate::cli::{Cli, Commands};
 use crate::config_io::load_config;
@@ -81,22 +82,26 @@ async fn main() -> color_eyre::Result<()> {
         return Ok(());
     }
 
-    let arch = Arc::new(ArchBackend::default());
-    let registry = build_registry(&arch);
+    let distro = detect_distro_id();
+    let app_paths = resolve_app_paths(cli.config, &distro);
+    let cfg_outcome = load_config(app_paths.config_file.as_deref());
+    let mut cfg = cfg_outcome.config;
 
-    if let Some(filter) = &cli.backend
-        && !filter.eq_ignore_ascii_case("pacman")
-        && !filter.eq_ignore_ascii_case("arch")
-    {
-        eprintln!(
-            "Unknown or unavailable backend '{filter}' in this milestone (supported: pacman)"
-        );
-        std::process::exit(1);
-    }
+    let host_backends = HostBackends::probe(
+        Path::new("/etc/os-release"),
+        cfg.general.aur_helper,
+        cli.backend.as_deref(),
+    );
+    let registry = host_backends.to_registry();
 
     if cli.backends {
         let cancel = CancellationToken::new();
-        for b in registry.list() {
+        let list = registry.list();
+        if list.is_empty() {
+            println!("0 backends available for filter {:?}", cli.backend);
+            std::process::exit(1);
+        }
+        for b in list {
             let det = b.detect(&cancel).await;
             let status = if det.available {
                 det.version
@@ -110,13 +115,28 @@ async fn main() -> color_eyre::Result<()> {
         return Ok(());
     }
 
-    let distro = detect_distro_id();
-    let app_paths = resolve_app_paths(cli.config, &distro);
+    // Fast cache-only completion path: zero tracing init, zero subprocesses, zero network (`RT-21`).
+    if let Some(Commands::Complete { scope, prefix }) = cli.command {
+        let arch = host_backends
+            .arch
+            .unwrap_or_else(|| Arc::new(ArchBackend::default()));
+        run_cli_complete(&arch, app_paths.cache_file.as_deref(), &scope, &prefix);
+        return Ok(());
+    }
+
     let log_path = app_paths.state_dir.as_ref().map(|d| d.join("rig.log"));
     let _log_guard = init_file_tracing(log_path.as_deref());
 
-    let cfg_outcome = load_config(app_paths.config_file.as_deref());
-    let mut cfg = cfg_outcome.config;
+    if cli.backend.is_some()
+        && registry.list().is_empty()
+        && !matches!(cli.command, Some(Commands::Exec { .. }))
+    {
+        eprintln!(
+            "error: backend {:?} is not available on this host",
+            cli.backend.as_deref().unwrap_or("")
+        );
+        std::process::exit(1);
+    }
 
     if let Some(color) = cli.color {
         cfg.general.color = color.into();
@@ -141,15 +161,60 @@ async fn main() -> color_eyre::Result<()> {
     let color_depth = detect_color_depth(&color_env);
     let theme = resolve_theme(&cfg.general.theme, color_depth);
 
-    // Handle headless CLI subcommands before taking terminal raw mode or instance lock if read-only.
+    let arch = host_backends
+        .arch
+        .clone()
+        .unwrap_or_else(|| Arc::new(ArchBackend::default()));
+    let aur = host_backends.aur.clone();
+    let aur_label = aur.as_ref().map(|a| a.helper_kind().as_str().to_owned());
+
     match cli.command {
-        Some(Commands::Search { query }) => {
+        Some(Commands::Search {
+            aur: aur_only,
+            query,
+        }) => {
             let joined = query.join(" ");
-            run_cli_search(&arch, app_paths.cache_file.as_deref(), &distro, &joined).await?;
+            if aur_only {
+                let helper = aur
+                    .as_deref()
+                    .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
+                run_cli_aur_search(helper, &joined).await?;
+            } else {
+                run_cli_search(&arch, app_paths.cache_file.as_deref(), &distro, &joined).await?;
+            }
+            return Ok(());
+        }
+        Some(Commands::List {
+            installed,
+            updates,
+            orphans,
+            explicit,
+            foreign,
+        }) => {
+            run_cli_list(
+                &arch,
+                app_paths.cache_file.as_deref(),
+                &distro,
+                CliListOpts {
+                    installed,
+                    updates,
+                    orphans,
+                    explicit,
+                    foreign,
+                },
+            )
+            .await?;
             return Ok(());
         }
         Some(Commands::Info { package }) => {
-            run_cli_info(&arch, app_paths.cache_file.as_deref(), &distro, &package).await?;
+            run_cli_info(
+                &arch,
+                aur.as_deref(),
+                app_paths.cache_file.as_deref(),
+                &distro,
+                &package,
+            )
+            .await?;
             return Ok(());
         }
         Some(Commands::Install {
@@ -164,23 +229,65 @@ async fn main() -> color_eyre::Result<()> {
                 Some(path) => Some(InstanceLock::try_acquire(path)?),
                 None => None,
             };
-            let code = run_cli_tx(
-                &arch,
-                app_paths.cache_file.as_deref(),
-                &distro,
-                &cfg,
-                |cat| TxRequest {
-                    install: resolve_pkg_keys(cat, &packages, false),
+            let opts = CliTxOpts {
+                dry_run,
+                yes,
+                no_color: theme.monochrome,
+            };
+            let code = if host_backends.arch.is_none()
+                && let Some(apt) = &host_backends.apt
+            {
+                let req = TxRequest {
+                    install: packages
+                        .iter()
+                        .map(|n| {
+                            rig_core::PkgKey::new(
+                                rig_core::BackendId::Apt,
+                                "apt",
+                                rig_core::PkgScope::System,
+                                n.as_str(),
+                            )
+                        })
+                        .collect(),
                     remove: Vec::new(),
                     upgrade: false,
-                },
-                CliTxOpts {
-                    dry_run,
-                    yes,
-                    no_color: theme.monochrome,
-                },
-            )
-            .await?;
+                };
+                run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), &cfg, req, opts).await?
+            } else if host_backends.arch.is_none()
+                && let Some(dnf) = &host_backends.dnf
+            {
+                let req = TxRequest {
+                    install: packages
+                        .iter()
+                        .map(|n| {
+                            rig_core::PkgKey::new(
+                                rig_core::BackendId::Dnf,
+                                "dnf",
+                                rig_core::PkgScope::System,
+                                n.as_str(),
+                            )
+                        })
+                        .collect(),
+                    remove: Vec::new(),
+                    upgrade: false,
+                };
+                run_cli_non_arch_tx(dnf.as_ref(), None, &cfg, req, opts).await?
+            } else {
+                run_cli_tx(
+                    &arch,
+                    aur.as_deref(),
+                    app_paths.cache_file.as_deref(),
+                    &distro,
+                    &cfg,
+                    |cat| TxRequest {
+                        install: resolve_pkg_keys(cat, &packages, false),
+                        remove: Vec::new(),
+                        upgrade: false,
+                    },
+                    opts,
+                )
+                .await?
+            };
             std::process::exit(code);
         }
         Some(Commands::Remove {
@@ -195,23 +302,65 @@ async fn main() -> color_eyre::Result<()> {
                 Some(path) => Some(InstanceLock::try_acquire(path)?),
                 None => None,
             };
-            let code = run_cli_tx(
-                &arch,
-                app_paths.cache_file.as_deref(),
-                &distro,
-                &cfg,
-                |cat| TxRequest {
+            let opts = CliTxOpts {
+                dry_run,
+                yes,
+                no_color: theme.monochrome,
+            };
+            let code = if host_backends.arch.is_none()
+                && let Some(apt) = &host_backends.apt
+            {
+                let req = TxRequest {
                     install: Vec::new(),
-                    remove: resolve_pkg_keys(cat, &packages, true),
+                    remove: packages
+                        .iter()
+                        .map(|n| {
+                            rig_core::PkgKey::new(
+                                rig_core::BackendId::Apt,
+                                "apt",
+                                rig_core::PkgScope::System,
+                                n.as_str(),
+                            )
+                        })
+                        .collect(),
                     upgrade: false,
-                },
-                CliTxOpts {
-                    dry_run,
-                    yes,
-                    no_color: theme.monochrome,
-                },
-            )
-            .await?;
+                };
+                run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), &cfg, req, opts).await?
+            } else if host_backends.arch.is_none()
+                && let Some(dnf) = &host_backends.dnf
+            {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: packages
+                        .iter()
+                        .map(|n| {
+                            rig_core::PkgKey::new(
+                                rig_core::BackendId::Dnf,
+                                "dnf",
+                                rig_core::PkgScope::System,
+                                n.as_str(),
+                            )
+                        })
+                        .collect(),
+                    upgrade: false,
+                };
+                run_cli_non_arch_tx(dnf.as_ref(), None, &cfg, req, opts).await?
+            } else {
+                run_cli_tx(
+                    &arch,
+                    aur.as_deref(),
+                    app_paths.cache_file.as_deref(),
+                    &distro,
+                    &cfg,
+                    |cat| TxRequest {
+                        install: Vec::new(),
+                        remove: resolve_pkg_keys(cat, &packages, true),
+                        upgrade: false,
+                    },
+                    opts,
+                )
+                .await?
+            };
             std::process::exit(code);
         }
         Some(Commands::Update { dry_run, yes }) => {
@@ -222,23 +371,45 @@ async fn main() -> color_eyre::Result<()> {
                 Some(path) => Some(InstanceLock::try_acquire(path)?),
                 None => None,
             };
-            let code = run_cli_tx(
-                &arch,
-                app_paths.cache_file.as_deref(),
-                &distro,
-                &cfg,
-                |_| TxRequest {
+            let opts = CliTxOpts {
+                dry_run,
+                yes,
+                no_color: theme.monochrome,
+            };
+            let code = if host_backends.arch.is_none()
+                && let Some(apt) = &host_backends.apt
+            {
+                let req = TxRequest {
                     install: Vec::new(),
                     remove: Vec::new(),
                     upgrade: true,
-                },
-                CliTxOpts {
-                    dry_run,
-                    yes,
-                    no_color: theme.monochrome,
-                },
-            )
-            .await?;
+                };
+                run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), &cfg, req, opts).await?
+            } else if host_backends.arch.is_none()
+                && let Some(dnf) = &host_backends.dnf
+            {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: Vec::new(),
+                    upgrade: true,
+                };
+                run_cli_non_arch_tx(dnf.as_ref(), None, &cfg, req, opts).await?
+            } else {
+                run_cli_tx(
+                    &arch,
+                    aur.as_deref(),
+                    app_paths.cache_file.as_deref(),
+                    &distro,
+                    &cfg,
+                    |_| TxRequest {
+                        install: Vec::new(),
+                        remove: Vec::new(),
+                        upgrade: true,
+                    },
+                    opts,
+                )
+                .await?
+            };
             std::process::exit(code);
         }
         Some(Commands::Exec { interactive, cmd }) => {
@@ -283,6 +454,7 @@ async fn main() -> color_eyre::Result<()> {
                 &mut msg_rx,
                 RuntimeContext {
                     arch,
+                    aur_label,
                     cfg,
                     cache_file: app_paths.cache_file,
                     distro_id: distro,
@@ -296,6 +468,7 @@ async fn main() -> color_eyre::Result<()> {
             .await?;
             return Ok(());
         }
+        Some(Commands::Complete { .. }) => unreachable!("handled above"),
         None => {}
     }
 
@@ -347,6 +520,7 @@ async fn main() -> color_eyre::Result<()> {
         &mut msg_rx,
         RuntimeContext {
             arch,
+            aur_label,
             cfg,
             cache_file: app_paths.cache_file,
             distro_id: distro,

@@ -244,3 +244,81 @@ fn snapshot_populated_catalog_and_protected_confirm_modal() {
         render_to_string(&state, 120, 40)
     );
 }
+
+#[test]
+fn rt30_scroll_column_offsets_stay_stable_and_remove_chips_render() {
+    let mut state = make_state(ThemeId::TokyoNight, ColorDepth::Truecolor);
+    let mut packages = Vec::new();
+    for i in 0..45 {
+        let repo = if i < 20 { "core" } else { "cachyos-extra-v3" };
+        packages.push(Package {
+            key: PkgKey::new(
+                BackendId::Arch,
+                repo,
+                PkgScope::System,
+                format!("pkg-{i:02}"),
+            ),
+            version: format!("1.{i}.0-1").into(),
+            installed_version: Some(format!("1.{i}.0-1").into()),
+            desc: "scroll stability check".into(),
+            installed_size: Some(ByteSize((i as u64 + 1) * 1024 * 1024)),
+            download_size: None,
+            installed: true,
+            explicit: i % 2 == 0,
+            orphan: i % 7 == 0,
+            foreign: i % 11 == 0,
+            has_update: false,
+        });
+    }
+    let mut cat = Catalog {
+        distro_id: "cachyos".into(),
+        packages,
+        repo_counts: Vec::new(),
+    };
+    cat.recompute_repo_counts();
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+
+    let top = render_to_string(&state, 120, 40);
+    let top_ver_col = top
+        .lines()
+        .find(|l| l.contains("ST PACKAGE"))
+        .and_then(|l| l.find("VERSION"))
+        .expect("VERSION header");
+    let top_repo_col = top
+        .lines()
+        .find(|l| l.contains("ST PACKAGE"))
+        .and_then(|l| l.find("REPO"))
+        .expect("REPO header");
+
+    for _ in 0..40 {
+        update(&mut state, Msg::Key(KeyEvent::ch('j')));
+    }
+    let scrolled = render_to_string(&state, 120, 40);
+    let scrolled_ver_col = scrolled
+        .lines()
+        .find(|l| l.contains("ST PACKAGE"))
+        .and_then(|l| l.find("VERSION"))
+        .expect("VERSION header after scroll");
+    let scrolled_repo_col = scrolled
+        .lines()
+        .find(|l| l.contains("ST PACKAGE"))
+        .and_then(|l| l.find("REPO"))
+        .expect("REPO header after scroll");
+    assert_eq!(top_ver_col, scrolled_ver_col);
+    assert_eq!(top_repo_col, scrolled_repo_col);
+
+    // Switch to Remove tab and cycle filter chip via `f`.
+    update(&mut state, Msg::Key(KeyEvent::ch('2')));
+    let remove_all = render_to_string(&state, 120, 40);
+    assert!(remove_all.contains("Explicit"));
+    assert!(remove_all.contains("Orphans"));
+    assert!(remove_all.contains("Foreign"));
+    assert_eq!(state.filtered.len(), 45);
+
+    update(&mut state, Msg::Key(KeyEvent::ch('f'))); // Explicit
+    assert_eq!(state.filtered.len(), 23);
+    update(&mut state, Msg::Key(KeyEvent::ch('f'))); // Orphans
+    assert_eq!(state.filtered.len(), 7);
+    update(&mut state, Msg::Key(KeyEvent::ch('f'))); // Foreign
+    assert_eq!(state.filtered.len(), 5);
+}
