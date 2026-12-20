@@ -594,9 +594,18 @@ impl Backend for ArchBackend {
             protected_names.insert(extra.as_str());
         }
 
+        let kernel_rel = crate::util::running_kernel_release();
         installed
             .iter()
-            .filter(|pkg| pkg.installed && protected_names.contains(pkg.key.name.as_str()))
+            .filter(|pkg| {
+                pkg.installed
+                    && (protected_names.contains(pkg.key.name.as_str())
+                        || crate::util::is_running_kernel_package(
+                            pkg.key.name.as_str(),
+                            pkg.installed_version.as_deref(),
+                            kernel_rel.as_deref(),
+                        ))
+            })
             .map(|pkg| pkg.key.clone())
             .collect()
     }
@@ -1061,7 +1070,8 @@ pub fn parse_pacman_info_detail(stdout: &str) -> PkgDetail {
         }
     }
 
-    detail.maintainer = non_empty_field(&fields, "Packager");
+    detail.maintainer =
+        non_empty_field(&fields, "Packager").or_else(|| non_empty_field(&fields, "Maintainer"));
     detail.license = non_empty_field(&fields, "Licenses");
     detail.url = non_empty_field(&fields, "URL");
     detail.depends = split_pacman_list(fields.get("Depends On"));

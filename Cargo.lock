@@ -1783,6 +1783,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "compact_str",
+ "proptest",
  "rig-core",
  "rig-exec",
  "rkyv",

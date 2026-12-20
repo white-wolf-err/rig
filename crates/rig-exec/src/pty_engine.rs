@@ -255,7 +255,9 @@ impl PtyHandle {
                 .env("COLORTERM", "truecolor");
         }
         for (k, v) in &spec.env {
-            if k == "RIG_SUDO_PASS" {
+            if k == "RIG_SUDO_PASS"
+                || (spec.scrub_askpass_env && (k == "SUDO_ASKPASS" || k == "SSH_ASKPASS"))
+            {
                 continue;
             }
             if spec.scrub_askpass_env && (k == "SUDO_ASKPASS" || k == "SSH_ASKPASS") {
