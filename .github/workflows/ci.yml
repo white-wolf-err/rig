@@ -41,12 +41,24 @@ jobs:
         run: |
           BIN=target/x86_64-unknown-linux-musl/release/rig
           file "$BIN"
-          if ldd "$BIN" 2>&1 | grep -qvE "not a dynamic executable|statically linked"; then
-            echo "Expected static binary, got dynamic linkage" >&2
-            ldd "$BIN"
+          ldd_out="$(ldd "$BIN" 2>&1 || true)"
+          echo "$ldd_out"
+          if ! printf '%s\n' "$ldd_out" | grep -qE "not a dynamic executable|statically linked"; then
+            echo "Expected static binary, got dynamic linkage or empty ldd output" >&2
             exit 1
           fi
           bash scripts/check-no-fake-data.sh "$BIN"
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV 1.88
+        run: cargo check --workspace --all-targets
 
   deny:
     runs-on: ubuntu-latest
@@ -56,3 +68,11 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

@@ -30,11 +30,30 @@ check_hard "todo!() / unimplemented!() in non-test code" 'todo!\(|unimplemented!
 check_hard "randomness in non-test code" '\brand::|thread_rng|fastrand|\brandom\('
 check_hard "rkyv access_unchecked (RT-25 banned)" '^\s*[^/].*access_unchecked'
 
-# Ban setting or exporting RIG_SUDO_PASS (allow explicit env_remove/scrubbing guards).
-sudo_leak=$(grep -n 'RIG_SUDO_PASS' "${FILES[@]}" 2>/dev/null \
-  | grep -vE ':[0-9]+:\s*//' \
-  | grep -v 'env_remove("RIG_SUDO_PASS")' \
-  | grep -v '== "RIG_SUDO_PASS"' || true)
+# Strip trailing // comments and stop at #[cfg(test)] module boundaries so test assertions
+# can verify RIG_SUDO_PASS scrubbing while production code can never set or read it.
+sudo_leak=$(python3 - "${FILES[@]}" <<'PY'
+import sys
+allowed = (
+    'env_remove("RIG_SUDO_PASS")',
+    '== "RIG_SUDO_PASS"',
+    '!= "RIG_SUDO_PASS"',
+    'matches!(k.as_str(), "RIG_SUDO_PASS"',
+)
+bad = []
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            stripped = line.strip()
+            if stripped == "#[cfg(test)]":
+                break
+            code = line.split("//", 1)[0]
+            if "RIG_SUDO_PASS" in code and not any(tok in code for tok in allowed):
+                bad.append(f"{path}:{lineno}:{line.rstrip()}")
+if bad:
+    print("\n".join(bad))
+PY
+)
 if [ -n "$sudo_leak" ]; then
   echo "FAIL [RIG_SUDO_PASS credential env var (F-01 banned)]:" >&2
   echo "$sudo_leak" >&2
@@ -46,23 +65,40 @@ if [ "$fail" -ne 0 ]; then
 fi
 
 echo "[2/3] Checking Cargo manifests for default demo feature..."
-if grep -rnE '^\s*default\s*=.*"demo"' crates/*/Cargo.toml >/dev/null 2>&1; then
-  echo "FAIL: 'demo' must never be in default Cargo features" >&2
+python3 - <<'PY'
+import glob, sys, tomllib
+bad = []
+for path in sorted(glob.glob("crates/*/Cargo.toml")):
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    default = data.get("features", {}).get("default", [])
+    if "demo" in default:
+        bad.append(path)
+if bad:
+    print(f"FAIL: 'demo' must never be in default Cargo features: {bad}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+echo "[3/3] Running tracked heuristic scan-no-fake-data.sh..."
+if [ ! -x "$ROOT/scripts/scan-no-fake-data.sh" ]; then
+  echo "FAIL: scripts/scan-no-fake-data.sh missing or not executable" >&2
   exit 1
 fi
+"$ROOT/scripts/scan-no-fake-data.sh" "$ROOT"
 
-if [ -x ".agents/skills/no-fake-data/scripts/scan.sh" ]; then
-  echo "[3/3] Running heuristic scan.sh..."
-  .agents/skills/no-fake-data/scripts/scan.sh "$ROOT"
-fi
-
-if [ "${1:-}" != "" ] && [ -f "$1" ]; then
+if [ "${1:-}" != "" ]; then
+  if [ ! -f "$1" ]; then
+    echo "FAIL: release binary '$1' not found" >&2
+    exit 1
+  fi
   echo "[bin] Inspecting release binary '$1' for DEMO DATA markers..."
-  if command -v strings >/dev/null 2>&1; then
-    if strings "$1" | grep -F "DEMO DATA" >/dev/null 2>&1; then
-      echo "FAIL: release binary contains 'DEMO DATA' marker" >&2
-      exit 1
-    fi
+  if ! command -v strings >/dev/null 2>&1; then
+    echo "FAIL: 'strings' binary not found; cannot verify release purity" >&2
+    exit 1
+  fi
+  if strings "$1" | grep -F "DEMO DATA" >/dev/null 2>&1; then
+    echo "FAIL: release binary contains 'DEMO DATA' marker" >&2
+    exit 1
   fi
 fi
 

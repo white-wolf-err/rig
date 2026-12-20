@@ -48,20 +48,23 @@ rig (binary composition root: clap CLI, tokio runtime, 60fps loop, DEC ?2026, tr
 ## Commands & Quality Gates
 
 ```bash
-# Format, lint, test
+# Format, lint, test, bench
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo bench -p rig-exec --bench vt_replay -- --noplot
+cargo bench -p rig-backends --bench cache_load -- --noplot
+cargo bench -p rig-tui --bench search_100k -- --noplot
 
 # Static musl build (requires x86_64-unknown-linux-musl target)
 cargo build --release --target x86_64-unknown-linux-musl
 
-# Honesty scan & release binary check
-./scripts/check-no-fake-data.sh
-.agents/skills/no-fake-data/scripts/scan.sh
+# Honesty scan & release binary check (tracked scan-no-fake-data.sh + tomllib + strings)
+./scripts/check-no-fake-data.sh target/x86_64-unknown-linux-musl/release/rig
 
-# Dependency & advisory gate (requires cargo-deny)
+# Dependency & advisory gate (requires cargo-deny & cargo-audit)
 cargo deny check
+cargo audit
 ```
 
 ## Milestone Status
@@ -73,4 +76,10 @@ cargo deny check
 - **M3 (AUR backend — read-only verified; live AUR install pending):** `AurBackend` (`paru`/`yay`, lazy `-Qm`, on-demand `-Ssa`, `-Sia` detail, `needs_root: false`, askpass/secret env scrubbed, mixed native-before-AUR ordering). Verified read-only on CachyOS (`paru v2.2.1`; `yay v13.1.0` exit-code quirk handled).
 - **M4 (`apt` backend — Debian 13 & Ubuntu 26.04 podman matrix + non-root `sudo` FIFO verified):** `AptBackend` (`dpkg-query`/`apt-cache`/`apt-mark`/`apt-get -s`, `APT::Status-Fd=3` via `0700`/`0600` FIFO, monotonic `AptStatusFdExtractor`, `fcntl(F_GETLK)` locks, protected-package `CONFIRM` guard, CLI dispatch). Fixed `[arch]` upgrade-detection bug; real PTY + `.statusfd` fixtures under `tests/fixtures/apt/`.
 - **M5 (`dnf` backend — Fedora 45 `dnf5` podman matrix verified; `dnf4` unverified):** `DnfBackend` (`dnf5`/`dnf4` detection, `rpm -qa`, `dnf repoquery`, `dnf check-update`, native `--assumeno` solver plan with conflict extraction from stdout/stderr, honest indeterminate `DnfProgressExtractor`, `fcntl(F_GETLK)` locks, protected-package `CONFIRM` guard, CLI dispatch). Real PTY fixtures under `tests/fixtures/dnf5/`.
-- **M6 (Polish, multi-backend CLI, security gates, & docs — complete):** Remove tab filter chips (`f`), dynamic `repo_w` column width, sync-generation staleness drop (`RT-23`), Arch partial-upgrade warning notice, lockfile failure hint, `HostBackends` strict `--backend`/`--source` scoping (`RT-20`), `list`, `search --aur`, zero-copy `rkyv` `__complete` (`RT-21`), symmetric `apt`/`dnf` CLI `install`/`remove`/`update` + protected `CONFIRM` guard, race-free `O_RDONLY | O_NONBLOCK` FIFO reader, `StreamLineEmitter` redraw dedup, `DirectRoot`/`DEBIAN_FRONTEND=noninteractive` env passthrough, `cargo deny check` + `cargo audit` passing, `docs/verification/SUDO-LOG.md` & `sudo-history.jsonl`, `README.md`, and `AGENTS.md`.
+- **M6 (Polish, multi-backend CLI, security gates, & docs — complete):** Remove tab filter chips (`f`), horizontal `Filter [h/l]` chips, dynamic `repo_w` column width, sync-generation staleness drop (`RT-23`), Arch partial-upgrade warning notice, lockfile failure hint, `HostBackends` strict `--backend`/`--source` scoping (`RT-20`), `list`, `search --aur`, zero-copy `rkyv` `__complete` (`RT-21`), symmetric `apt`/`dnf` CLI `install`/`remove`/`update` + protected `CONFIRM` guard, race-free `O_RDONLY | O_NONBLOCK` FIFO reader, `StreamLineEmitter` redraw dedup, `DirectRoot`/`DEBIAN_FRONTEND=noninteractive` env passthrough, `cargo deny check` + `cargo audit` passing, `docs/verification/SUDO-LOG.md` & `sudo-history.jsonl`, `README.md`, and `AGENTS.md`.
+- **M6.1 (Hardening, full config/runtime wiring, benches, & final 4-distro matrix — complete):**
+  - `rig-core` / `rig-exec`: SI compact byte formatting (`RT-28`) + exact decimal parsing; `reconcile_installed` clearing `foreign`/`has_update`; consistent `size:` operator semantics & stronger `proptest`s; monotonic `ProgressState` + interleaved `proptest` (`RT-07`); `LockStatus::Unknown` honest reporting, exact `comm`/fd lock matching (`F-23`), pure-Rust `fcntl_lock` test, `O_NOFOLLOW` lock/askpass/transcript hardening (`0600`); PTY exit-gated signaling, `Drop` `SIGKILL` grace, `COLUMNS`/`LINES` filtering inside `spec.env`, `max(exited_at, last_bytes_at)` silence timer; `DirectRoot` env passthrough, timed credential probes, `poll()` askpass server (`break` inside UID match) + `Zeroizing` bounded `SO_PEERCRED` client (`RT-17`/`RT-18`); `O(1)` `total_rows_fast` + bounded `line_at` tail.
+  - `rig-backends`: `derive_applied_changes` (`F-03`/`RT-26`), `build_tx_commands` split (never drops `to_remove`), `O(1)` Arch reconcile, `expac` cancel propagation, `PacmanProgressExtractor` single+multi-pkg/hooks tracking, `AurBackend` `-Qm`/`-Qe` dedup + `-Qi` fallback, `AptBackend` positional `$1` `[ -p "$1" ] || exit 1` FIFO + canonical `"apt"` repo + `pmconffile:` warning + `Provides`/`Replaces` + error propagation, `DnfBackend` `Dnf4`/`Dnf5` branching + header-aware `parse_dnf_info` + exit 100, `NamedTempFile` + parent dir `sync_all` + zero double-buffer `AlignedVec` cache.
+  - `rig-tui`: `DetailOverlay` Wide guard + overlay scrolling, `PasswordBuffer` (`Zeroizing<String>`, redacted `Debug`), `[keys]` `Keymap` overrides, `[search]` `smart_case`/`normalize_latin`, pure `ThemeOverride`/`resolve_custom_theme`, `AppState::apply_config`, Brief §7.4 Progress (phase stepper, pkg/byte bars, real `speed_history` sparkline) & Summary (counts/sizes/failed pkgs, conditional `r`, `l` full-log toggle, double-confirm `c`), mouse wheel/click routing, `SearchEngine` chip filtering, canonical `PkgKey` `UpdatesRefreshed`, cached `queue_size_cache`, CJK-safe search horizontal scroll, 43 tests + 12 snapshot tests (`ThemeId::Terminal` default preserved).
+  - `rig`: Multi-backend TUI/CLI/cache/completion across Arch/APT/DNF, `AppliedChange` reconciliation, live `APT::Status-Fd=3` progress in CLI & TUI, stdin forwarding, `AskpassMode::Pty`/`Socket` honoring, custom theme TOML loader + atomic `SaveTheme`, `SIGTERM`/`SIGHUP` bounded cancel, `LockDecision::Warn` on unprivileged `EACCES`, separated `pm_interactive` vs `pty_interactive` (fixing `apt-get remove --yes` stall under `AskpassMode::Pty`), tracked `scripts/scan-no-fake-data.sh`, hardened `check-no-fake-data.sh` & `.github/workflows/ci.yml` (`msrv` `1.88`, `cargo-audit`, positive `ldd`), and 3 `criterion` benchmarks. Verified `139` workspace tests + 13-step 4-distro (`archlinux:latest`, `debian:stable`, `ubuntu:latest`, `fedora:latest`) + `debian-nonroot-sudo` `podman` matrix (`OVERALL_MATRIX_EXIT=0`).
+  - **Still `UNVERIFIED` (honestly documented):** `dnf4` runtime/fixtures (Fedora 45 ships `dnf5`), live AUR install (`paru`/`yay` mutation avoided on host), and `pmconffile:` live APT capture.

@@ -34,21 +34,25 @@ Defined in a single source of truth ([keymap.rs](crates/rig-tui/src/keymap.rs));
 | `j` / `↓`, `k` / `↑` | Move selection down / up |
 | `Ctrl+d` / `PgDn`, `Ctrl+u` / `PgUp` | Half-page down / up |
 | `g` / `Home`, `G` / `End` | Jump to top / bottom |
+| `h` / `←`, `l` / `→` | Cycle horizontal quick-filter chip (`Filter [h/l]`) |
+| `J` / `K` | Scroll detail pane down / up |
 | `Space` | Mark or unmark package in queue |
 | `Enter` | Plan & execute marked or selected package(s) |
 | `u` | Plan full system upgrade (`-Syu` on Arch) |
 | `r` | Refresh package catalog |
-| `f` | Cycle Remove tab filter chip (`All`, `Explicit`, `Orphans`, `Foreign`) |
+| `f` | Cycle visible Remove tab filter chip (`All`, `Explicit`, `Orphans`, `Foreign`) |
 | `/` | Focus search bar (inline DSL: `repo:`, `is:`, `size:`) |
 | `Tab` / `Shift+Tab` / `1-3` | Switch between `Install`, `Remove`, and `Updates` tabs |
-| `d` | Toggle detail pane / overlay |
-| `t` | Cycle color theme |
+| `d` | Toggle detail overlay on medium/narrow viewports |
+| `t` | Cycle color theme (persists atomically to `config.toml`) |
 | `m` | Toggle reduced motion |
 | `?` | Toggle help overlay |
 | `Esc` | Close modal / leave search (never quits) |
 | `q` / `Ctrl+c` | Quit from top level |
 
-Inside finished execution modals, `l` toggles the full log and `r` retries interactively where offered.
+Mouse clicks select tabs, filter chips, search focus, and package rows; scroll wheel routes cleanly to the active modal (`Exec`, `DetailOverlay`), detail pane, or package list.
+
+Inside active execution modals, `c` uses a double-confirm cancel (`y`/`c` again to stop). Inside finished execution modals, `l` toggles full-log scrollback view and `r` retries interactively when an origin plan is present.
 
 ## CLI Usage
 
@@ -73,9 +77,11 @@ Global flags: `--color <auto|always|never>`, `--icons <auto|ascii|unicode|nerd>`
 
 `$XDG_CONFIG_HOME/rig/config.toml`:
 
-- `[general]`: `theme` (`tokyo-night` default, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `rose-pine`, `kanagawa-wave`, `terminal`), `color`, `icons`, `reduced_motion`, `privilege_escalator` (`auto|sudo|doas`), `sudo_askpass_mode` (`pty|socket`), `aur_helper` (`auto|paru|yay|none`), `remove_flags`, `default_exec_mode`, `scrollback_rows` (clamped `1000..=50000`), `show_terminal_pane`.
+- `[general]`: `theme` (`terminal` default, `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `rose-pine`, `kanagawa-wave`, or custom `<id>` from `~/.config/rig/themes/<id>.toml`), `color`, `icons`, `reduced_motion`, `privilege_escalator` (`auto|sudo|doas`), `sudo_askpass_mode` (`pty|socket`), `aur_helper` (`auto|paru|yay|none`), `remove_flags`, `default_exec_mode`, `scrollback_rows` (clamped `1000..=50000`), `show_terminal_pane`.
 - `[search]`: `smart_case`, `normalize_latin`.
-- `[keys]`: optional override map.
+- `[keys]`: optional override map (disables old defaults on rebind; warns on invalid or conflicting bindings).
+
+Custom theme TOMLs under `$XDG_CONFIG_HOME/rig/themes/*.toml` inherit from an optional `base` built-in palette and validate `#RRGGBB` hex values on load (falling back with a warning notice on errors).
 
 Respects `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `NO_MOTION`, `REDUCED_MOTION`, and `TERM=dumb`.
 
@@ -85,6 +91,14 @@ Respects `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `NO_MOTION`, `REDUCED_MOTION`
 - **Privilege isolation:** No plaintext password env vars (`RIG_SUDO_PASS`) or argv secrets. `sudo -A` uses a private Unix socket (`SecretString`), and `SUDO_ASKPASS`/`SSH_ASKPASS` are scrubbed from AUR helpers and `PKGBUILD` environments. `doas` falls back to interactive PTY prompting.
 - **Package safety:** No partial upgrades (`pacman -Sy <pkg>`). Always previews a dry-run plan before mutations. Removing protected packages or the running kernel requires typing exact `CONFIRM`. Lockfiles are inspected via `/proc` or `fcntl(F_GETLK)` and never auto-deleted.
 
+## Measured Performance (`--release` / `criterion`)
+
+- **PTY + `avt` paced redraw overhead (`overhead.rs`, median of 3):** `2.03%` (`direct_devnull = 1012.94 ms`, `pty_avt = 1033.50 ms`, gate `<= 5%`).
+- **Live PTY + `avt` high-volume redraw throughput:** `98.47 MiB/s` (`overhead.rs`).
+- **`criterion` `vt_replay`:** `high_volume_cr_redraw` `483.7 MiB/s` (`88.3 µs`); `pacman_info_bash_fixture` `74.1 MiB/s` (`21.9 µs`, includes fresh `AvtEmulator::new` + `snapshot(0)`).
+- **`criterion` `rkyv_cache_100k`:** `load_catalog_validated` `38.3 ms`, `with_validated_archive_zerocopy` `32.7 ms` (`< 50 ms` target).
+- **`nucleo` 100k search (`rig-tui`):** `0.01 ms` cold query + viewport highlights (`< 16 ms` target). `criterion` repeated identical-query cache hit: `43.5 ns`.
+
 ## Build & Quality Gates
 
 ```bash
@@ -93,9 +107,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test --release -p rig-exec --test overhead -- --nocapture
 cargo test --release -p rig-tui nucleo_100k -- --nocapture
+cargo bench -p rig-exec --bench vt_replay -- --noplot
+cargo bench -p rig-backends --bench cache_load -- --noplot
+cargo bench -p rig-tui --bench search_100k -- --noplot
 cargo build --release --target x86_64-unknown-linux-musl
 ./scripts/check-no-fake-data.sh target/x86_64-unknown-linux-musl/release/rig
-cargo deny check   # requires cargo-deny
+cargo deny check
+cargo audit
 ```
 
 ## Licensing & Attribution
