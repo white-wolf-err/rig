@@ -28,15 +28,18 @@ One keyboard-first interface across Arch, AUR, Debian/Ubuntu, Fedora/Rocky, Alpi
 
 Requires Rust `1.88+`.
 
-### Build a static binary (recommended)
+### Using the scripts (recommended)
+
+`build.sh` only builds (defaults to a static `musl` binary for your architecture). `install.sh` calls `build.sh` and installs to `~/.local/bin/rig` with no `sudo` required.
 
 ```bash
 git clone https://github.com/white-wolf-err/rig.git
 cd rig
-rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl
-install -m 0755 target/x86_64-unknown-linux-musl/release/rig ~/.local/bin/rig
+./build.sh                       # Build only (static musl release binary)
+./install.sh                     # Build via ./build.sh and install to ~/.local/bin/rig
 ```
+
+Useful flags: `./build.sh --host` (dynamic native build), `./install.sh --completions` (also install zsh/bash/fish completions), `./install.sh --prefix /usr/local` (or `PREFIX`/`DESTDIR` for packaging), `./install.sh --skip-build` (install what `./build.sh` already built).
 
 ### Or install with Cargo
 
