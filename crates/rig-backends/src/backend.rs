@@ -93,12 +93,38 @@ pub struct CommandSpec {
 pub enum BackendError {
     #[error("operation cancelled")]
     Cancelled,
+    #[error("package database is locked")]
+    Locked(LockStatus),
+    #[error("package not found: {}", targets.join(", "))]
+    NotFound { targets: Vec<String> },
+    #[error("dependency conflict: {}", details.join("; "))]
+    Conflict { details: Vec<String> },
+    #[error("authentication failed: {0}")]
+    AuthFailed(String),
+    #[error("network error: {0}")]
+    Network(String),
     #[error("backend command failed: {0}")]
     Command(String),
     #[error("cache error: {0}")]
     Cache(String),
     #[error("backend not implemented in this milestone: {0}")]
     NotImplemented(&'static str),
+}
+
+impl BackendError {
+    /// Stable CLI exit code mapping (`C-06`).
+    #[must_use]
+    pub const fn exit_code(&self) -> i32 {
+        match self {
+            Self::Cancelled => 130,
+            Self::Locked(_) => 11,
+            Self::NotFound { .. } => 12,
+            Self::Conflict { .. } => 13,
+            Self::AuthFailed(_) => 14,
+            Self::Network(_) => 15,
+            Self::Command(_) | Self::Cache(_) | Self::NotImplemented(_) => 1,
+        }
+    }
 }
 
 /// Honest progress observation trait implemented per backend in M1-M5.

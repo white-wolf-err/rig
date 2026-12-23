@@ -50,8 +50,8 @@ impl AptBackendConfig {
 
 /// Debian/Ubuntu `apt` + `dpkg` backend with `APT::Status-Fd` progress extraction (`M4`).
 ///
-/// Verified against Debian 13 (`apt 3.0.4`) and Ubuntu 26.04 rootless `podman` matrices
-/// (`tests/fixtures/apt/`). `pmconffile:` handling remains marked UNVERIFIED pending capture.
+/// Verified against Debian 13 (`apt 3.0.4`, incl. live `pmconffile:` capture) and Ubuntu 26.04
+/// rootless `podman` matrices (`tests/fixtures/apt/`).
 #[derive(Debug, Clone)]
 pub struct AptBackend {
     cfg: AptBackendConfig,
@@ -201,7 +201,7 @@ impl Backend for AptBackend {
         let upgrades: BTreeSet<String> = parse_apt_simulate_plan(&upg_res?.stdout)
             .to_upgrade
             .into_iter()
-            .map(|k| k.name.to_string())
+            .map(|k| normalize_apt_pkg_name(k.name.as_str()).to_owned())
             .collect();
 
         let mut packages = parse_apt_cache_dumpavail(&dump_res?.stdout);
@@ -250,7 +250,7 @@ impl Backend for AptBackend {
         key: &PkgKey,
         cancel: &CancellationToken,
     ) -> Result<PkgDetail, BackendError> {
-        let args = vec!["show".to_owned(), key.name.to_string()];
+        let args = vec!["show".to_owned(), "--".to_owned(), key.name.to_string()];
         let out = run_capture(&self.cfg.apt_cache_bin, &args, &[0], cancel).await?;
         Ok(parse_deb822_detail(&out.stdout))
     }
@@ -277,11 +277,13 @@ impl Backend for AptBackend {
             args.push("upgrade".to_owned());
         } else if !req.install.is_empty() {
             args.push("install".to_owned());
+            args.push("--".to_owned());
             for key in &req.install {
                 args.push(key.name.to_string());
             }
         } else if !req.remove.is_empty() {
             args.push("remove".to_owned());
+            args.push("--".to_owned());
             for key in &req.remove {
                 args.push(key.name.to_string());
             }
@@ -293,9 +295,7 @@ impl Backend for AptBackend {
         let mut plan = parse_apt_simulate_plan(&out.stdout);
         plan.explicit_targets.extend(req.install.iter().cloned());
         if out.exit_code != 0 {
-            for line in out.stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                plan.conflicts.push(line.to_owned());
-            }
+            collect_apt_conflicts(&out.stdout, &out.stderr, out.exit_code, &mut plan.conflicts);
         }
         Ok(plan)
     }
@@ -320,11 +320,13 @@ impl Backend for AptBackend {
             args.push("upgrade".to_owned());
         } else if !targets.is_empty() {
             args.push("install".to_owned());
+            args.push("--".to_owned());
             for key in targets {
                 args.push(key.name.to_string());
             }
         } else if !plan.to_remove.is_empty() {
             args.push("remove".to_owned());
+            args.push("--".to_owned());
             for key in &plan.to_remove {
                 args.push(key.name.to_string());
             }
@@ -391,7 +393,7 @@ impl Backend for AptBackend {
 }
 
 /// Structured `APT::Status-Fd` parser preventing `unpacking`+`configuring` double-counting
-/// (`F-02` / `RT-07`, `docs/phase-r/research-arch-pty.md` §4.1).
+/// (`F-02` / `RT-07`, `docs/DESIGN.md`).
 #[derive(Debug, Default)]
 pub struct AptStatusFdExtractor {
     max_dl_bp: u64,
@@ -399,6 +401,7 @@ pub struct AptStatusFdExtractor {
     dl_items_done: Option<u64>,
     last_dl_msg: Option<CompactString>,
     last_warning: Option<CompactString>,
+    pending_warning: Option<CompactString>,
 }
 
 impl AptStatusFdExtractor {
@@ -415,6 +418,12 @@ impl AptStatusFdExtractor {
     #[must_use]
     pub fn last_warning(&self) -> Option<&str> {
         self.last_warning.as_deref()
+    }
+
+    /// Drains the most recently recorded `pmerror:` / `pmconffile:` warning without clearing
+    /// [`Self::last_warning`].
+    pub fn take_warning(&mut self) -> Option<String> {
+        self.pending_warning.take().map(|s| s.to_string())
     }
 
     /// Parses one colon-delimited line from `APT::Status-Fd`.
@@ -535,18 +544,22 @@ impl AptStatusFdExtractor {
                     }
                 }
                 if let Some(msg) = err_msg {
-                    self.last_warning = Some(CompactString::new(msg));
+                    let msg = CompactString::new(msg);
+                    self.last_warning = Some(msg.clone());
+                    self.pending_warning = Some(msg);
                 }
             }
             "pmconffile" => {
-                // UNVERIFIED: no real `pmconffile:` capture exists yet; format per APT `doc/progress-reporting.md`.
+                // Verified on Debian 13 (`apt 3.0.4`):
+                // `pmconffile:/etc/rigtest.conf:40.0000:'/etc/rigtest.conf' '/etc/rigtest.conf.dpkg-new' 1 1`
                 let conffile = parts.next().map(str::trim).unwrap_or("");
                 let msg = if conffile.is_empty() {
                     CompactString::const_new("conffile prompt received")
                 } else {
                     CompactString::new(format!("conffile prompt for {conffile}"))
                 };
-                self.last_warning = Some(msg);
+                self.last_warning = Some(msg.clone());
+                self.pending_warning = Some(msg);
                 state.last_observation = Some(observed_at);
             }
             _ => {}
@@ -694,6 +707,46 @@ fn split_deb_dep_list(val: Option<&String>) -> Vec<CompactString> {
         .collect()
 }
 
+fn normalize_apt_pkg_name(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name)
+}
+
+fn collect_apt_conflicts(stdout: &str, stderr: &str, exit_code: i32, conflicts: &mut Vec<String>) {
+    let mut in_unmet = false;
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            in_unmet = false;
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let is_diag = lower.contains("unmet dependencies")
+            || lower.contains("broken packages")
+            || lower.contains("unable to locate package")
+            || lower.contains("unable to correct problems")
+            || lower.contains("has no installation candidate")
+            || lower.contains("conflicting")
+            || lower.starts_with("e:");
+        if lower.contains("unmet dependencies") {
+            in_unmet = true;
+        } else if lower.starts_with("e:") {
+            in_unmet = false;
+        }
+        if (in_unmet || is_diag) && !conflicts.iter().any(|c| c == line) {
+            conflicts.push(line.to_owned());
+        }
+    }
+    for raw in stderr.lines() {
+        let line = raw.trim();
+        if !line.is_empty() && !conflicts.iter().any(|c| c == line) {
+            conflicts.push(line.to_owned());
+        }
+    }
+    if conflicts.is_empty() {
+        conflicts.push(format!("apt-get -s exited with {exit_code}"));
+    }
+}
+
 /// Parses `apt-get -s` simulation lines (`Inst`, `Remv`, `Need to get ...`).
 #[must_use]
 pub fn parse_apt_simulate_plan(stdout: &str) -> TxPlan {
@@ -748,20 +801,63 @@ pub fn dedup_apt_sources(lines: &[&str]) -> Vec<String> {
     out
 }
 
+/// Extracts an Ubuntu phased-update percentage from `apt policy <pkg>` output (`B-06`),
+/// e.g. `500 ... (phased 40%)` -> `Some(40)`.
+#[must_use]
+pub fn parse_apt_phased_percent(policy_output: &str) -> Option<u8> {
+    let marker = "(phased ";
+    let idx = policy_output.find(marker)?;
+    let rest = &policy_output[idx + marker.len()..];
+    let pct_str = rest.split('%').next()?.trim();
+    pct_str.parse::<u8>().ok().filter(|&p| p <= 100)
+}
+
+/// Returns `true` when Debian/Ubuntu flags `/var/run/reboot-required` (`B-06`).
+#[must_use]
+pub fn apt_reboot_required() -> bool {
+    Path::new("/var/run/reboot-required").exists()
+}
+
 #[must_use]
 pub fn default_apt_source_stamps(status_file: &Path, lists_dir: &Path) -> Vec<SourceStamp> {
     let mut stamps = Vec::new();
     if let Some(s) = stat_source_stamp(status_file) {
         stamps.push(s);
     }
+    for extra in ["/var/lib/apt/extended_states", "/etc/apt/sources.list"] {
+        if let Some(s) = stat_source_stamp(Path::new(extra)) {
+            stamps.push(s);
+        }
+    }
+    for (dir_path, exts) in [
+        ("/etc/apt/sources.list.d", &["list", "sources"][..]),
+        ("/etc/apt/preferences.d", &[][..]),
+    ] {
+        if let Ok(entries) = fs::read_dir(dir_path) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let include = exts.is_empty()
+                    || path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| exts.contains(&e));
+                if include && let Some(s) = stat_source_stamp(&path) {
+                    stamps.push(s);
+                }
+            }
+        }
+    }
     if let Ok(entries) = fs::read_dir(lists_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with("Packages"))
-                && let Some(s) = stat_source_stamp(&path)
+            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.ends_with("Packages")
+                    || n.ends_with("Packages.lz4")
+                    || n.ends_with("Packages.gz")
+                    || n.ends_with("Packages.xz")
+                    || n.ends_with("InRelease")
+                    || n.ends_with("Release")
+            }) && let Some(s) = stat_source_stamp(&path)
             {
                 stamps.push(s);
             }
@@ -786,6 +882,28 @@ mod tests {
         ];
         let deduped = dedup_apt_sources(&lines);
         assert_eq!(deduped.len(), 2);
+
+        assert_eq!(
+            parse_apt_phased_percent(
+                "  500 http://archive.ubuntu.com/ubuntu noble/main (phased 40%)"
+            ),
+            Some(40)
+        );
+        assert_eq!(
+            parse_apt_phased_percent("  500 http://deb.debian.org/debian stable/main"),
+            None
+        );
+
+        let mut ext = AptStatusFdExtractor::default();
+        let mut st = ProgressState::new(Some(1));
+        ext.observe_status_line(
+            "pmconffile:/etc/rigtest.conf:40.0000:'/etc/rigtest.conf' '/etc/rigtest.conf.dpkg-new' 1 1 ",
+            &mut st,
+        );
+        assert_eq!(
+            ext.take_warning().as_deref(),
+            Some("conffile prompt for /etc/rigtest.conf")
+        );
 
         let backend = AptBackend::new(AptBackendConfig {
             apt_get_bin: PathBuf::from("/usr/bin/apt-get"),
@@ -845,7 +963,10 @@ mod tests {
         assert_eq!(cmd.args[4], "/usr/bin/apt-get");
         assert_eq!(cmd.args[5], "-o");
         assert_eq!(cmd.args[6], "APT::Status-Fd=3");
-        assert!(cmd.args.contains(&"curl".to_owned()));
+        assert_eq!(
+            &cmd.args[7..],
+            &["-y", "-o", "APT::Color=0", "install", "--", "curl"]
+        );
         assert!(
             cmd.env
                 .iter()
@@ -901,6 +1022,16 @@ Conf figlet (2.2.5-3+b2 Debian:13.8/stable [amd64])
         assert!(
             ext.last_warning()
                 .is_some_and(|w| w.contains("/etc/figlet.conf"))
+        );
+        assert!(
+            ext.take_warning()
+                .is_some_and(|w| w.contains("/etc/figlet.conf"))
+        );
+        assert!(ext.take_warning().is_none());
+        assert!(
+            ext.last_warning()
+                .is_some_and(|w| w.contains("/etc/figlet.conf")),
+            "take_warning must keep last_warning intact"
         );
         assert_eq!(state.finished_pkgs, 1);
 
@@ -1033,6 +1164,171 @@ Homepage: http://www.figlet.org/
             .await
             .expect("mixed plan");
         assert!(!mixed.conflicts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plan_tx_extracts_stdout_unmet_deps_and_sync_matches_multiarch_upgrades() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let log_file = dir.path().join("apt.log");
+        let apt_get = dir.path().join("apt-get");
+        fs::write(
+            &apt_get,
+            format!(
+                r#"#!/bin/sh
+echo "apt-get $*" >> "{log}"
+case "$*" in
+  *"upgrade"*)
+    echo "Inst libc6:i386 [2.39-1] (2.40-1 Debian:13.8/stable [i386])"
+    exit 0
+    ;;
+  *"install -- brokenpkg"*)
+    echo "Reading package lists..."
+    echo "The following packages have unmet dependencies:"
+    echo " brokenpkg : Depends: missing-lib (>= 2.0) but it is not installable"
+    echo "E: Unable to correct problems, you have held broken packages."
+    exit 100
+    ;;
+esac
+exit 0
+"#,
+                log = log_file.display()
+            ),
+        )
+        .unwrap();
+        let dpkg_q = dir.path().join("dpkg-query");
+        fs::write(
+            &dpkg_q,
+            "#!/bin/sh\nprintf 'libc6\\t2.39-1\\t1024\\tii \\tGNU C Library\\n'\n",
+        )
+        .unwrap();
+        let apt_cache = dir.path().join("apt-cache");
+        fs::write(
+            &apt_cache,
+            "#!/bin/sh\nprintf 'Package: libc6\\nVersion: 2.40-1\\nInstalled-Size: 1024\\nDescription: GNU C Library\\n\\n'\n",
+        )
+        .unwrap();
+        for p in [&apt_get, &dpkg_q, &apt_cache] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        }
+
+        let lists_dir = dir.path().join("lists");
+        fs::create_dir_all(&lists_dir).unwrap();
+        for name in [
+            "deb.debian.org_Packages",
+            "deb.debian.org_Packages.lz4",
+            "deb.debian.org_Packages.gz",
+            "deb.debian.org_Packages.xz",
+            "deb.debian.org_InRelease",
+            "deb.debian.org_Release",
+            "deb.debian.org_lock",
+        ] {
+            fs::write(lists_dir.join(name), "data").unwrap();
+        }
+        let status_file = dir.path().join("status");
+        fs::write(&status_file, "status").unwrap();
+
+        let backend = AptBackend::new(AptBackendConfig {
+            apt_get_bin: apt_get,
+            apt_cache_bin: apt_cache,
+            apt_mark_bin: None,
+            dpkg_query_bin: dpkg_q,
+            status_file,
+            lists_dir,
+            extra_protected: Vec::new(),
+        });
+
+        let snap = backend
+            .sync_snapshot(&QueryContext::new(), &CancellationToken::new())
+            .await
+            .expect("snapshot");
+        let libc = snap
+            .packages
+            .iter()
+            .find(|p| p.key.name == "libc6")
+            .expect("libc6");
+        assert!(libc.installed);
+        assert!(
+            libc.has_update,
+            "multi-arch Inst libc6:i386 must mark libc6 as having an update"
+        );
+
+        let broken = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![PkgKey::new(
+                        BackendId::Apt,
+                        "apt",
+                        PkgScope::System,
+                        "brokenpkg",
+                    )],
+                    remove: vec![],
+                    upgrade: false,
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("broken plan");
+        assert!(
+            broken
+                .conflicts
+                .iter()
+                .any(|c| c.contains("unmet dependencies"))
+        );
+        assert!(
+            broken
+                .conflicts
+                .iter()
+                .any(|c| c.contains("brokenpkg : Depends: missing-lib"))
+        );
+        assert!(
+            broken
+                .conflicts
+                .iter()
+                .any(|c| c.contains("broken packages"))
+        );
+        assert!(
+            !broken
+                .conflicts
+                .iter()
+                .any(|c| c.contains("Reading package lists"))
+        );
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            log.lines().any(|l| l.contains("install -- brokenpkg")),
+            "expected `--` separator before package name in log:\n{log}"
+        );
+
+        let stamps = backend.source_stamps();
+        let names: Vec<String> = stamps
+            .iter()
+            .filter_map(|s| {
+                Path::new(&s.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        for expected in [
+            "status",
+            "deb.debian.org_Packages",
+            "deb.debian.org_Packages.lz4",
+            "deb.debian.org_Packages.gz",
+            "deb.debian.org_Packages.xz",
+            "deb.debian.org_InRelease",
+            "deb.debian.org_Release",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing stamp {expected} in {names:?}"
+            );
+        }
+        assert!(!names.iter().any(|n| n == "deb.debian.org_lock"));
     }
 
     proptest! {

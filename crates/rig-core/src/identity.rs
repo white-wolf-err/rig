@@ -137,7 +137,10 @@ impl PkgKey {
 
 impl fmt::Display for PkgKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}/{}", self.backend, self.repo, self.name)
+        match self.scope {
+            PkgScope::System => write!(f, "{}:{}/{}", self.backend, self.repo, self.name),
+            PkgScope::User => write!(f, "{}:{}/{}:user", self.backend, self.repo, self.name),
+        }
     }
 }
 
@@ -250,6 +253,7 @@ pub struct RepoSummary {
 /// Detailed metadata loaded lazily for the selected package.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PkgDetail {
+    pub description: Option<CompactString>,
     pub maintainer: Option<CompactString>,
     pub license: Option<CompactString>,
     pub url: Option<CompactString>,
@@ -343,6 +347,9 @@ pub fn reconcile_installed(catalog: &mut Catalog, installed: &[InstalledEntry]) 
             pkg.foreign = entry.foreign;
             if entry.installed_size.is_some() {
                 pkg.installed_size = entry.installed_size;
+            }
+            if entry.version == pkg.version {
+                pkg.has_update = false;
             }
         } else {
             pkg.installed = false;
@@ -486,5 +493,53 @@ mod tests {
         assert!(!removed.orphan);
         assert!(!removed.foreign);
         assert!(!removed.has_update);
+    }
+
+    #[test]
+    fn pkg_key_display_distinguishes_user_scope_without_changing_system_format() {
+        let sys = PkgKey::new(BackendId::Flatpak, "flathub", PkgScope::System, "org.app");
+        let usr = PkgKey::new(BackendId::Flatpak, "flathub", PkgScope::User, "org.app");
+        assert_eq!(sys.to_string(), "flatpak:flathub/org.app");
+        assert_eq!(usr.to_string(), "flatpak:flathub/org.app:user");
+        assert_ne!(sys.to_string(), usr.to_string());
+    }
+
+    #[test]
+    fn reconcile_installed_clears_has_update_at_matching_version_and_preserves_size_when_none() {
+        let key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "bash");
+        let mut catalog = Catalog {
+            distro_id: "arch".into(),
+            packages: vec![Package {
+                key: key.clone(),
+                version: "5.2.0-1".into(),
+                installed_version: Some("5.1.0-1".into()),
+                desc: "shell".into(),
+                installed_size: Some(ByteSize(8192)),
+                download_size: Some(ByteSize(2048)),
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: true,
+            }],
+            repo_counts: Vec::new(),
+        };
+
+        reconcile_installed(
+            &mut catalog,
+            &[InstalledEntry {
+                key,
+                version: "5.2.0-1".into(),
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                // Arch omits installed_size when expac is absent/unavailable; must not wipe sync size.
+                installed_size: None,
+            }],
+        );
+
+        let pkg = &catalog.packages[0];
+        assert!(!pkg.has_update);
+        assert_eq!(pkg.installed_size, Some(ByteSize(8192)));
     }
 }

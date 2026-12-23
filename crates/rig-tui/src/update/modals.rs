@@ -1,0 +1,568 @@
+use super::*;
+
+pub(super) fn scroll_detail_by(state: &mut AppState, delta: isize) {
+    let max_scroll = detail_max_scroll(state);
+    let next = if delta >= 0 {
+        state
+            .detail_scroll
+            .saturating_add(delta as usize)
+            .min(max_scroll)
+    } else {
+        state.detail_scroll.saturating_sub(delta.unsigned_abs())
+    };
+    if next != state.detail_scroll {
+        state.detail_scroll = next;
+        state.dirty = true;
+    }
+}
+
+pub(super) fn handle_missing_source_modal_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(ModalState::MissingSource(prompt)) = state.modal.clone() else {
+        return;
+    };
+    let advance =
+        |state: &mut AppState, mut remaining: Vec<MissingSourceKind>, aur_in_repo: bool| {
+            if !remaining.is_empty() {
+                let next = remaining.remove(0);
+                state.modal = Some(ModalState::MissingSource(MissingSourceModalState {
+                    kind: next,
+                    selected_helper: 0,
+                    aur_in_repo,
+                    remaining,
+                }));
+            } else {
+                state.modal = None;
+            }
+            state.dirty = true;
+        };
+
+    match (key.code, key.modifiers) {
+        (KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l'), _)
+            if prompt.kind == MissingSourceKind::AurHelper =>
+        {
+            if let Some(ModalState::MissingSource(m)) = &mut state.modal {
+                m.selected_helper = 1 - m.selected_helper;
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Char('y' | 'Y') | KeyCode::Enter, KeyModifiers::NONE) => {
+            state.modal = None;
+            state.dirty = true;
+            effects.push(Effect::InstallMissingSource {
+                kind: prompt.kind,
+                aur_mode: prompt.chosen_aur_mode(),
+            });
+        }
+        (KeyCode::Char('i' | 'I'), KeyModifiers::NONE) => {
+            match prompt.kind {
+                MissingSourceKind::AurHelper => {
+                    state.source_status.ignore_missing_aur_helper = true;
+                }
+                MissingSourceKind::Flatpak => {
+                    state.source_status.ignore_missing_flatpak = true;
+                }
+            }
+            state.status_notice = Some(format!(
+                "{} prompt silenced (saved to config).",
+                prompt.kind.display_name()
+            ));
+            effects.push(Effect::IgnoreMissingSource(prompt.kind));
+            advance(state, prompt.remaining, prompt.aur_in_repo);
+        }
+        (KeyCode::Char('n' | 'N') | KeyCode::Esc, _) => {
+            state.status_notice = Some(format!(
+                "{} is not installed (status shown at top).",
+                prompt.kind.display_name()
+            ));
+            advance(state, prompt.remaining, prompt.aur_in_repo);
+        }
+        (KeyCode::Char('c'), m) if m.ctrl => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn handle_aur_helper_picker_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(ModalState::AurHelperPicker(mut picker)) = state.modal.clone() else {
+        return;
+    };
+    let len = AurHelperMode::ALL.len();
+    match (key.code, key.modifiers) {
+        (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => {
+            picker.selected = (picker.selected + 1) % len;
+            state.modal = Some(ModalState::AurHelperPicker(picker));
+            state.dirty = true;
+        }
+        (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) => {
+            picker.selected = (picker.selected + len - 1) % len;
+            state.modal = Some(ModalState::AurHelperPicker(picker));
+            state.dirty = true;
+        }
+        (KeyCode::Enter, KeyModifiers::NONE) => {
+            let mode = AurHelperMode::ALL[picker.selected];
+            state.source_status.aur_mode = mode;
+            state.modal = None;
+            state.status_notice = Some(format!("AUR helper preference set to: {}", mode.as_str()));
+            state.dirty = true;
+            effects.push(Effect::SetAurHelper(mode));
+        }
+        (KeyCode::Esc | KeyCode::Char('q'), _) => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        (KeyCode::Char('c'), m) if m.ctrl => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn handle_detail_overlay_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    if key.modifiers.ctrl && matches!(key.code, KeyCode::Char('c')) {
+        apply_action(state, Action::Quit, effects);
+        return;
+    }
+    if let Some(action) = state.keymap.lookup_list_action(&key) {
+        match action {
+            Action::BackOut | Action::ToggleDetail => {
+                state.modal = None;
+                state.dirty = true;
+                return;
+            }
+            Action::ToggleHelp => {
+                state.modal = Some(ModalState::Help);
+                state.dirty = true;
+                return;
+            }
+            Action::CycleTheme => {
+                apply_action(state, Action::CycleTheme, effects);
+                return;
+            }
+            Action::MoveDown => {
+                scroll_detail_by(state, 1);
+                return;
+            }
+            Action::MoveUp => {
+                scroll_detail_by(state, -1);
+                return;
+            }
+            Action::ScrollDetailDown => {
+                scroll_detail_by(state, 2);
+                return;
+            }
+            Action::ScrollDetailUp => {
+                scroll_detail_by(state, -2);
+                return;
+            }
+            Action::HalfPageDown => {
+                scroll_detail_by(state, 10);
+                return;
+            }
+            Action::HalfPageUp => {
+                scroll_detail_by(state, -10);
+                return;
+            }
+            Action::GoTop => {
+                if state.detail_scroll != 0 {
+                    state.detail_scroll = 0;
+                    state.dirty = true;
+                }
+                return;
+            }
+            Action::GoBottom => {
+                let max_scroll = detail_max_scroll(state);
+                if state.detail_scroll != max_scroll {
+                    state.detail_scroll = max_scroll;
+                    state.dirty = true;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Always support hardware navigation keys even if the user remapped vim keys.
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        (KeyCode::Down, KeyModifiers::NONE) => scroll_detail_by(state, 1),
+        (KeyCode::Up, KeyModifiers::NONE) => scroll_detail_by(state, -1),
+        (KeyCode::PageDown, _) => scroll_detail_by(state, 10),
+        (KeyCode::PageUp, _) => scroll_detail_by(state, -10),
+        (KeyCode::Home, KeyModifiers::NONE) => {
+            if state.detail_scroll != 0 {
+                state.detail_scroll = 0;
+                state.dirty = true;
+            }
+        }
+        (KeyCode::End, KeyModifiers::NONE) => {
+            let max_scroll = detail_max_scroll(state);
+            if state.detail_scroll != max_scroll {
+                state.detail_scroll = max_scroll;
+                state.dirty = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn handle_confirm_modal_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    let max_scroll = match &state.modal {
+        Some(ModalState::Confirm(confirm)) => confirm_max_scroll(state, confirm),
+        _ => return,
+    };
+    let Some(ModalState::Confirm(confirm)) = &mut state.modal else {
+        return;
+    };
+
+    if key.code == KeyCode::Esc || (key.modifiers.ctrl && matches!(key.code, KeyCode::Char('c'))) {
+        state.modal = None;
+        state.dirty = true;
+        return;
+    }
+
+    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
+        if confirm.can_confirm() {
+            let plan = confirm.plan.clone();
+            let interactive = confirm.default_interactive;
+            state.last_exec_plan = Some(plan.clone());
+            state.modal = None;
+            state.dirty = true;
+            effects.push(Effect::ExecutePlan { plan, interactive });
+        } else {
+            state.status_notice = Some(if !confirm.plan.conflicts.is_empty() {
+                "Cannot confirm while unresolved conflicts exist.".to_owned()
+            } else {
+                "Type exact CONFIRM in uppercase to authorize protected package removal.".to_owned()
+            });
+            state.dirty = true;
+        }
+        return;
+    }
+
+    if key.code == KeyCode::Char('i')
+        && key.modifiers == KeyModifiers::NONE
+        && confirm.can_confirm()
+    {
+        let plan = confirm.plan.clone();
+        state.last_exec_plan = Some(plan.clone());
+        state.modal = None;
+        state.dirty = true;
+        effects.push(Effect::ExecutePlan {
+            plan,
+            interactive: true,
+        });
+        return;
+    }
+
+    let scroll_delta: Option<isize> = match (key.code, key.modifiers) {
+        (KeyCode::Down, KeyModifiers::NONE) => Some(1),
+        (KeyCode::Up, KeyModifiers::NONE) => Some(-1),
+        (KeyCode::PageDown, _) => Some(8),
+        (KeyCode::PageUp, _) => Some(-8),
+        (KeyCode::Char('j'), KeyModifiers::NONE) if !confirm.requires_confirm_word() => Some(1),
+        (KeyCode::Char('k'), KeyModifiers::NONE) if !confirm.requires_confirm_word() => Some(-1),
+        (KeyCode::Char('g'), KeyModifiers::NONE) if !confirm.requires_confirm_word() => {
+            if confirm.scroll_offset != 0 {
+                confirm.scroll_offset = 0;
+                state.dirty = true;
+            }
+            return;
+        }
+        (KeyCode::Char('G'), _) if !confirm.requires_confirm_word() => {
+            if confirm.scroll_offset != max_scroll {
+                confirm.scroll_offset = max_scroll;
+                state.dirty = true;
+            }
+            return;
+        }
+        _ => None,
+    };
+    if let Some(delta) = scroll_delta {
+        let next = if delta >= 0 {
+            confirm
+                .scroll_offset
+                .saturating_add(delta as usize)
+                .min(max_scroll)
+        } else {
+            confirm.scroll_offset.saturating_sub(delta.unsigned_abs())
+        };
+        if next != confirm.scroll_offset {
+            confirm.scroll_offset = next;
+            state.dirty = true;
+        }
+        return;
+    }
+
+    if confirm.requires_confirm_word()
+        && let Some(req) = map_text_input_request(&key)
+        && let Some(changed) = confirm.confirm_input.handle(req)
+        && (changed.value || changed.cursor)
+    {
+        state.dirty = true;
+    }
+}
+
+pub(super) fn handle_password_modal_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(ModalState::Password(pw)) = &mut state.modal else {
+        return;
+    };
+
+    if key.code == KeyCode::Esc || (key.modifiers.ctrl && matches!(key.code, KeyCode::Char('c'))) {
+        pw.input.reset();
+        state.last_exec_plan = None;
+        state.modal = None;
+        state.status_notice = Some("Authentication cancelled.".to_owned());
+        state.dirty = true;
+        return;
+    }
+
+    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
+        let password = pw.input.take();
+        let plan = pw.pending_plan.clone();
+        let interactive = pw.pending_interactive;
+        state.modal = None;
+        state.dirty = true;
+        effects.push(Effect::SubmitSudoPassword {
+            plan,
+            interactive,
+            password,
+        });
+        return;
+    }
+
+    if let Some(req) = map_text_input_request(&key) {
+        let prev_len = pw.input.char_count();
+        let prev_cur = pw.input.cursor();
+        match req {
+            InputRequest::InsertChar(c) => pw.input.insert_char(c),
+            InputRequest::DeletePrevChar => pw.input.delete_prev_char(),
+            InputRequest::DeleteNextChar => pw.input.delete_next_char(),
+            InputRequest::GoToPrevChar => pw.input.move_left(),
+            InputRequest::GoToNextChar => pw.input.move_right(),
+            InputRequest::GoToStart => pw.input.move_start(),
+            InputRequest::GoToEnd => pw.input.move_end(),
+            InputRequest::DeletePrevWord => pw.input.delete_prev_word(),
+            InputRequest::DeleteFromStart => pw.input.delete_from_start(),
+            _ => {}
+        }
+        if pw.input.char_count() != prev_len || pw.input.cursor() != prev_cur {
+            state.dirty = true;
+        }
+    }
+}
+
+pub(super) fn handle_exec_modal_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(ModalState::Exec(exec)) = &mut state.modal else {
+        return;
+    };
+
+    if exec.running && exec.interactive {
+        if key.modifiers == KeyModifiers::CTRL && matches!(key.code, KeyCode::Char(']')) {
+            exec.interactive = false;
+            state.dirty = true;
+            return;
+        }
+        match key.code {
+            KeyCode::PageUp => {
+                let max_scroll = exec.term_snapshot.as_ref().map_or(0, |s| s.scrollback_len);
+                let next = exec.scroll_offset.saturating_add(5).min(max_scroll);
+                if next != exec.scroll_offset {
+                    exec.scroll_offset = next;
+                    state.dirty = true;
+                    effects.push(Effect::TermScroll(next));
+                }
+                return;
+            }
+            KeyCode::PageDown => {
+                let next = exec.scroll_offset.saturating_sub(5);
+                if next != exec.scroll_offset {
+                    exec.scroll_offset = next;
+                    state.dirty = true;
+                    effects.push(Effect::TermScroll(next));
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(bytes) = encode_key_for_pty(&key) {
+            effects.push(Effect::TermWrite(bytes));
+        }
+        return;
+    }
+
+    // Inline double-confirm guard for cancelling an active transaction via `c`.
+    if exec.running && exec.confirm_cancel {
+        exec.confirm_cancel = false;
+        state.dirty = true;
+        if matches!(
+            (key.code, key.modifiers),
+            (KeyCode::Char('y' | 'Y' | 'c'), KeyModifiers::NONE)
+                | (KeyCode::Char('c'), KeyModifiers::CTRL)
+        ) {
+            effects.push(Effect::CancelExec);
+        }
+        return;
+    }
+
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('t'), KeyModifiers::NONE) => {
+            exec.term_expanded = !exec.term_expanded;
+            exec.full_log_view = false;
+            state.dirty = true;
+        }
+        (KeyCode::Char('l'), KeyModifiers::NONE) if !exec.running => {
+            if exec.full_log_view && exec.term_expanded {
+                exec.full_log_view = false;
+                exec.term_expanded = false;
+                exec.scroll_offset = 0;
+                state.dirty = true;
+                effects.push(Effect::TermScroll(0));
+            } else {
+                let top = exec.term_snapshot.as_ref().map_or(0, |s| s.scrollback_len);
+                exec.full_log_view = true;
+                exec.term_expanded = true;
+                exec.scroll_offset = top;
+                state.dirty = true;
+                effects.push(Effect::TermScroll(top));
+            }
+        }
+        (KeyCode::Char('i'), KeyModifiers::NONE) if exec.running => {
+            exec.interactive = true;
+            exec.term_expanded = true;
+            state.dirty = true;
+        }
+        (KeyCode::Char('r'), KeyModifiers::NONE)
+            if !exec.running && exec.completion.as_ref().is_some_and(|c| !c.success) =>
+        {
+            if let Some(plan) = exec.origin_plan.clone() {
+                state.last_exec_plan = Some(plan.clone());
+                state.modal = None;
+                state.dirty = true;
+                effects.push(Effect::ExecutePlan {
+                    plan,
+                    interactive: true,
+                });
+            }
+        }
+        (KeyCode::PageUp, _) => {
+            let max_scroll = exec.term_snapshot.as_ref().map_or(0, |s| s.scrollback_len);
+            let next = exec.scroll_offset.saturating_add(5).min(max_scroll);
+            if next != exec.scroll_offset {
+                exec.scroll_offset = next;
+                state.dirty = true;
+                effects.push(Effect::TermScroll(next));
+            }
+        }
+        (KeyCode::PageDown, _) => {
+            let next = exec.scroll_offset.saturating_sub(5);
+            if next != exec.scroll_offset {
+                exec.scroll_offset = next;
+                state.dirty = true;
+                effects.push(Effect::TermScroll(next));
+            }
+        }
+        (KeyCode::Char('c'), KeyModifiers::NONE) if exec.running => {
+            exec.confirm_cancel = true;
+            state.dirty = true;
+        }
+        (KeyCode::Char('c'), m) if m.ctrl && exec.running => {
+            effects.push(Effect::CancelExec);
+        }
+        (KeyCode::Char('c'), m) if m.ctrl && !exec.running => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        (KeyCode::Esc | KeyCode::Enter, KeyModifiers::NONE) if !exec.running => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn encode_key_for_pty(key: &KeyEvent) -> Option<Vec<u8>> {
+    let mut bytes = if key.modifiers.ctrl
+        && let KeyCode::Char(c) = key.code
+    {
+        vec![(c.to_ascii_lowercase() as u8) & 0x1f]
+    } else {
+        match key.code {
+            KeyCode::Char(c) => {
+                let mut buf = [0u8; 4];
+                c.encode_utf8(&mut buf).as_bytes().to_vec()
+            }
+            KeyCode::Enter => b"\r".to_vec(),
+            KeyCode::Backspace => b"\x7f".to_vec(),
+            KeyCode::Tab => {
+                if key.modifiers.shift {
+                    return Some(b"\x1b[Z".to_vec());
+                }
+                b"\t".to_vec()
+            }
+            KeyCode::BackTab => return Some(b"\x1b[Z".to_vec()),
+            KeyCode::Esc => return Some(b"\x1b".to_vec()),
+            KeyCode::Up => b"\x1b[A".to_vec(),
+            KeyCode::Down => b"\x1b[B".to_vec(),
+            KeyCode::Right => b"\x1b[C".to_vec(),
+            KeyCode::Left => b"\x1b[D".to_vec(),
+            KeyCode::Home => b"\x1b[H".to_vec(),
+            KeyCode::End => b"\x1b[F".to_vec(),
+            KeyCode::Insert => b"\x1b[2~".to_vec(),
+            KeyCode::Delete => b"\x1b[3~".to_vec(),
+            KeyCode::PageUp => b"\x1b[5~".to_vec(),
+            KeyCode::PageDown => b"\x1b[6~".to_vec(),
+            KeyCode::F(n) => match n {
+                1 => b"\x1bOP".to_vec(),
+                2 => b"\x1bOQ".to_vec(),
+                3 => b"\x1bOR".to_vec(),
+                4 => b"\x1bOS".to_vec(),
+                5 => b"\x1b[15~".to_vec(),
+                6 => b"\x1b[17~".to_vec(),
+                7 => b"\x1b[18~".to_vec(),
+                8 => b"\x1b[19~".to_vec(),
+                9 => b"\x1b[20~".to_vec(),
+                10 => b"\x1b[21~".to_vec(),
+                11 => b"\x1b[23~".to_vec(),
+                12 => b"\x1b[24~".to_vec(),
+                _ => return None,
+            },
+        }
+    };
+    if key.modifiers.alt && !bytes.starts_with(b"\x1b") {
+        let mut out = Vec::with_capacity(bytes.len() + 1);
+        out.push(0x1b);
+        out.append(&mut bytes);
+        return Some(out);
+    }
+    Some(bytes)
+}

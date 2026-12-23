@@ -438,8 +438,46 @@ fn install_hl_chips_sort_alphabetically_and_show_honest_aur_note() {
     update(&mut state, Msg::Key(KeyEvent::ch('l'))); // AUR
     assert_eq!(state.active_chip, rig_tui::ChipFilter::Aur);
     let aur_rendered = render_to_string(&state, 120, 40);
-    assert!(aur_rendered.contains("AUR packages are queried on demand"));
-    assert!(aur_rendered.contains("rig search --aur"));
+    assert!(
+        aur_rendered.contains("Checking AUR catalog cache..."),
+        "expected lazy AUR loading message:\n{aur_rendered}"
+    );
+
+    // Offline failure renders honest message + retry hint.
+    update(
+        &mut state,
+        Msg::AurCatalogFailed {
+            reason: "No internet connection — could not reach aur.archlinux.org".into(),
+        },
+    );
+    let aur_failed = render_to_string(&state, 120, 40);
+    assert!(
+        aur_failed.contains("No internet connection"),
+        "expected offline banner:\n{aur_failed}"
+    );
+    assert!(
+        aur_failed.contains("press r to retry"),
+        "got:\n{aur_failed}"
+    );
+
+    // Stale cached fallback renders cached count + offline reason.
+    update(
+        &mut state,
+        Msg::AurCatalogLoaded {
+            count: 130_833,
+            from_stale_cache: true,
+            offline_reason: Some("Connection lost after 3.4 MiB".into()),
+        },
+    );
+    let aur_stale = render_to_string(&state, 120, 40);
+    assert!(
+        aur_stale.contains("Cached AUR (130,833 pkgs)"),
+        "got:\n{aur_stale}"
+    );
+    assert!(
+        aur_stale.contains("Connection lost after 3.4 MiB"),
+        "got:\n{aur_stale}"
+    );
 
     update(&mut state, Msg::Key(KeyEvent::ch('l'))); // Installed
     assert_eq!(state.filtered.len(), 1);
@@ -458,6 +496,131 @@ fn install_hl_chips_sort_alphabetically_and_show_honest_aur_note() {
     state.has_aur_helper = false;
     state.recompute_chips();
     assert!(!state.available_chips.contains(&rig_tui::ChipFilter::Aur));
+}
+
+#[test]
+fn flatpak_chip_lazy_loads_and_dedups_backend_repo_chips() {
+    let mut state = make_state(ThemeId::Terminal, ColorDepth::Ansi16);
+    state.has_aur_helper = true;
+    state.has_flatpak = true;
+    let mut cat = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "yay-bin"),
+                version: "13.1.0-1".into(),
+                installed_version: Some("13.1.0-1".into()),
+                desc: "AUR helper".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: true,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(
+                    BackendId::Flatpak,
+                    "flathub",
+                    PkgScope::User,
+                    "com.github.tchx84.Flatseal",
+                ),
+                version: "2.4.1".into(),
+                installed_version: Some("2.4.1".into()),
+                desc: "Manage Flatpak permissions".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, "dup"),
+                version: "1.0".into(),
+                installed_version: None,
+                desc: "Dummy".into(),
+                installed_size: None,
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    cat.recompute_repo_counts();
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+
+    let labels: Vec<String> = state
+        .available_chips
+        .iter()
+        .map(|c| c.label().to_string())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "All",
+            "AUR",
+            "Flatpak",
+            "Installed",
+            "Not Installed",
+            "flathub"
+        ]
+    );
+
+    // Entering Flatpak chip triggers lazy load effect once.
+    update(&mut state, Msg::Key(KeyEvent::ch('l'))); // AUR
+    let effects = update(&mut state, Msg::Key(KeyEvent::ch('l'))); // Flatpak
+    assert_eq!(state.active_chip, rig_tui::ChipFilter::Flatpak);
+    assert!(effects.contains(&rig_tui::Effect::LoadFlatpakCatalog {
+        force_refresh: false
+    }));
+    let loading = render_to_string(&state, 120, 40);
+    assert!(
+        loading.contains("Checking Flatpak catalog cache..."),
+        "got:\n{loading}"
+    );
+
+    update(
+        &mut state,
+        Msg::FlatpakCatalogFailed {
+            reason: "No internet connection — could not reach Flatpak remote".into(),
+        },
+    );
+    let failed = render_to_string(&state, 120, 40);
+    assert!(failed.contains("No internet connection"), "got:\n{failed}");
+    assert!(
+        failed.contains("Showing installed Flatpak apps below"),
+        "got:\n{failed}"
+    );
+
+    update(
+        &mut state,
+        Msg::FlatpakCatalogLoaded {
+            count: 7_197,
+            from_stale_cache: true,
+            offline_reason: Some("Connection timed out".into()),
+        },
+    );
+    let stale = render_to_string(&state, 120, 40);
+    assert!(
+        stale.contains("Cached Flatpak (7,197 apps)"),
+        "got:\n{stale}"
+    );
+    assert!(stale.contains("Connection timed out"), "got:\n{stale}");
+
+    // `r` on Flatpak chip refreshes Flatpak catalog directly.
+    let refresh_effects = update(&mut state, Msg::Key(KeyEvent::ch('r')));
+    assert!(
+        refresh_effects.contains(&rig_tui::Effect::LoadFlatpakCatalog {
+            force_refresh: true
+        })
+    );
 }
 
 #[test]

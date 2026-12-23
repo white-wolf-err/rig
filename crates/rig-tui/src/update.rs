@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rig_core::config::ExecMode;
+use rig_core::config::{AurHelperMode, ExecMode, MissingSourceKind};
 use rig_core::{
     AppliedChange, BackendId, Catalog, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind, PhaseStatus, PkgDetail, PkgKey, QueryAst, Tab, TermSnapshot, ThemeId, TxOp,
@@ -13,21 +13,37 @@ use tui_input::InputRequest;
 use zeroize::Zeroizing;
 
 use crate::keymap::Action;
-use crate::progress_view::exec_term_inner_size;
+use crate::progress_view::{exec_header_height, exec_term_inner_size_for};
 use crate::search::filter_indices_with_chip;
 use crate::state::{
-    AppState, ChipFilter, ConfirmModalState, ExecCompletion, ExecModalState, FocusPane, ModalState,
-    PasswordBuffer, PasswordModalState, RemoveFilter,
+    AppState, AurCatalogState, AurHelperPickerState, ChipFilter, ConfirmModalState, ExecCompletion,
+    ExecModalState, FlatpakCatalogState, FocusPane, MissingSourceModalState, ModalState,
+    PasswordBuffer, PasswordModalState, RemoveFilter, SourceStatus,
 };
 use crate::view::{
     HitTarget, LayoutBreakpoint, confirm_max_scroll, detail_max_scroll, hit_test,
     point_in_detail_pane,
 };
 
+mod actions;
+mod modals;
+#[cfg(test)]
+mod tests;
+
+use actions::{apply_action, handle_search_input, map_text_input_request, move_selection};
+#[cfg(test)]
+use modals::encode_key_for_pty;
+use modals::{
+    handle_aur_helper_picker_key, handle_confirm_modal_key, handle_detail_overlay_key,
+    handle_exec_modal_key, handle_missing_source_modal_key, handle_password_modal_key,
+    scroll_detail_by,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
+    Paste(String),
     Resize(u16, u16),
     SwitchTab(Tab),
     CatalogLoading,
@@ -61,6 +77,36 @@ pub enum Msg {
         error: Option<String>,
     },
     StatusNotice(String),
+    AurCatalogProgress {
+        phase: String,
+        bytes_done: Option<u64>,
+        bytes_total: Option<u64>,
+    },
+    AurCatalogLoaded {
+        count: usize,
+        from_stale_cache: bool,
+        offline_reason: Option<String>,
+    },
+    AurCatalogFailed {
+        reason: String,
+    },
+    FlatpakCatalogProgress {
+        phase: String,
+    },
+    FlatpakCatalogLoaded {
+        count: usize,
+        from_stale_cache: bool,
+        offline_reason: Option<String>,
+    },
+    FlatpakCatalogFailed {
+        reason: String,
+    },
+    SourceStatusUpdated(SourceStatus),
+    OpenMissingSourcePrompt {
+        kind: MissingSourceKind,
+        aur_in_repo: bool,
+        remaining: Vec<MissingSourceKind>,
+    },
     SpinnerTick,
     ExecStarted {
         command_label: String,
@@ -84,6 +130,17 @@ pub enum Msg {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Effect {
     SaveTheme(ThemeId),
+    SetAurHelper(AurHelperMode),
+    InstallMissingSource {
+        kind: MissingSourceKind,
+        aur_mode: AurHelperMode,
+    },
+    IgnoreMissingSource(MissingSourceKind),
+    ReloadConfig,
+    CopyToClipboard {
+        label: String,
+        text: String,
+    },
     QuerySearch {
         generation: u64,
         tab: Tab,
@@ -91,6 +148,12 @@ pub enum Effect {
         query: String,
     },
     InspectPackage(PkgKey),
+    LoadAurCatalog {
+        force_refresh: bool,
+    },
+    LoadFlatpakCatalog {
+        force_refresh: bool,
+    },
     RefreshCatalog,
     PlanTransaction(TxRequest),
     ExecutePlan {
@@ -116,6 +179,20 @@ impl fmt::Debug for Effect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SaveTheme(id) => f.debug_tuple("SaveTheme").field(id).finish(),
+            Self::SetAurHelper(mode) => f.debug_tuple("SetAurHelper").field(mode).finish(),
+            Self::InstallMissingSource { kind, aur_mode } => f
+                .debug_struct("InstallMissingSource")
+                .field("kind", kind)
+                .field("aur_mode", aur_mode)
+                .finish(),
+            Self::IgnoreMissingSource(kind) => {
+                f.debug_tuple("IgnoreMissingSource").field(kind).finish()
+            }
+            Self::ReloadConfig => f.write_str("ReloadConfig"),
+            Self::CopyToClipboard { label, .. } => f
+                .debug_struct("CopyToClipboard")
+                .field("label", label)
+                .finish(),
             Self::QuerySearch {
                 generation,
                 tab,
@@ -129,6 +206,14 @@ impl fmt::Debug for Effect {
                 .field("query", query)
                 .finish(),
             Self::InspectPackage(key) => f.debug_tuple("InspectPackage").field(key).finish(),
+            Self::LoadAurCatalog { force_refresh } => f
+                .debug_struct("LoadAurCatalog")
+                .field("force_refresh", force_refresh)
+                .finish(),
+            Self::LoadFlatpakCatalog { force_refresh } => f
+                .debug_struct("LoadFlatpakCatalog")
+                .field("force_refresh", force_refresh)
+                .finish(),
             Self::RefreshCatalog => f.write_str("RefreshCatalog"),
             Self::PlanTransaction(req) => f.debug_tuple("PlanTransaction").field(req).finish(),
             Self::ExecutePlan { plan, interactive } => f
@@ -174,8 +259,17 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                     state.detail_scroll = max_scroll;
                 }
                 state.dirty = true;
-                if state.has_running_exec() {
-                    let (tcols, trows) = exec_term_inner_size(state.viewport);
+                if let Some(ModalState::Exec(exec)) = &state.modal
+                    && exec.running
+                {
+                    let header_h = exec_header_height(
+                        exec,
+                        &state.theme,
+                        &state.icons,
+                        state.reduced_motion,
+                        state.viewport,
+                    );
+                    let (tcols, trows) = exec_term_inner_size_for(state.viewport, header_h);
                     effects.push(Effect::TermResize {
                         cols: tcols,
                         rows: trows,
@@ -208,8 +302,8 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.recompute_counts();
             state.recompute_chips();
             state.recompute_queue_size();
-            state.detail_cache.clear();
             state.detail_loading = None;
+            state.clear_detail_cache();
             state.detail_scroll = 0;
             refresh_filtered_view(state, &mut effects);
             state.dirty = true;
@@ -233,8 +327,8 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.recompute_counts();
             state.recompute_chips();
             state.recompute_queue_size();
-            state.detail_cache.clear();
             state.detail_loading = None;
+            state.clear_detail_cache();
             state.detail_scroll = 0;
             refresh_filtered_view(state, &mut effects);
             state.dirty = true;
@@ -298,6 +392,28 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.backends_label = label.into();
             state.dirty = true;
         }
+        Msg::SourceStatusUpdated(status) => {
+            state.has_aur_helper = status.active_aur_helper.is_some();
+            state.has_flatpak = status.has_flatpak;
+            state.source_status = status;
+            state.recompute_chips();
+            state.dirty = true;
+        }
+        Msg::OpenMissingSourcePrompt {
+            kind,
+            aur_in_repo,
+            remaining,
+        } => {
+            if state.modal.is_none() {
+                state.modal = Some(ModalState::MissingSource(MissingSourceModalState {
+                    kind,
+                    selected_helper: 0,
+                    aur_in_repo,
+                    remaining,
+                }));
+                state.dirty = true;
+            }
+        }
         Msg::SearchResults {
             generation,
             indices,
@@ -316,7 +432,7 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             if state.detail_loading.as_ref() == Some(&key) {
                 state.detail_loading = None;
             }
-            state.detail_cache.insert(key, *detail);
+            state.insert_detail_cache(key, *detail);
             state.dirty = true;
         }
         Msg::TxPlanReady {
@@ -368,9 +484,105 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.status_notice = Some(text);
             state.dirty = true;
         }
+        Msg::AurCatalogProgress {
+            phase,
+            bytes_done,
+            bytes_total,
+        } => {
+            state.aur_catalog_state = AurCatalogState::Loading {
+                phase,
+                bytes_done,
+                bytes_total,
+            };
+            state.dirty = true;
+        }
+        Msg::AurCatalogLoaded {
+            count,
+            from_stale_cache,
+            offline_reason,
+        } => {
+            state.aur_catalog_state = AurCatalogState::Ready {
+                count,
+                from_stale_cache,
+                offline_reason: offline_reason.clone(),
+            };
+            if from_stale_cache {
+                let reason = offline_reason
+                    .as_deref()
+                    .unwrap_or("offline — using cached AUR catalog");
+                state.status_notice = Some(format!("AUR offline: {reason}"));
+            } else if state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Refreshing AUR catalog") || n.starts_with("AUR:"))
+            {
+                state.status_notice = None;
+            }
+            state.dirty = true;
+        }
+        Msg::AurCatalogFailed { reason } => {
+            let has_installed_aur = state
+                .catalog
+                .packages
+                .iter()
+                .any(|p| p.key.backend == BackendId::Aur && p.installed);
+            state.aur_catalog_state = AurCatalogState::Failed {
+                reason: reason.clone(),
+                has_installed_aur,
+            };
+            state.status_notice = Some(format!("AUR: {reason}"));
+            state.dirty = true;
+        }
+        Msg::FlatpakCatalogProgress { phase } => {
+            state.flatpak_catalog_state = FlatpakCatalogState::Loading { phase };
+            state.dirty = true;
+        }
+        Msg::FlatpakCatalogLoaded {
+            count,
+            from_stale_cache,
+            offline_reason,
+        } => {
+            state.flatpak_catalog_state = FlatpakCatalogState::Ready {
+                count,
+                from_stale_cache,
+                offline_reason: offline_reason.clone(),
+            };
+            if from_stale_cache {
+                let reason = offline_reason
+                    .as_deref()
+                    .unwrap_or("offline — using cached Flatpak catalog");
+                state.status_notice = Some(format!("Flatpak offline: {reason}"));
+            } else if state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Refreshing Flatpak") || n.starts_with("Flatpak:"))
+            {
+                state.status_notice = None;
+            }
+            state.dirty = true;
+        }
+        Msg::FlatpakCatalogFailed { reason } => {
+            let has_installed_flatpak = state
+                .catalog
+                .packages
+                .iter()
+                .any(|p| p.key.backend == BackendId::Flatpak && p.installed);
+            state.flatpak_catalog_state = FlatpakCatalogState::Failed {
+                reason: reason.clone(),
+                has_installed_flatpak,
+            };
+            state.status_notice = Some(format!("Flatpak: {reason}"));
+            state.dirty = true;
+        }
         Msg::SpinnerTick => {
-            let busy =
-                state.catalog_loading || state.search_running || state.detail_loading.is_some();
+            let busy = state.catalog_loading
+                || state.search_running
+                || state.detail_loading.is_some()
+                || matches!(state.aur_catalog_state, AurCatalogState::Loading { .. })
+                || matches!(
+                    state.flatpak_catalog_state,
+                    FlatpakCatalogState::Loading { .. }
+                );
             if busy && !state.reduced_motion {
                 state.spinner_frame = state.spinner_frame.wrapping_add(1);
                 state.dirty = true;
@@ -383,7 +595,7 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.status_notice = None;
             let mut exec = ExecModalState::new(command_label, interactive);
             exec.term_expanded = state.show_terminal_pane || interactive;
-            exec.origin_plan = state.last_exec_plan.clone();
+            exec.origin_plan = state.last_exec_plan.take();
             state.modal = Some(ModalState::Exec(Box::new(exec)));
             state.dirty = true;
         }
@@ -403,9 +615,33 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             if let Some(ModalState::Exec(exec)) = &mut state.modal
                 && exec.running
             {
+                let prev_h = exec_header_height(
+                    exec,
+                    &state.theme,
+                    &state.icons,
+                    state.reduced_motion,
+                    state.viewport,
+                );
                 let elapsed = exec.progress.elapsed;
                 exec.progress = next_progress;
                 exec.progress.tick_elapsed(elapsed);
+                let next_h = exec_header_height(
+                    exec,
+                    &state.theme,
+                    &state.icons,
+                    state.reduced_motion,
+                    state.viewport,
+                );
+                if exec.term_expanded {
+                    let prev_sz = exec_term_inner_size_for(state.viewport, prev_h);
+                    let next_sz = exec_term_inner_size_for(state.viewport, next_h);
+                    if next_sz != prev_sz {
+                        effects.push(Effect::TermResize {
+                            cols: next_sz.0,
+                            rows: next_sz.1,
+                        });
+                    }
+                }
                 state.dirty = true;
             }
         }
@@ -432,6 +668,7 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                     state.recompute_counts();
                     state.recompute_chips();
                     state.recompute_queue_size();
+                    refresh_filtered_view(state, &mut effects);
                 }
             }
             if success {
@@ -475,6 +712,7 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             effects.push(Effect::Exit);
         }
         Msg::Mouse(mouse) => handle_mouse_event(state, mouse, &mut effects),
+        Msg::Paste(text) => handle_paste_event(state, &text, &mut effects),
         Msg::Key(key) => {
             if matches!(state.modal, Some(ModalState::Exec(_))) {
                 handle_exec_modal_key(state, key, &mut effects);
@@ -492,6 +730,14 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                 handle_detail_overlay_key(state, key, &mut effects);
                 return effects;
             }
+            if matches!(state.modal, Some(ModalState::MissingSource(_))) {
+                handle_missing_source_modal_key(state, key, &mut effects);
+                return effects;
+            }
+            if matches!(state.modal, Some(ModalState::AurHelperPicker(_))) {
+                handle_aur_helper_picker_key(state, key, &mut effects);
+                return effects;
+            }
 
             let in_search = state.focus == FocusPane::Search;
             let has_modal = state.modal.is_some();
@@ -504,6 +750,82 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
         }
     }
     effects
+}
+
+fn handle_paste_event(state: &mut AppState, text: &str, effects: &mut Vec<Effect>) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(modal) = &mut state.modal {
+        match modal {
+            ModalState::Exec(exec) if exec.running && exec.interactive => {
+                let mut wrapped = Vec::with_capacity(text.len() + 12);
+                wrapped.extend_from_slice(b"\x1b[200~");
+                wrapped.extend_from_slice(text.as_bytes());
+                wrapped.extend_from_slice(b"\x1b[201~");
+                effects.push(Effect::TermWrite(wrapped));
+            }
+            ModalState::Confirm(confirm) if confirm.requires_confirm_word() => {
+                // Never allow pasted CR/LF to auto-submit a protected removal confirmation.
+                let mut changed = false;
+                for ch in text.chars() {
+                    if ch == '\r' || ch == '\n' || ch.is_control() {
+                        continue;
+                    }
+                    if let Some(c) = confirm.confirm_input.handle(InputRequest::InsertChar(ch))
+                        && (c.value || c.cursor)
+                    {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    state.dirty = true;
+                }
+            }
+            ModalState::Password(pw) => {
+                let mut changed = false;
+                for ch in text.chars() {
+                    if ch == '\r' || ch == '\n' || ch.is_control() {
+                        continue;
+                    }
+                    pw.input.insert_char(ch);
+                    changed = true;
+                }
+                if changed {
+                    state.dirty = true;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if state.focus == FocusPane::Search {
+        let mut changed = false;
+        let mut prev_space = false;
+        for ch in text.chars() {
+            let mapped = if ch == '\r' || ch == '\n' || ch == '\t' {
+                ' '
+            } else if ch.is_control() {
+                continue;
+            } else {
+                ch
+            };
+            if mapped == ' ' && prev_space {
+                continue;
+            }
+            prev_space = mapped == ' ';
+            if let Some(c) = state.search_input.handle(InputRequest::InsertChar(mapped))
+                && (c.value || c.cursor)
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            state.dirty = true;
+            refresh_filtered_view(state, effects);
+        }
+    }
 }
 
 fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent, effects: &mut Vec<Effect>) {
@@ -528,7 +850,13 @@ fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent, effects: &mut Vec
                     let delta = if down { 2 } else { -2 };
                     scroll_detail_by(state, delta);
                 }
-                Some(ModalState::Help | ModalState::Confirm(_) | ModalState::Password(_)) => {
+                Some(
+                    ModalState::Help
+                    | ModalState::Confirm(_)
+                    | ModalState::Password(_)
+                    | ModalState::MissingSource(_)
+                    | ModalState::AurHelperPicker(_),
+                ) => {
                     // Never leak wheel events into the background list.
                 }
                 None => {
@@ -551,6 +879,7 @@ fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent, effects: &mut Vec
                     sync_remove_filter_from_chip(state);
                     state.detail_scroll = 0;
                     refresh_filtered_view(state, effects);
+                    maybe_trigger_lazy_catalog_load(state, effects);
                     state.dirty = true;
                 }
             }
@@ -572,113 +901,6 @@ fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent, effects: &mut Vec
             HitTarget::Detail | HitTarget::None => {}
         },
         MouseEventKind::Down(_) => {}
-    }
-}
-
-fn scroll_detail_by(state: &mut AppState, delta: isize) {
-    let max_scroll = detail_max_scroll(state);
-    let next = if delta >= 0 {
-        state
-            .detail_scroll
-            .saturating_add(delta as usize)
-            .min(max_scroll)
-    } else {
-        state.detail_scroll.saturating_sub(delta.unsigned_abs())
-    };
-    if next != state.detail_scroll {
-        state.detail_scroll = next;
-        state.dirty = true;
-    }
-}
-
-fn handle_detail_overlay_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Effect>) {
-    if key.modifiers.ctrl && matches!(key.code, KeyCode::Char('c')) {
-        apply_action(state, Action::Quit, effects);
-        return;
-    }
-    if let Some(action) = state.keymap.lookup_list_action(&key) {
-        match action {
-            Action::BackOut | Action::ToggleDetail => {
-                state.modal = None;
-                state.dirty = true;
-                return;
-            }
-            Action::ToggleHelp => {
-                state.modal = Some(ModalState::Help);
-                state.dirty = true;
-                return;
-            }
-            Action::CycleTheme => {
-                apply_action(state, Action::CycleTheme, effects);
-                return;
-            }
-            Action::MoveDown => {
-                scroll_detail_by(state, 1);
-                return;
-            }
-            Action::MoveUp => {
-                scroll_detail_by(state, -1);
-                return;
-            }
-            Action::ScrollDetailDown => {
-                scroll_detail_by(state, 2);
-                return;
-            }
-            Action::ScrollDetailUp => {
-                scroll_detail_by(state, -2);
-                return;
-            }
-            Action::HalfPageDown => {
-                scroll_detail_by(state, 10);
-                return;
-            }
-            Action::HalfPageUp => {
-                scroll_detail_by(state, -10);
-                return;
-            }
-            Action::GoTop => {
-                if state.detail_scroll != 0 {
-                    state.detail_scroll = 0;
-                    state.dirty = true;
-                }
-                return;
-            }
-            Action::GoBottom => {
-                let max_scroll = detail_max_scroll(state);
-                if state.detail_scroll != max_scroll {
-                    state.detail_scroll = max_scroll;
-                    state.dirty = true;
-                }
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    // Always support hardware navigation keys even if the user remapped vim keys.
-    match (key.code, key.modifiers) {
-        (KeyCode::Esc, _) => {
-            state.modal = None;
-            state.dirty = true;
-        }
-        (KeyCode::Down, KeyModifiers::NONE) => scroll_detail_by(state, 1),
-        (KeyCode::Up, KeyModifiers::NONE) => scroll_detail_by(state, -1),
-        (KeyCode::PageDown, _) => scroll_detail_by(state, 10),
-        (KeyCode::PageUp, _) => scroll_detail_by(state, -10),
-        (KeyCode::Home, KeyModifiers::NONE) => {
-            if state.detail_scroll != 0 {
-                state.detail_scroll = 0;
-                state.dirty = true;
-            }
-        }
-        (KeyCode::End, KeyModifiers::NONE) => {
-            let max_scroll = detail_max_scroll(state);
-            if state.detail_scroll != max_scroll {
-                state.detail_scroll = max_scroll;
-                state.dirty = true;
-            }
-        }
-        _ => {}
     }
 }
 
@@ -721,7 +943,37 @@ fn cycle_chip_filter(state: &mut AppState, delta: isize, effects: &mut Vec<Effec
     sync_remove_filter_from_chip(state);
     state.detail_scroll = 0;
     refresh_filtered_view(state, effects);
+    maybe_trigger_lazy_catalog_load(state, effects);
     state.dirty = true;
+}
+
+fn maybe_trigger_lazy_catalog_load(state: &mut AppState, effects: &mut Vec<Effect>) {
+    if state.active_tab != Tab::Install {
+        return;
+    }
+    if state.active_chip == ChipFilter::Aur
+        && state.has_aur_helper
+        && matches!(state.aur_catalog_state, AurCatalogState::Idle)
+    {
+        state.aur_catalog_state = AurCatalogState::Loading {
+            phase: "Checking AUR catalog cache...".to_owned(),
+            bytes_done: None,
+            bytes_total: None,
+        };
+        effects.push(Effect::LoadAurCatalog {
+            force_refresh: false,
+        });
+    } else if state.active_chip == ChipFilter::Flatpak
+        && state.has_flatpak
+        && matches!(state.flatpak_catalog_state, FlatpakCatalogState::Idle)
+    {
+        state.flatpak_catalog_state = FlatpakCatalogState::Loading {
+            phase: "Checking Flatpak catalog cache...".to_owned(),
+        };
+        effects.push(Effect::LoadFlatpakCatalog {
+            force_refresh: false,
+        });
+    }
 }
 
 fn refresh_filtered_view(state: &mut AppState, effects: &mut Vec<Effect>) {
@@ -800,1550 +1052,12 @@ fn apply_typed_changes(catalog: &mut Arc<Catalog>, applied: &[AppliedChange]) ->
                     pkg.installed_version = None;
                     pkg.explicit = false;
                     pkg.orphan = false;
+                    pkg.has_update = false;
+                    pkg.foreign = false;
                 }
             }
             changed.push(change.key.clone());
         }
     }
     changed
-}
-
-fn handle_confirm_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Effect>) {
-    let max_scroll = match &state.modal {
-        Some(ModalState::Confirm(confirm)) => confirm_max_scroll(state, confirm),
-        _ => return,
-    };
-    let Some(ModalState::Confirm(confirm)) = &mut state.modal else {
-        return;
-    };
-
-    if key.code == KeyCode::Esc {
-        state.modal = None;
-        state.dirty = true;
-        return;
-    }
-
-    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
-        if confirm.can_confirm() {
-            let plan = confirm.plan.clone();
-            let interactive = confirm.default_interactive;
-            state.last_exec_plan = Some(plan.clone());
-            state.modal = None;
-            state.dirty = true;
-            effects.push(Effect::ExecutePlan { plan, interactive });
-        } else {
-            state.status_notice = Some(if !confirm.plan.conflicts.is_empty() {
-                "Cannot confirm while unresolved conflicts exist.".to_owned()
-            } else {
-                "Type exact CONFIRM in uppercase to authorize protected package removal.".to_owned()
-            });
-            state.dirty = true;
-        }
-        return;
-    }
-
-    if key.code == KeyCode::Char('i')
-        && key.modifiers == KeyModifiers::NONE
-        && confirm.can_confirm()
-    {
-        let plan = confirm.plan.clone();
-        state.last_exec_plan = Some(plan.clone());
-        state.modal = None;
-        state.dirty = true;
-        effects.push(Effect::ExecutePlan {
-            plan,
-            interactive: true,
-        });
-        return;
-    }
-
-    let scroll_delta: Option<isize> = match (key.code, key.modifiers) {
-        (KeyCode::Down, KeyModifiers::NONE) => Some(1),
-        (KeyCode::Up, KeyModifiers::NONE) => Some(-1),
-        (KeyCode::PageDown, _) => Some(8),
-        (KeyCode::PageUp, _) => Some(-8),
-        (KeyCode::Char('j'), KeyModifiers::NONE) if !confirm.requires_confirm_word() => Some(1),
-        (KeyCode::Char('k'), KeyModifiers::NONE) if !confirm.requires_confirm_word() => Some(-1),
-        (KeyCode::Char('g'), KeyModifiers::NONE) if !confirm.requires_confirm_word() => {
-            if confirm.scroll_offset != 0 {
-                confirm.scroll_offset = 0;
-                state.dirty = true;
-            }
-            return;
-        }
-        (KeyCode::Char('G'), _) if !confirm.requires_confirm_word() => {
-            if confirm.scroll_offset != max_scroll {
-                confirm.scroll_offset = max_scroll;
-                state.dirty = true;
-            }
-            return;
-        }
-        _ => None,
-    };
-    if let Some(delta) = scroll_delta {
-        let next = if delta >= 0 {
-            confirm
-                .scroll_offset
-                .saturating_add(delta as usize)
-                .min(max_scroll)
-        } else {
-            confirm.scroll_offset.saturating_sub(delta.unsigned_abs())
-        };
-        if next != confirm.scroll_offset {
-            confirm.scroll_offset = next;
-            state.dirty = true;
-        }
-        return;
-    }
-
-    if confirm.requires_confirm_word()
-        && let Some(req) = map_text_input_request(&key)
-        && let Some(changed) = confirm.confirm_input.handle(req)
-        && (changed.value || changed.cursor)
-    {
-        state.dirty = true;
-    }
-}
-
-fn handle_password_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Effect>) {
-    let Some(ModalState::Password(pw)) = &mut state.modal else {
-        return;
-    };
-
-    if key.code == KeyCode::Esc {
-        pw.input.reset();
-        state.modal = None;
-        state.status_notice = Some("Authentication cancelled.".to_owned());
-        state.dirty = true;
-        return;
-    }
-
-    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
-        let password = pw.input.take();
-        let plan = pw.pending_plan.clone();
-        let interactive = pw.pending_interactive;
-        state.modal = None;
-        state.dirty = true;
-        effects.push(Effect::SubmitSudoPassword {
-            plan,
-            interactive,
-            password,
-        });
-        return;
-    }
-
-    if let Some(req) = map_text_input_request(&key) {
-        let prev_len = pw.input.char_count();
-        let prev_cur = pw.input.cursor();
-        match req {
-            InputRequest::InsertChar(c) => pw.input.insert_char(c),
-            InputRequest::DeletePrevChar => pw.input.delete_prev_char(),
-            InputRequest::DeleteNextChar => pw.input.delete_next_char(),
-            InputRequest::GoToPrevChar => pw.input.move_left(),
-            InputRequest::GoToNextChar => pw.input.move_right(),
-            InputRequest::GoToStart => pw.input.move_start(),
-            InputRequest::GoToEnd => pw.input.move_end(),
-            InputRequest::DeletePrevWord => pw.input.delete_prev_word(),
-            InputRequest::DeleteFromStart => pw.input.delete_from_start(),
-            _ => {}
-        }
-        if pw.input.char_count() != prev_len || pw.input.cursor() != prev_cur {
-            state.dirty = true;
-        }
-    }
-}
-
-fn handle_exec_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Effect>) {
-    let Some(ModalState::Exec(exec)) = &mut state.modal else {
-        return;
-    };
-
-    if exec.running && exec.interactive {
-        if key.modifiers == KeyModifiers::CTRL && matches!(key.code, KeyCode::Char(']')) {
-            exec.interactive = false;
-            state.dirty = true;
-            return;
-        }
-        if let Some(bytes) = encode_key_for_pty(&key) {
-            effects.push(Effect::TermWrite(bytes));
-        }
-        return;
-    }
-
-    // Inline double-confirm guard for cancelling an active transaction via `c`.
-    if exec.running && exec.confirm_cancel {
-        exec.confirm_cancel = false;
-        state.dirty = true;
-        if matches!(
-            (key.code, key.modifiers),
-            (KeyCode::Char('y' | 'Y' | 'c'), KeyModifiers::NONE)
-                | (KeyCode::Char('c'), KeyModifiers::CTRL)
-        ) {
-            effects.push(Effect::CancelExec);
-        }
-        return;
-    }
-
-    match (key.code, key.modifiers) {
-        (KeyCode::Char('t'), KeyModifiers::NONE) => {
-            exec.term_expanded = !exec.term_expanded;
-            exec.full_log_view = false;
-            state.dirty = true;
-        }
-        (KeyCode::Char('l'), KeyModifiers::NONE) if !exec.running => {
-            if exec.full_log_view && exec.term_expanded {
-                exec.full_log_view = false;
-                exec.term_expanded = false;
-                exec.scroll_offset = 0;
-                state.dirty = true;
-                effects.push(Effect::TermScroll(0));
-            } else {
-                let top = exec.term_snapshot.as_ref().map_or(0, |s| s.scrollback_len);
-                exec.full_log_view = true;
-                exec.term_expanded = true;
-                exec.scroll_offset = top;
-                state.dirty = true;
-                effects.push(Effect::TermScroll(top));
-            }
-        }
-        (KeyCode::Char('i'), KeyModifiers::NONE) if exec.running => {
-            exec.interactive = true;
-            exec.term_expanded = true;
-            state.dirty = true;
-        }
-        (KeyCode::Char('r'), KeyModifiers::NONE)
-            if !exec.running && exec.completion.as_ref().is_some_and(|c| !c.success) =>
-        {
-            if let Some(plan) = exec.origin_plan.clone() {
-                state.modal = None;
-                state.dirty = true;
-                effects.push(Effect::ExecutePlan {
-                    plan,
-                    interactive: true,
-                });
-            }
-        }
-        (KeyCode::PageUp, _) => {
-            let max_scroll = exec.term_snapshot.as_ref().map_or(0, |s| s.scrollback_len);
-            let next = exec.scroll_offset.saturating_add(5).min(max_scroll);
-            if next != exec.scroll_offset {
-                exec.scroll_offset = next;
-                state.dirty = true;
-                effects.push(Effect::TermScroll(next));
-            }
-        }
-        (KeyCode::PageDown, _) => {
-            let next = exec.scroll_offset.saturating_sub(5);
-            if next != exec.scroll_offset {
-                exec.scroll_offset = next;
-                state.dirty = true;
-                effects.push(Effect::TermScroll(next));
-            }
-        }
-        (KeyCode::Char('c'), KeyModifiers::NONE) if exec.running => {
-            exec.confirm_cancel = true;
-            state.dirty = true;
-        }
-        (KeyCode::Char('c'), KeyModifiers::CTRL) if exec.running => {
-            effects.push(Effect::CancelExec);
-        }
-        (KeyCode::Esc | KeyCode::Enter, KeyModifiers::NONE) if !exec.running => {
-            state.modal = None;
-            state.dirty = true;
-        }
-        _ => {}
-    }
-}
-
-fn encode_key_for_pty(key: &KeyEvent) -> Option<Vec<u8>> {
-    if key.modifiers.ctrl
-        && let KeyCode::Char(c) = key.code
-    {
-        let byte = (c.to_ascii_lowercase() as u8) & 0x1f;
-        return Some(vec![byte]);
-    }
-    match key.code {
-        KeyCode::Char(c) => {
-            let mut buf = [0u8; 4];
-            let s = c.encode_utf8(&mut buf);
-            Some(s.as_bytes().to_vec())
-        }
-        KeyCode::Enter => Some(b"\r".to_vec()),
-        KeyCode::Backspace => Some(b"\x7f".to_vec()),
-        KeyCode::Tab => Some(b"\t".to_vec()),
-        KeyCode::Esc => Some(b"\x1b".to_vec()),
-        KeyCode::Up => Some(b"\x1b[A".to_vec()),
-        KeyCode::Down => Some(b"\x1b[B".to_vec()),
-        KeyCode::Right => Some(b"\x1b[C".to_vec()),
-        KeyCode::Left => Some(b"\x1b[D".to_vec()),
-        KeyCode::Home => Some(b"\x1b[H".to_vec()),
-        KeyCode::End => Some(b"\x1b[F".to_vec()),
-        KeyCode::Delete => Some(b"\x1b[3~".to_vec()),
-        _ => None,
-    }
-}
-
-fn apply_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) {
-    match action {
-        Action::MoveDown => move_selection(state, 1, effects),
-        Action::MoveUp => move_selection(state, -1, effects),
-        Action::PrevFilter => cycle_chip_filter(state, -1, effects),
-        Action::NextFilter => cycle_chip_filter(state, 1, effects),
-        Action::ScrollDetailDown => {
-            scroll_detail_by(state, 2);
-        }
-        Action::ScrollDetailUp => {
-            scroll_detail_by(state, -2);
-        }
-        Action::HalfPageDown => move_selection(state, 10, effects),
-        Action::HalfPageUp => move_selection(state, -10, effects),
-        Action::GoTop => {
-            if !state.filtered.is_empty() && state.selected_idx != Some(0) {
-                state.selected_idx = Some(0);
-                state.detail_scroll = 0;
-                state.dirty = true;
-                maybe_request_detail(state, effects);
-            }
-        }
-        Action::GoBottom => {
-            if let Some(last) = state.filtered.len().checked_sub(1)
-                && state.selected_idx != Some(last)
-            {
-                state.selected_idx = Some(last);
-                state.detail_scroll = 0;
-                state.dirty = true;
-                maybe_request_detail(state, effects);
-            }
-        }
-        Action::NextTab => switch_tab(state, state.active_tab.next(), effects),
-        Action::PrevTab => switch_tab(state, state.active_tab.prev(), effects),
-        Action::SwitchTab(tab) => switch_tab(state, tab, effects),
-        Action::FocusSearch => {
-            state.focus = FocusPane::Search;
-            state.dirty = true;
-        }
-        Action::ToggleDetail => {
-            if LayoutBreakpoint::from_width(state.viewport.0) == LayoutBreakpoint::Wide {
-                if matches!(state.modal, Some(ModalState::DetailOverlay)) {
-                    state.modal = None;
-                } else {
-                    state.status_notice =
-                        Some("Package Info pane is already visible on wide screens.".to_owned());
-                }
-                state.dirty = true;
-                return;
-            }
-            state.modal = match state.modal {
-                Some(ModalState::DetailOverlay) => None,
-                _ => Some(ModalState::DetailOverlay),
-            };
-            state.dirty = true;
-        }
-        Action::ToggleHelp => {
-            state.modal = match state.modal {
-                Some(ModalState::Help) => None,
-                _ => Some(ModalState::Help),
-            };
-            state.dirty = true;
-        }
-        Action::CycleTheme => {
-            state.cycle_theme();
-            state.status_notice = Some(format!("Theme: {}", state.theme.display_name));
-            state.dirty = true;
-            effects.push(Effect::SaveTheme(ThemeId::parse(&state.theme.id)));
-        }
-        Action::ToggleReducedMotion => {
-            state.reduced_motion = !state.reduced_motion;
-            state.status_notice = Some(if state.reduced_motion {
-                "Reduced motion enabled".to_owned()
-            } else {
-                "Reduced motion disabled".to_owned()
-            });
-            state.dirty = true;
-        }
-        Action::ToggleMark => {
-            if let Some((_, pkg)) = state.selected_package() {
-                let key = pkg.key.clone();
-                if !state.marked.remove(&key) {
-                    state.marked.insert(key);
-                }
-                state.recompute_queue_size();
-                state.dirty = true;
-            }
-        }
-        Action::RefreshCatalog => {
-            state.catalog_loading = true;
-            state.status_notice = Some("Refreshing package catalog...".to_owned());
-            state.dirty = true;
-            effects.push(Effect::RefreshCatalog);
-        }
-        Action::CycleRemoveFilter => {
-            if state.active_tab != Tab::Remove {
-                state.active_tab = Tab::Remove;
-                state.active_chip = ChipFilter::All;
-                state.remove_filter = RemoveFilter::All;
-                state.recompute_chips();
-                state.recompute_queue_size();
-            }
-            // Cycle strictly through visible state chips so `active_chip` and chip bar never desync.
-            let visible_filters: Vec<RemoveFilter> = RemoveFilter::ALL
-                .into_iter()
-                .filter(|rf| {
-                    let chip = match rf {
-                        RemoveFilter::All => ChipFilter::All,
-                        RemoveFilter::Explicit => ChipFilter::Explicit,
-                        RemoveFilter::Orphans => ChipFilter::Orphans,
-                        RemoveFilter::Foreign => ChipFilter::Foreign,
-                    };
-                    state.available_chips.contains(&chip)
-                })
-                .collect();
-            let cur_pos = visible_filters
-                .iter()
-                .position(|&rf| rf == state.remove_filter)
-                .unwrap_or(0);
-            let next_filter = if visible_filters.is_empty() {
-                RemoveFilter::All
-            } else {
-                visible_filters[(cur_pos + 1) % visible_filters.len()]
-            };
-            state.remove_filter = next_filter;
-            state.active_chip = match state.remove_filter {
-                RemoveFilter::All => ChipFilter::All,
-                RemoveFilter::Explicit => ChipFilter::Explicit,
-                RemoveFilter::Orphans => ChipFilter::Orphans,
-                RemoveFilter::Foreign => ChipFilter::Foreign,
-            };
-            state.detail_scroll = 0;
-            state.status_notice = Some(format!("Remove filter: {}", state.remove_filter.label()));
-            refresh_filtered_view(state, effects);
-            state.dirty = true;
-        }
-        Action::SystemUpgrade => {
-            if state.catalog.packages.is_empty() {
-                state.status_notice =
-                    Some("No packages loaded yet — wait for sync or press r.".to_owned());
-                state.dirty = true;
-                return;
-            }
-            state.planning = true;
-            state.status_notice = Some("Planning full system upgrade...".to_owned());
-            state.dirty = true;
-            effects.push(Effect::PlanTransaction(TxRequest {
-                install: Vec::new(),
-                remove: Vec::new(),
-                upgrade: true,
-            }));
-        }
-        Action::PrimaryAction => {
-            if state.catalog.packages.is_empty() {
-                state.status_notice =
-                    Some("No packages loaded yet — wait for sync or press r.".to_owned());
-                state.dirty = true;
-                return;
-            }
-            let targets: Vec<PkgKey> = if !state.marked.is_empty() {
-                state.marked.iter().cloned().collect()
-            } else if let Some((_, pkg)) = state.selected_package() {
-                vec![pkg.key.clone()]
-            } else {
-                Vec::new()
-            };
-
-            let mut keep_notice = false;
-            let req = match state.active_tab {
-                Tab::Install => {
-                    if targets.is_empty() {
-                        state.status_notice = Some("No package selected.".to_owned());
-                        state.dirty = true;
-                        return;
-                    }
-                    TxRequest {
-                        install: targets,
-                        remove: Vec::new(),
-                        upgrade: false,
-                    }
-                }
-                Tab::Remove => {
-                    if targets.is_empty() {
-                        state.status_notice = Some("No installed package selected.".to_owned());
-                        state.dirty = true;
-                        return;
-                    }
-                    TxRequest {
-                        install: Vec::new(),
-                        remove: targets,
-                        upgrade: false,
-                    }
-                }
-                Tab::Updates => {
-                    if state.marked.is_empty() {
-                        TxRequest {
-                            install: Vec::new(),
-                            remove: Vec::new(),
-                            upgrade: true,
-                        }
-                    } else if state.marked.iter().any(|k| k.backend == BackendId::Arch) {
-                        state.status_notice = Some(
-                            "Arch prohibits partial upgrades — planning full system upgrade (-Syu)."
-                                .to_owned(),
-                        );
-                        keep_notice = true;
-                        TxRequest {
-                            install: Vec::new(),
-                            remove: Vec::new(),
-                            upgrade: true,
-                        }
-                    } else {
-                        // APT/DNF (and other backends allowing selective upgrades) update the marked set.
-                        TxRequest {
-                            install: targets,
-                            remove: Vec::new(),
-                            upgrade: false,
-                        }
-                    }
-                }
-            };
-
-            state.planning = true;
-            if !keep_notice {
-                state.status_notice = Some("Computing dry-run transaction plan...".to_owned());
-            }
-            state.dirty = true;
-            effects.push(Effect::PlanTransaction(req));
-        }
-        Action::BackOut => {
-            if state.modal.is_some() {
-                state.modal = None;
-                state.dirty = true;
-            } else if state.focus == FocusPane::Search {
-                state.focus = FocusPane::List;
-                state.dirty = true;
-            } else if !state.search_input.value().is_empty() {
-                state.search_input.reset();
-                state.parsed_query = QueryAst::default();
-                refresh_filtered_view(state, effects);
-                state.dirty = true;
-            } else if !state.marked.is_empty() {
-                state.marked.clear();
-                state.recompute_queue_size();
-                state.dirty = true;
-            }
-        }
-        Action::Quit => {
-            state.should_quit = true;
-            state.dirty = true;
-            effects.push(Effect::Exit);
-        }
-    }
-}
-
-fn move_selection(state: &mut AppState, delta: isize, effects: &mut Vec<Effect>) {
-    let len = state.filtered.len();
-    if len == 0 {
-        return;
-    }
-    let current = state.selected_idx.unwrap_or(0) as isize;
-    let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
-    if state.selected_idx != Some(next) {
-        state.selected_idx = Some(next);
-        state.detail_scroll = 0;
-        state.dirty = true;
-        maybe_request_detail(state, effects);
-    }
-}
-
-fn handle_search_input(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Effect>) {
-    if let Some(req) = map_text_input_request(&key)
-        && let Some(changed) = state.search_input.handle(req)
-    {
-        if changed.value {
-            state.parsed_query = parse_query(state.search_input.value());
-            refresh_filtered_view(state, effects);
-        }
-        if changed.value || changed.cursor {
-            state.dirty = true;
-        }
-    }
-}
-
-fn map_text_input_request(key: &KeyEvent) -> Option<InputRequest> {
-    match (key.code, key.modifiers) {
-        (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            Some(InputRequest::InsertChar(c))
-        }
-        (KeyCode::Backspace, KeyModifiers::NONE) => Some(InputRequest::DeletePrevChar),
-        (KeyCode::Delete, KeyModifiers::NONE) => Some(InputRequest::DeleteNextChar),
-        (KeyCode::Left, KeyModifiers::NONE) => Some(InputRequest::GoToPrevChar),
-        (KeyCode::Right, KeyModifiers::NONE) => Some(InputRequest::GoToNextChar),
-        (KeyCode::Home, KeyModifiers::NONE) | (KeyCode::Char('a'), KeyModifiers::CTRL) => {
-            Some(InputRequest::GoToStart)
-        }
-        (KeyCode::End, KeyModifiers::NONE) | (KeyCode::Char('e'), KeyModifiers::CTRL) => {
-            Some(InputRequest::GoToEnd)
-        }
-        (KeyCode::Char('w'), KeyModifiers::CTRL) | (KeyCode::Backspace, KeyModifiers::CTRL) => {
-            Some(InputRequest::DeletePrevWord)
-        }
-        (KeyCode::Char('u'), KeyModifiers::CTRL) => Some(InputRequest::DeleteFromStart),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use rig_core::{BackendId, ColorMode, IconMode, Package, PkgKey, PkgScope, ThemeId};
-
-    use super::*;
-    use crate::theme::{ColorDepth, detect_icon_mode, resolve_theme};
-
-    fn test_state() -> AppState {
-        let theme = resolve_theme(&ThemeId::TokyoNight, ColorDepth::Truecolor);
-        let icons = detect_icon_mode(
-            IconMode::Unicode,
-            Some("xterm-256color"),
-            Some("C.UTF-8"),
-            None,
-        );
-        let mut state = AppState::new(
-            "cachyos",
-            "0 backends",
-            theme,
-            ColorDepth::Truecolor,
-            icons,
-            false,
-        );
-        let _ = ColorMode::Auto;
-        state.dirty = false;
-        state
-    }
-
-    #[test]
-    fn esc_backs_out_innermost_layer_and_never_quits() {
-        let mut state = test_state();
-        update(&mut state, Msg::Key(KeyEvent::ch('?')));
-        assert_eq!(state.modal, Some(ModalState::Help));
-
-        update(&mut state, Msg::Key(KeyEvent::ch('/')));
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
-        assert_eq!(state.modal, None);
-        assert!(!state.should_quit);
-
-        update(&mut state, Msg::Key(KeyEvent::ch('/')));
-        assert_eq!(state.focus, FocusPane::Search);
-        update(&mut state, Msg::Key(KeyEvent::ch('r')));
-        update(&mut state, Msg::Key(KeyEvent::ch('g')));
-        assert_eq!(state.search_input.value(), "rg");
-
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
-        assert_eq!(state.focus, FocusPane::List);
-        assert_eq!(state.search_input.value(), "rg");
-
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
-        assert_eq!(state.search_input.value(), "");
-
-        let effects = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
-        assert!(effects.is_empty());
-        assert!(!state.should_quit);
-    }
-
-    #[test]
-    fn tabs_cycle_and_q_quits_only_from_top_level() {
-        let mut state = test_state();
-        assert_eq!(state.active_tab, Tab::Install);
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Tab)));
-        assert_eq!(state.active_tab, Tab::Remove);
-        update(&mut state, Msg::Key(KeyEvent::ch('3')));
-        assert_eq!(state.active_tab, Tab::Updates);
-
-        update(&mut state, Msg::Key(KeyEvent::ch('/')));
-        update(&mut state, Msg::Key(KeyEvent::ch('q')));
-        assert!(!state.should_quit);
-        assert_eq!(state.search_input.value(), "q");
-
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
-        let effects = update(&mut state, Msg::Key(KeyEvent::ch('q')));
-        assert!(state.should_quit);
-        assert_eq!(effects, vec![Effect::Exit]);
-    }
-
-    #[test]
-    fn rt26_typed_applied_changes_reconcile_catalog_directly() {
-        let mut state = test_state();
-        let key = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "pkg-alpha");
-        let cat = Catalog {
-            distro_id: "cachyos".into(),
-            packages: vec![Package {
-                key: key.clone(),
-                version: "2.0.0-1".into(),
-                installed_version: None,
-                desc: "test entry".into(),
-                installed_size: None,
-                download_size: None,
-                installed: false,
-                explicit: false,
-                orphan: false,
-                foreign: false,
-                has_update: false,
-            }],
-            repo_counts: Vec::new(),
-        };
-        update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
-        update(
-            &mut state,
-            Msg::ExecStarted {
-                command_label: "test-tx".into(),
-                interactive: false,
-            },
-        );
-        update(
-            &mut state,
-            Msg::ExecFinished {
-                exit_code: Some(0),
-                interrupted: false,
-                success: true,
-                tail_lines: Vec::new(),
-                applied: vec![AppliedChange {
-                    op: TxOp::Install,
-                    key,
-                    old_ver: None,
-                    new_ver: Some("2.0.0-1".into()),
-                }],
-            },
-        );
-        assert!(state.catalog.packages[0].installed);
-        assert_eq!(
-            state.catalog.packages[0].installed_version.as_deref(),
-            Some("2.0.0-1")
-        );
-    }
-
-    #[test]
-    fn rt08_exec_tick_never_fabricates_determinate_progress() {
-        let mut state = test_state();
-        update(
-            &mut state,
-            Msg::ExecStarted {
-                command_label: "stalled-cmd".into(),
-                interactive: false,
-            },
-        );
-        update(
-            &mut state,
-            Msg::ExecTick {
-                elapsed: Duration::from_secs(60),
-            },
-        );
-        let Some(ModalState::Exec(exec)) = &state.modal else {
-            panic!("expected Exec modal");
-        };
-        assert_eq!(exec.progress.elapsed, Duration::from_secs(60));
-        assert_eq!(exec.progress.finished_pkgs, 0);
-        assert!(matches!(
-            &exec.progress.phases[0].status,
-            PhaseStatus::Active(rig_core::ProgressSignal::Indeterminate { .. })
-        ));
-    }
-
-    #[test]
-    fn protected_package_removal_requires_exact_confirm_word() {
-        let mut state = test_state();
-        let linux_key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "linux");
-        let plan = TxPlan {
-            to_remove: vec![linux_key.clone()],
-            ..TxPlan::default()
-        };
-        update(
-            &mut state,
-            Msg::TxPlanReady {
-                request: TxRequest {
-                    install: Vec::new(),
-                    remove: vec![linux_key.clone()],
-                    upgrade: false,
-                },
-                plan: plan.clone(),
-                protected_targets: vec![linux_key],
-            },
-        );
-        // Pressing Enter before typing CONFIRM must NOT emit ExecutePlan!
-        let effects = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
-        assert!(effects.is_empty());
-
-        for ch in "CONFIR".chars() {
-            let eff = update(&mut state, Msg::Key(KeyEvent::ch(ch)));
-            assert!(eff.is_empty());
-        }
-        let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
-        assert!(eff.is_empty());
-
-        update(&mut state, Msg::Key(KeyEvent::ch('M')));
-        let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
-        assert_eq!(
-            eff,
-            vec![Effect::ExecutePlan {
-                plan,
-                interactive: false,
-            }]
-        );
-        assert!(state.modal.is_none());
-    }
-
-    #[test]
-    fn updates_refreshed_updates_target_version_and_counts() {
-        let mut state = test_state();
-        let key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "curl");
-        let alt_key = PkgKey::new(BackendId::Apt, "main", PkgScope::System, "curl");
-        let cat = Catalog {
-            distro_id: "cachyos".into(),
-            packages: vec![
-                Package {
-                    key: key.clone(),
-                    version: "8.10.0-1".into(),
-                    installed_version: Some("8.10.0-1".into()),
-                    desc: "URL transfer tool".into(),
-                    installed_size: Some(rig_core::ByteSize(1_048_576)),
-                    download_size: None,
-                    installed: true,
-                    explicit: true,
-                    orphan: false,
-                    foreign: false,
-                    has_update: false,
-                },
-                Package {
-                    key: alt_key.clone(),
-                    version: "8.10.0-1".into(),
-                    installed_version: Some("8.10.0-1".into()),
-                    desc: "URL transfer tool (apt)".into(),
-                    installed_size: Some(rig_core::ByteSize(1_048_576)),
-                    download_size: None,
-                    installed: true,
-                    explicit: true,
-                    orphan: false,
-                    foreign: false,
-                    has_update: false,
-                },
-            ],
-            repo_counts: Vec::new(),
-        };
-        update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
-        let id_after_load = state.catalog_id;
-        assert_eq!(state.counts.updates, 0);
-
-        state.detail_cache.insert(key.clone(), PkgDetail::default());
-        let mut updates = BTreeMap::new();
-        updates.insert(key.clone(), "8.11.0-1".to_owned());
-        update(&mut state, Msg::UpdatesRefreshed(updates.clone()));
-
-        assert_eq!(state.counts.updates, 1);
-        assert!(state.catalog.packages[0].has_update);
-        assert!(!state.catalog.packages[1].has_update); // canonical PkgKey isolation
-        assert_eq!(
-            state.catalog.packages[0].installed_version.as_deref(),
-            Some("8.10.0-1")
-        );
-        assert_eq!(state.catalog.packages[0].version.as_str(), "8.11.0-1");
-        assert!(!state.detail_cache.contains_key(&key)); // invalidated
-        assert!(state.catalog_id > id_after_load);
-
-        // Repeating identical updates is a no-op (no catalog_id bump or Arc::make_mut clone).
-        let id_before_noop = state.catalog_id;
-        let ptr_before = Arc::as_ptr(&state.catalog);
-        update(&mut state, Msg::UpdatesRefreshed(updates));
-        assert_eq!(state.catalog_id, id_before_noop);
-        assert_eq!(Arc::as_ptr(&state.catalog), ptr_before);
-
-        // Removing key from authoritative map resets stale has_update back to false.
-        update(&mut state, Msg::UpdatesRefreshed(BTreeMap::new()));
-        assert_eq!(state.counts.updates, 0);
-        assert!(!state.catalog.packages[0].has_update);
-        assert_eq!(state.catalog.packages[0].version.as_str(), "8.10.0-1");
-    }
-
-    #[test]
-    fn rt23_stale_sync_generation_is_ignored() {
-        let mut state = test_state();
-        let make_cat = |pkg_name: &str| {
-            Arc::new(Catalog {
-                distro_id: "cachyos".into(),
-                packages: vec![Package {
-                    key: PkgKey::new(BackendId::Arch, "core", PkgScope::System, pkg_name),
-                    version: "1.0.0-1".into(),
-                    installed_version: None,
-                    desc: String::new().into(),
-                    installed_size: None,
-                    download_size: None,
-                    installed: false,
-                    explicit: false,
-                    orphan: false,
-                    foreign: false,
-                    has_update: false,
-                }],
-                repo_counts: Vec::new(),
-            })
-        };
-
-        update(&mut state, Msg::SyncStarted(1));
-        update(&mut state, Msg::SyncStarted(2));
-        update(
-            &mut state,
-            Msg::CatalogLoadedGen {
-                generation: 2,
-                catalog: Box::new(make_cat("gen2-pkg")),
-            },
-        );
-        update(
-            &mut state,
-            Msg::CatalogLoadedGen {
-                generation: 1,
-                catalog: Box::new(make_cat("stale-gen1-pkg")),
-            },
-        );
-        assert_eq!(state.catalog.packages[0].key.name, "gen2-pkg");
-    }
-
-    #[test]
-    fn password_modal_clears_secret_buffer_on_submit_and_esc() {
-        let mut state = test_state();
-        let plan = TxPlan::default();
-        update(
-            &mut state,
-            Msg::RequestSudoPassword {
-                plan: plan.clone(),
-                interactive: false,
-                error: None,
-            },
-        );
-        for ch in "hunter2".chars() {
-            update(&mut state, Msg::Key(KeyEvent::ch(ch)));
-        }
-        let debug_str = format!("{:?}", state.modal);
-        assert!(!debug_str.contains("hunter2"));
-
-        let effects = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
-        assert_eq!(
-            effects,
-            vec![Effect::SubmitSudoPassword {
-                plan: plan.clone(),
-                interactive: false,
-                password: Zeroizing::new("hunter2".to_owned()),
-            }]
-        );
-        let eff_dbg = format!("{effects:?}");
-        assert!(!eff_dbg.contains("hunter2"));
-        assert!(state.modal.is_none());
-
-        // Also test Esc reset + cursor editing.
-        update(
-            &mut state,
-            Msg::RequestSudoPassword {
-                plan,
-                interactive: false,
-                error: None,
-            },
-        );
-        for ch in "abcd".chars() {
-            update(&mut state, Msg::Key(KeyEvent::ch(ch)));
-        }
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Left)));
-        update(&mut state, Msg::Key(KeyEvent::ch('X')));
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Backspace)));
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::End)));
-        if let Some(ModalState::Password(pw)) = &state.modal {
-            assert_eq!(pw.input.expose_for_test(), "abcd");
-        } else {
-            panic!("expected password modal");
-        }
-        let esc_eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
-        assert!(esc_eff.is_empty());
-        assert!(state.modal.is_none());
-    }
-
-    #[test]
-    fn detail_overlay_wide_guard_and_medium_scrolling() {
-        let mut state = test_state();
-        state.viewport = (120, 40);
-        let detail = PkgDetail {
-            depends: (0..40).map(|i| format!("dep-{i}").into()).collect(),
-            optional_deps: (0..20)
-                .map(|i| format!("opt-{i}: optional feature {i}").into())
-                .collect(),
-            ..Default::default()
-        };
-        let key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "bigpkg");
-        let cat = Catalog {
-            distro_id: "arch".into(),
-            packages: vec![Package {
-                key: key.clone(),
-                version: "1.0.0-1".into(),
-                installed_version: Some("1.0.0-1".into()),
-                desc: "A package with lots of metadata and dependencies".into(),
-                installed_size: Some(rig_core::ByteSize(1024)),
-                download_size: Some(rig_core::ByteSize(512)),
-                installed: true,
-                explicit: true,
-                orphan: false,
-                foreign: false,
-                has_update: false,
-            }],
-            repo_counts: Vec::new(),
-        };
-        update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
-        update(
-            &mut state,
-            Msg::DetailLoaded {
-                key,
-                detail: Box::new(detail),
-            },
-        );
-
-        // Wide viewport: NEVER enter invisible blocking DetailOverlay!
-        update(&mut state, Msg::Key(KeyEvent::ch('d')));
-        assert_eq!(state.modal, None);
-        assert!(
-            state
-                .status_notice
-                .as_deref()
-                .is_some_and(|n| n.contains("wide"))
-        );
-
-        // Medium viewport: opens DetailOverlay and j/k/J/K/PgDn/PgUp/g/G scroll it cleanly.
-        update(&mut state, Msg::Resize(96, 26));
-        update(&mut state, Msg::Key(KeyEvent::ch('d')));
-        assert_eq!(state.modal, Some(ModalState::DetailOverlay));
-
-        update(&mut state, Msg::Key(KeyEvent::ch('j')));
-        assert_eq!(state.detail_scroll, 1);
-        update(&mut state, Msg::Key(KeyEvent::ch('J')));
-        assert_eq!(state.detail_scroll, 3);
-        update(&mut state, Msg::Key(KeyEvent::ch('k')));
-        assert_eq!(state.detail_scroll, 2);
-        update(&mut state, Msg::Key(KeyEvent::ch('K')));
-        assert_eq!(state.detail_scroll, 0);
-
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::PageDown)));
-        let max_s = detail_max_scroll(&state);
-        assert!(max_s > 0);
-        assert!(state.detail_scroll <= max_s);
-        update(&mut state, Msg::Key(KeyEvent::ch('G')));
-        assert_eq!(state.detail_scroll, max_s);
-        update(&mut state, Msg::Key(KeyEvent::ch('g')));
-        assert_eq!(state.detail_scroll, 0);
-
-        // Resizing to Wide automatically closes open DetailOverlay.
-        update(&mut state, Msg::Resize(130, 40));
-        assert_eq!(state.modal, None);
-    }
-
-    #[test]
-    fn mouse_wheel_routes_by_modal_and_clicks_hit_targets() {
-        let mut state = test_state();
-        state.viewport = (120, 40);
-        let mut packages = Vec::new();
-        for i in 0..10 {
-            packages.push(Package {
-                key: PkgKey::new(
-                    BackendId::Arch,
-                    if i < 5 { "core" } else { "extra" },
-                    PkgScope::System,
-                    format!("pkg-{i:02}"),
-                ),
-                version: "1.0-1".into(),
-                installed_version: (i < 3).then(|| "1.0-1".into()),
-                desc: "desc".into(),
-                installed_size: Some(rig_core::ByteSize(1024)),
-                download_size: Some(rig_core::ByteSize(512)),
-                installed: i < 3,
-                explicit: i < 3,
-                orphan: false,
-                foreign: false,
-                has_update: false,
-            });
-        }
-        let mut cat = Catalog {
-            distro_id: "arch".into(),
-            packages,
-            repo_counts: Vec::new(),
-        };
-        cat.recompute_repo_counts();
-        update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
-        assert_eq!(state.selected_idx, Some(0));
-
-        // Left-click tab Remove.
-        let layout = crate::view::LayoutRects::compute(
-            &state,
-            ratatui_core::layout::Rect::new(0, 0, 120, 40),
-        );
-        let rem_tab = layout.tabs.iter().find(|t| t.tab == Tab::Remove).unwrap();
-        update(
-            &mut state,
-            Msg::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: rem_tab.rect.x,
-                row: rem_tab.rect.y,
-            }),
-        );
-        assert_eq!(state.active_tab, Tab::Remove);
-
-        // Switch back to Install by clicking tab.
-        let ins_tab = layout.tabs.iter().find(|t| t.tab == Tab::Install).unwrap();
-        update(
-            &mut state,
-            Msg::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ins_tab.rect.x,
-                row: ins_tab.rect.y,
-            }),
-        );
-        assert_eq!(state.active_tab, Tab::Install);
-
-        // Left-click row 2.
-        let layout = crate::view::LayoutRects::compute(
-            &state,
-            ratatui_core::layout::Rect::new(0, 0, 120, 40),
-        );
-        update(
-            &mut state,
-            Msg::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: layout.list_rows_area.x + 2,
-                row: layout.list_rows_area.y + 2,
-            }),
-        );
-        assert_eq!(state.selected_idx, Some(2));
-
-        // Left-click Installed chip.
-        let inst_chip_idx = state
-            .available_chips
-            .iter()
-            .position(|c| *c == ChipFilter::Installed)
-            .unwrap();
-        let chip_hit = layout
-            .chips
-            .iter()
-            .find(|c| c.index == inst_chip_idx)
-            .unwrap();
-        update(
-            &mut state,
-            Msg::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: chip_hit.rect.x,
-                row: chip_hit.rect.y,
-            }),
-        );
-        assert_eq!(state.active_chip, ChipFilter::Installed);
-        assert_eq!(state.filtered.len(), 3);
-
-        // Wheel events must NOT leak when Help/Confirm/Password is open.
-        state.selected_idx = Some(0);
-        update(&mut state, Msg::Key(KeyEvent::ch('?')));
-        update(
-            &mut state,
-            Msg::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: layout.list_rows_area.x + 1,
-                row: layout.list_rows_area.y + 1,
-            }),
-        );
-        assert_eq!(state.selected_idx, Some(0));
-        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
-
-        // Exec modal routes wheel events to TermScroll.
-        update(
-            &mut state,
-            Msg::ExecStarted {
-                command_label: "test".into(),
-                interactive: false,
-            },
-        );
-        let mut snap = TermSnapshot::empty(80, 20);
-        snap.scrollback_len = 25;
-        update(&mut state, Msg::TermSnapshotReady(Arc::new(snap)));
-        let eff = update(
-            &mut state,
-            Msg::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollUp,
-                column: 10,
-                row: 10,
-            }),
-        );
-        assert_eq!(eff, vec![Effect::TermScroll(3)]);
-        let eff = update(
-            &mut state,
-            Msg::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 10,
-                row: 10,
-            }),
-        );
-        assert_eq!(eff, vec![Effect::TermScroll(0)]);
-    }
-
-    #[test]
-    fn cycle_remove_filter_never_desyncs_with_hidden_chips() {
-        let mut state = test_state();
-        let cat = Catalog {
-            distro_id: "debian".into(),
-            packages: vec![Package {
-                key: PkgKey::new(BackendId::Apt, "main", PkgScope::System, "curl"),
-                version: "8.0".into(),
-                installed_version: Some("8.0".into()),
-                desc: "curl".into(),
-                installed_size: Some(rig_core::ByteSize(1024)),
-                download_size: None,
-                installed: true,
-                explicit: true,
-                orphan: false,
-                foreign: false,
-                has_update: false,
-            }],
-            repo_counts: Vec::new(),
-        };
-        update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
-        // Only All and Explicit are visible (0 orphans, 0 foreign).
-        update(&mut state, Msg::Key(KeyEvent::ch('f')));
-        assert_eq!(state.remove_filter, RemoveFilter::Explicit);
-        assert_eq!(state.active_chip, ChipFilter::Explicit);
-        assert!(state.available_chips.contains(&state.active_chip));
-
-        update(&mut state, Msg::Key(KeyEvent::ch('f')));
-        assert_eq!(state.remove_filter, RemoveFilter::All);
-        assert_eq!(state.active_chip, ChipFilter::All);
-    }
-
-    #[test]
-    fn exec_modal_keys_double_confirm_full_log_and_retry() {
-        let mut state = test_state();
-        let plan = TxPlan {
-            to_install: vec![PkgKey::new(
-                BackendId::Arch,
-                "extra",
-                PkgScope::System,
-                "ripgrep",
-            )],
-            ..TxPlan::default()
-        };
-        state.last_exec_plan = Some(plan.clone());
-        update(
-            &mut state,
-            Msg::ExecStarted {
-                command_label: "pacman -S ripgrep".into(),
-                interactive: false,
-            },
-        );
-        let mut snap = TermSnapshot::empty(80, 20);
-        snap.scrollback_len = 42;
-        update(&mut state, Msg::TermSnapshotReady(Arc::new(snap)));
-
-        // First `c` prompts inline confirmation instead of cancelling immediately.
-        let eff = update(&mut state, Msg::Key(KeyEvent::ch('c')));
-        assert!(eff.is_empty());
-        assert!(matches!(&state.modal, Some(ModalState::Exec(e)) if e.confirm_cancel));
-
-        // Any non-confirm key keeps running.
-        let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
-        assert!(eff.is_empty());
-        assert!(
-            matches!(&state.modal, Some(ModalState::Exec(e)) if !e.confirm_cancel && e.running)
-        );
-
-        // `c` then `y` confirms cancel.
-        assert!(update(&mut state, Msg::Key(KeyEvent::ch('c'))).is_empty());
-        let eff = update(&mut state, Msg::Key(KeyEvent::ch('y')));
-        assert_eq!(eff, vec![Effect::CancelExec]);
-
-        // Finish with failure; verify `l` jumps to scrollback top and toggles back to summary.
-        update(
-            &mut state,
-            Msg::ExecFinished {
-                exit_code: Some(1),
-                interrupted: false,
-                success: false,
-                tail_lines: vec!["error: failed to commit".into()],
-                applied: Vec::new(),
-            },
-        );
-        let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
-        assert_eq!(eff, vec![Effect::TermScroll(42)]);
-        assert!(matches!(
-            &state.modal,
-            Some(ModalState::Exec(e)) if e.full_log_view && e.term_expanded && e.scroll_offset == 42
-        ));
-        let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
-        assert_eq!(eff, vec![Effect::TermScroll(0)]);
-        assert!(matches!(
-            &state.modal,
-            Some(ModalState::Exec(e)) if !e.full_log_view && !e.term_expanded
-        ));
-
-        // `r` retries interactively when origin_plan is present.
-        let eff = update(&mut state, Msg::Key(KeyEvent::ch('r')));
-        assert_eq!(
-            eff,
-            vec![Effect::ExecutePlan {
-                plan,
-                interactive: true,
-            }]
-        );
-
-        // Without origin_plan, `r` is a no-op.
-        state.last_exec_plan = None;
-        update(
-            &mut state,
-            Msg::ExecStarted {
-                command_label: "raw".into(),
-                interactive: false,
-            },
-        );
-        update(
-            &mut state,
-            Msg::ExecFinished {
-                exit_code: Some(1),
-                interrupted: false,
-                success: false,
-                tail_lines: Vec::new(),
-                applied: Vec::new(),
-            },
-        );
-        assert!(update(&mut state, Msg::Key(KeyEvent::ch('r'))).is_empty());
-    }
-
-    #[test]
-    fn updates_tab_selective_for_apt_and_full_for_arch_preserving_warning() {
-        let mut state = test_state();
-        let apt_pkg = PkgKey::new(BackendId::Apt, "main", PkgScope::System, "curl");
-        let arch_pkg = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "bash");
-        let cat = Catalog {
-            distro_id: "multi".into(),
-            packages: vec![
-                Package {
-                    key: apt_pkg.clone(),
-                    version: "8.1".into(),
-                    installed_version: Some("8.0".into()),
-                    desc: "curl".into(),
-                    installed_size: None,
-                    download_size: None,
-                    installed: true,
-                    explicit: true,
-                    orphan: false,
-                    foreign: false,
-                    has_update: true,
-                },
-                Package {
-                    key: arch_pkg.clone(),
-                    version: "5.3".into(),
-                    installed_version: Some("5.2".into()),
-                    desc: "bash".into(),
-                    installed_size: None,
-                    download_size: None,
-                    installed: true,
-                    explicit: true,
-                    orphan: false,
-                    foreign: false,
-                    has_update: true,
-                },
-            ],
-            repo_counts: Vec::new(),
-        };
-        update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
-        update(&mut state, Msg::SwitchTab(Tab::Updates));
-
-        // Marking only APT package allows selective update.
-        state.marked.insert(apt_pkg.clone());
-        let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
-        assert_eq!(
-            eff,
-            vec![Effect::PlanTransaction(TxRequest {
-                install: vec![apt_pkg],
-                remove: Vec::new(),
-                upgrade: false,
-            })]
-        );
-
-        // Adding an Arch package forces full upgrade AND preserves warning notice.
-        state.marked.insert(arch_pkg);
-        let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
-        assert_eq!(
-            eff,
-            vec![Effect::PlanTransaction(TxRequest {
-                install: Vec::new(),
-                remove: Vec::new(),
-                upgrade: true,
-            })]
-        );
-        assert!(
-            state
-                .status_notice
-                .as_deref()
-                .is_some_and(|n| n.contains("Arch prohibits partial upgrades"))
-        );
-    }
-
-    #[test]
-    fn search_results_drop_stale_generation_and_apply_config_wires_fields() {
-        let mut state = test_state();
-        let mut cfg = rig_core::Config::default();
-        cfg.general.show_terminal_pane = false;
-        cfg.general.default_exec_mode = ExecMode::Interactive;
-        cfg.general.remove_flags = vec!["--nosave".to_owned()];
-        cfg.search.smart_case = false;
-        cfg.keys.insert("quit".to_owned(), "Ctrl+q".to_owned());
-        let warnings = state.apply_config(&cfg);
-        assert!(warnings.is_empty());
-        assert!(!state.show_terminal_pane);
-        assert_eq!(state.default_exec_mode, ExecMode::Interactive);
-        assert_eq!(state.remove_flags, vec!["--nosave"]);
-        assert!(!state.search_config.smart_case);
-
-        // ExecStarted honors show_terminal_pane: false for non-interactive exec.
-        update(
-            &mut state,
-            Msg::ExecStarted {
-                command_label: "test".into(),
-                interactive: false,
-            },
-        );
-        assert!(matches!(&state.modal, Some(ModalState::Exec(e)) if !e.term_expanded));
-        state.modal = None;
-
-        // TxPlanReady honors default_exec_mode: Interactive.
-        let plan = TxPlan {
-            to_install: vec![PkgKey::new(
-                BackendId::Arch,
-                "extra",
-                PkgScope::System,
-                "fd",
-            )],
-            ..TxPlan::default()
-        };
-        update(
-            &mut state,
-            Msg::TxPlanReady {
-                request: TxRequest::default(),
-                plan: plan.clone(),
-                protected_targets: Vec::new(),
-            },
-        );
-        let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
-        assert_eq!(
-            eff,
-            vec![Effect::ExecutePlan {
-                plan,
-                interactive: true,
-            }]
-        );
-
-        // Overridden quit key works; old `q` does not.
-        assert!(update(&mut state, Msg::Key(KeyEvent::ch('q'))).is_empty());
-        assert!(!state.should_quit);
-        let eff = update(&mut state, Msg::Key(KeyEvent::ctrl('q')));
-        assert!(state.should_quit);
-        assert_eq!(eff, vec![Effect::Exit]);
-
-        // Stale search generation is ignored.
-        state.search_generation = 5;
-        state.filtered = vec![0];
-        update(
-            &mut state,
-            Msg::SearchResults {
-                generation: 4,
-                indices: vec![],
-                highlights: BTreeMap::new(),
-                running: false,
-            },
-        );
-        assert_eq!(state.filtered, vec![0]);
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn prop_password_buffer_matches_reference_and_redacts_debug(
-            ops in proptest::collection::vec(0u8..8, 0..64),
-            chars in proptest::collection::vec(proptest::char::any(), 0..64),
-        ) {
-            let mut buf = PasswordBuffer::new();
-            let mut model: Vec<char> = Vec::new();
-            let mut cur = 0usize;
-            for (op, ch) in ops.into_iter().zip(chars) {
-                if ch == '\0' {
-                    continue;
-                }
-                match op {
-                    0..=3 => {
-                        buf.insert_char(ch);
-                        model.insert(cur, ch);
-                        cur += 1;
-                    }
-                    4 => {
-                        buf.delete_prev_char();
-                        if cur > 0 {
-                            cur -= 1;
-                            model.remove(cur);
-                        }
-                    }
-                    5 => {
-                        buf.move_left();
-                        cur = cur.saturating_sub(1);
-                    }
-                    6 => {
-                        buf.move_right();
-                        if cur < model.len() {
-                            cur += 1;
-                        }
-                    }
-                    _ => {
-                        buf.delete_next_char();
-                        if cur < model.len() {
-                            model.remove(cur);
-                        }
-                    }
-                }
-                let expected: String = model.iter().collect();
-                proptest::prop_assert_eq!(buf.expose_for_test(), expected.as_str());
-                proptest::prop_assert_eq!(buf.cursor(), cur);
-                proptest::prop_assert_eq!(format!("{buf:?}"), "[REDACTED]");
-            }
-            let taken = buf.take();
-            let expected: String = model.iter().collect();
-            proptest::prop_assert_eq!(taken.as_str(), expected.as_str());
-            proptest::prop_assert!(buf.is_empty());
-            proptest::prop_assert_eq!(buf.cursor(), 0);
-        }
-
-        #[test]
-        fn prop_detail_scroll_never_underflows_or_exceeds_max(
-            deltas in proptest::collection::vec(-20isize..=20isize, 0..40),
-        ) {
-            let mut state = test_state();
-            state.viewport = (96, 26);
-            let detail = PkgDetail {
-                depends: (0..30).map(|i| format!("dep-{i}").into()).collect(),
-                ..Default::default()
-            };
-            let key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "pkg");
-            let cat = Catalog {
-                distro_id: "arch".into(),
-                packages: vec![Package {
-                    key: key.clone(),
-                    version: "1.0".into(),
-                    installed_version: Some("1.0".into()),
-                    desc: "desc".into(),
-                    installed_size: None,
-                    download_size: None,
-                    installed: true,
-                    explicit: true,
-                    orphan: false,
-                    foreign: false,
-                    has_update: false,
-                }],
-                repo_counts: Vec::new(),
-            };
-            update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
-            update(&mut state, Msg::DetailLoaded { key, detail: Box::new(detail) });
-            let max_s = detail_max_scroll(&state);
-            for d in deltas {
-                scroll_detail_by(&mut state, d);
-                proptest::prop_assert!(state.detail_scroll <= max_s);
-            }
-        }
-    }
 }

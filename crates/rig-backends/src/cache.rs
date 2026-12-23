@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
 use rig_core::Catalog;
@@ -27,36 +27,10 @@ const fn current_arch_bits_endian() -> u32 {
     (bits << 8) | endian
 }
 
-/// Standard IEEE CRC32 (tableless bitwise/slice-free or 256-entry const LUT) to
-/// detect silent non-UB bit flips (e.g. turning `"extra"` into valid UTF-8 `"extra\0"`).
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
+#[inline]
 #[must_use]
 fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &b in bytes {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
+    crc32fast::hash(bytes)
 }
 
 /// Real package-database source fingerprint used to invalidate the cache without a blind TTL.
@@ -174,6 +148,8 @@ pub fn write_catalog_atomic(path: &Path, cached: &CachedCatalog) -> io::Result<(
         .unwrap_or("catalog.rkyv");
     let prefix = format!(".{file_name}.tmp.");
     let mut tmp = TempFileBuilder::new().prefix(&prefix).tempfile_in(parent)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
     tmp.as_file_mut().write_all(&header)?;
     tmp.as_file_mut().write_all(&payload)?;
     tmp.as_file().sync_all()?;
@@ -260,7 +236,7 @@ fn stamps_match_archived(
     archived: &ArchivedCachedCatalog,
     expected_stamps: &[SourceStamp],
 ) -> bool {
-    if archived.stamps.len() != expected_stamps.len() {
+    if expected_stamps.is_empty() || archived.stamps.len() != expected_stamps.len() {
         return false;
     }
     archived
@@ -280,6 +256,9 @@ fn stamps_match_archived(
 /// Unchecked archive access is forbidden; any corruption, truncation, or stamp mismatch returns `Miss`.
 #[must_use]
 pub fn load_catalog_validated(path: &Path, expected_stamps: &[SourceStamp]) -> CacheReadOutcome {
+    if expected_stamps.is_empty() {
+        return CacheReadOutcome::Miss(CacheMissReason::StaleSource);
+    }
     let aligned = match read_validated_payload(path) {
         Ok(buf) => buf,
         Err(reason) => return CacheReadOutcome::Miss(reason),
@@ -308,11 +287,27 @@ pub fn with_validated_archive<R, F>(path: &Path, expected_stamps: &[SourceStamp]
 where
     F: FnOnce(&ArchivedCachedCatalog) -> R,
 {
+    if expected_stamps.is_empty() {
+        return None;
+    }
     let aligned = read_validated_payload(path).ok()?;
     let archived = access::<ArchivedCachedCatalog, RkyvError>(&aligned).ok()?;
     if !stamps_match_archived(archived, expected_stamps) {
         return None;
     }
+    Some(f(archived))
+}
+
+/// Strictly validates header, CRC32, and `rkyv::access` (`bytecheck`), while allowing stale
+/// source stamps. Intended for cache-only shell completion so `rig install <Tab>` keeps working
+/// immediately after an install, remove, or sync updates `/var/lib/pacman/local` or sync DBs.
+#[must_use]
+pub fn with_validated_archive_allow_stale<R, F>(path: &Path, f: F) -> Option<R>
+where
+    F: FnOnce(&ArchivedCachedCatalog) -> R,
+{
+    let aligned = read_validated_payload(path).ok()?;
+    let archived = access::<ArchivedCachedCatalog, RkyvError>(&aligned).ok()?;
     Some(f(archived))
 }
 
@@ -505,5 +500,61 @@ mod tests {
             load_catalog_validated(&cache_path, &stamps),
             CacheReadOutcome::Hit(_)
         ));
+    }
+
+    #[test]
+    fn empty_stamps_always_miss_and_cache_file_is_0600() {
+        let dir = TempDir::new().unwrap();
+        let cache_path = dir.path().join("catalog-empty-stamps.rkyv");
+        let (mut cached, _stamps) = sample_cached_catalog();
+        cached.stamps.clear();
+
+        write_catalog_atomic(&cache_path, &cached).unwrap();
+        let mode = fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            load_catalog_validated(&cache_path, &[]),
+            CacheReadOutcome::Miss(CacheMissReason::StaleSource)
+        );
+        assert_eq!(
+            with_validated_archive(&cache_path, &[], |a| a.catalog.packages.len()),
+            None
+        );
+    }
+
+    #[test]
+    fn allow_stale_accepts_changed_stamps_and_rejects_corruption() {
+        let dir = TempDir::new().unwrap();
+        let cache_path = dir.path().join("catalog-stale-complete.rkyv");
+        let (cached, stamps) = sample_cached_catalog();
+
+        write_catalog_atomic(&cache_path, &cached).unwrap();
+        let changed_stamps = vec![SourceStamp {
+            path: "/var/lib/pacman/local".into(),
+            size_bytes: 9999,
+            mtime_secs: 1_760_000_999,
+            mtime_nanos: 0,
+            inode: 42,
+        }];
+        assert_eq!(
+            with_validated_archive(&cache_path, &changed_stamps, |a| a.catalog.packages.len()),
+            None
+        );
+        assert_eq!(
+            with_validated_archive_allow_stale(&cache_path, |a| a.catalog.packages.len()),
+            Some(1)
+        );
+        assert_eq!(
+            with_validated_archive(&cache_path, &stamps, |a| a.catalog.packages.len()),
+            Some(1)
+        );
+
+        let mut corrupted = fs::read(&cache_path).unwrap();
+        corrupted[CACHE_HEADER_LEN] ^= 0xFF;
+        fs::write(&cache_path, &corrupted).unwrap();
+        assert_eq!(
+            with_validated_archive_allow_stale(&cache_path, |a| a.catalog.packages.len()),
+            None
+        );
     }
 }

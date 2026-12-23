@@ -1,6 +1,6 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -56,17 +56,7 @@ pub fn parse_os_release(raw: &str) -> OsReleaseInfo {
     info
 }
 
-#[must_use]
-pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
+pub(crate) use rig_exec::find_in_path;
 
 #[must_use]
 pub(crate) fn stat_source_stamp(path: &Path) -> Option<SourceStamp> {
@@ -186,6 +176,10 @@ async fn run_capture_inner(
         .env("LANG", "C")
         .env("NO_COLOR", "1")
         .env_remove("RIG_SUDO_PASS")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS_REQUIRE")
+        .env_remove("SUDO_PROMPT")
+        .env_remove("ASKPASS")
         .env_remove("COLUMNS")
         .env_remove("LINES")
         .stdin(Stdio::null())

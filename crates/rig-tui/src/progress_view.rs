@@ -10,7 +10,8 @@ use ratatui_widgets::borders::{BorderType, Borders};
 use ratatui_widgets::clear::Clear;
 use ratatui_widgets::paragraph::{Paragraph, Wrap};
 use rig_core::{
-    AppliedChange, ByteSize, IconMode, PhaseStatus, PkgStep, ProgressSignal, TxOp, format_bytes_iec,
+    AppliedChange, BackendId, ByteSize, IconMode, PhaseStatus, PkgStep, ProgressSignal, TxOp,
+    format_bytes_iec,
 };
 
 use crate::state::ExecModalState;
@@ -19,13 +20,19 @@ use crate::theme::IconSet;
 
 /// Formats a strict sub-cell horizontal progress bar (`▏▎▍▌▋▊▉█`) from an observed
 /// `0.0..=1.0` ratio. Never advances without observed progress (`no-fake-data`).
+/// Fractions strictly below `1.0` never render as completely full.
 #[must_use]
 pub fn format_subcell_bar(fraction: f64, width: usize, icons: &IconSet) -> String {
     if width == 0 {
         return String::new();
     }
     let clamped = fraction.clamp(0.0, 1.0);
-    let total_eighths = (clamped * (width * 8) as f64).round() as usize;
+    let max_eighths = width * 8;
+    let total_eighths = if clamped >= 1.0 {
+        max_eighths
+    } else {
+        ((clamped * max_eighths as f64).floor() as usize).min(max_eighths.saturating_sub(1))
+    };
     let full_cells = total_eighths / 8;
     let rem_eighths = total_eighths % 8;
 
@@ -45,6 +52,20 @@ pub fn format_subcell_bar(fraction: f64, width: usize, icons: &IconSet) -> Strin
         });
     }
     out
+}
+
+/// Computes an honest `(fraction, display_percent)` pair for `done / total`.
+/// Strictly caps values below `100.0%` (`99.9%`) whenever `done < total` so incomplete
+/// work never displays `100.0%`.
+fn honest_progress(done: u64, total: u64) -> (f64, f64) {
+    debug_assert!(total > 0);
+    if done >= total {
+        return (1.0, 100.0);
+    }
+    let raw = done as f64 / total as f64;
+    let floored_tenths = ((raw * 1000.0).floor() / 10.0).min(99.9);
+    let bar_frac = raw.min(f64::from_bits(1.0f64.to_bits() - 1));
+    (bar_frac, floored_tenths)
 }
 
 /// Formats observed `bytes_per_sec` samples into a sparkline (`▁▂▃▄▅▆▇█`).
@@ -82,30 +103,62 @@ pub(crate) fn format_signed_bytes_iec(delta: i64) -> String {
     }
 }
 
-/// Computes the exact inner PTY `(cols, rows)` for the embedded terminal pane given `viewport`.
+fn clamp_exec_header_height(header_lines_len: u16, inner_height: u16) -> u16 {
+    header_lines_len.min(inner_height.saturating_sub(5).max(1))
+}
+
+pub(crate) fn exec_header_height(
+    exec: &ExecModalState,
+    theme: &crate::theme::ResolvedTheme,
+    icons: &IconSet,
+    reduced_motion: bool,
+    viewport: (u16, u16),
+) -> u16 {
+    if viewport.0 == 0 || viewport.1 == 0 {
+        return 1;
+    }
+    let popup = exec_popup_rect(Rect::new(0, 0, viewport.0, viewport.1));
+    let inner_w = popup.width.saturating_sub(4);
+    let inner_h = popup.height.saturating_sub(2);
+    let lines = build_progress_header_lines(exec, theme, icons, reduced_motion, inner_w);
+    clamp_exec_header_height(lines.len() as u16, inner_h)
+}
+
+/// Computes the exact inner PTY `(cols, rows)` for the embedded terminal pane given `viewport`
+/// and the computed progress header height `header_h`.
+/// Safely clamps on tiny viewports without ever returning dimensions larger than `viewport`.
 #[must_use]
-pub fn exec_term_inner_size(viewport: (u16, u16)) -> (u16, u16) {
-    let area = Rect::new(0, 0, viewport.0.max(20), viewport.1.max(12));
+pub fn exec_term_inner_size_for(viewport: (u16, u16), header_h: u16) -> (u16, u16) {
+    if viewport.0 == 0 || viewport.1 == 0 {
+        return (0, 0);
+    }
+    let area = Rect::new(0, 0, viewport.0, viewport.1);
     let popup = exec_popup_rect(area);
     let inner = Rect::new(
-        popup.x + 2,
-        popup.y + 1,
+        popup.x.saturating_add(2),
+        popup.y.saturating_add(1),
         popup.width.saturating_sub(4),
         popup.height.saturating_sub(2),
     );
+    let clamped_header_h = clamp_exec_header_height(header_h, inner.height);
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // base stepper + status header
-            Constraint::Min(4),    // live VT pane
-            Constraint::Length(1), // footer hints
+            Constraint::Length(clamped_header_h), // progress stepper + status header
+            Constraint::Min(1),                   // live VT pane
+            Constraint::Length(1),                // footer hints
         ])
         .split(inner);
     let term_box = sections[1];
-    (
-        term_box.width.saturating_sub(4).max(20),
-        term_box.height.saturating_sub(2).max(4),
-    )
+    let cols = term_box.width.saturating_sub(4).max(1).min(viewport.0);
+    let rows = term_box.height.saturating_sub(2).max(1).min(viewport.1);
+    (cols, rows)
+}
+
+/// Computes the exact inner PTY `(cols, rows)` for the embedded terminal pane given `viewport`.
+#[must_use]
+pub fn exec_term_inner_size(viewport: (u16, u16)) -> (u16, u16) {
+    exec_term_inner_size_for(viewport, 3)
 }
 
 fn exec_popup_rect(area: Rect) -> Rect {
@@ -214,6 +267,11 @@ fn build_progress_header_lines(
     reduced_motion: bool,
     width: u16,
 ) -> Vec<Line<'static>> {
+    let dot = if icons.kind == IconMode::Ascii {
+        "|"
+    } else {
+        "·"
+    };
     if !exec.running && exec.full_log_view {
         let elapsed_secs = exec.progress.elapsed.as_secs();
         let (icon, color, word) = match &exec.completion {
@@ -228,7 +286,7 @@ fn build_progress_header_lines(
             ),
             Span::styled(
                 format!(
-                    "  ·  Full Log ({:02}:{:02})",
+                    "  {dot}  Full Log ({:02}:{:02})",
                     elapsed_secs / 60,
                     elapsed_secs % 60
                 ),
@@ -263,7 +321,7 @@ fn build_progress_header_lines(
                 ),
                 Span::styled(
                     format!(
-                        "  ·  elapsed {:02}:{:02}",
+                        "  {dot}  elapsed {:02}:{:02}",
                         elapsed_secs / 60,
                         elapsed_secs % 60
                     ),
@@ -272,7 +330,7 @@ fn build_progress_header_lines(
             ];
             if let Some(summary) = format_applied_summary(&done.applied) {
                 head.push(Span::styled(
-                    format!("  ·  {summary}"),
+                    format!("  {dot}  {summary}"),
                     Style::default().fg(theme.info),
                 ));
             }
@@ -311,7 +369,7 @@ fn build_progress_header_lines(
             None,
             Some((
                 kind,
-                sig @ ProgressSignal::Determinate {
+                ProgressSignal::Determinate {
                     done,
                     total,
                     bytes_done,
@@ -322,12 +380,12 @@ fn build_progress_header_lines(
             )),
         ) => {
             let bar_w = usize::from(width).saturating_sub(36).clamp(10, 36);
+            let mut rendered_bar = false;
             // Separate overall package progress bar when both finished and total_pkgs are observed.
             if let Some(pkg_total) = exec.progress.total_pkgs
                 && pkg_total > 0
             {
-                let pkg_frac =
-                    (exec.progress.finished_pkgs.min(pkg_total)) as f64 / pkg_total as f64;
+                let (pkg_frac, pkg_pct) = honest_progress(exec.progress.finished_pkgs, pkg_total);
                 let pkg_bar = format_subcell_bar(pkg_frac, bar_w, icons);
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -340,19 +398,20 @@ fn build_progress_header_lines(
                     Span::styled(
                         format!(
                             " {:>5.1}% ({}/{pkg_total})",
-                            pkg_frac * 100.0,
+                            pkg_pct,
                             exec.progress.finished_pkgs.min(pkg_total)
                         ),
                         Style::default().fg(theme.text),
                     ),
                 ]));
+                rendered_bar = true;
             }
 
-            // Byte-level bar when both bytes_done and bytes_total are observed; otherwise signal bar.
+            // Byte-level bar when both bytes_done and bytes_total are observed; otherwise item bar when total > 0.
             if let (Some(bd), Some(bt)) = (bytes_done, bytes_total)
                 && *bt > 0
             {
-                let byte_frac = (*bd).min(*bt) as f64 / *bt as f64;
+                let (byte_frac, byte_pct) = honest_progress(*bd, *bt);
                 let bar = format_subcell_bar(byte_frac, bar_w, icons);
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -365,17 +424,19 @@ fn build_progress_header_lines(
                     Span::styled(
                         format!(
                             " {:>5.1}% ({} / {})",
-                            byte_frac * 100.0,
+                            byte_pct,
                             format_bytes_iec(ByteSize((*bd).min(*bt))),
                             format_bytes_iec(ByteSize(*bt))
                         ),
                         Style::default().fg(theme.text),
                     ),
                 ]));
-            } else if exec.progress.total_pkgs.is_none()
-                || *total != exec.progress.total_pkgs.unwrap_or(0)
+                rendered_bar = true;
+            } else if *total > 0
+                && (exec.progress.total_pkgs.is_none()
+                    || *total != exec.progress.total_pkgs.unwrap_or(0))
             {
-                let frac = sig.fraction().unwrap_or(0.0);
+                let (frac, pct) = honest_progress(*done, *total);
                 let bar = format_subcell_bar(frac, bar_w, icons);
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -386,10 +447,11 @@ fn build_progress_header_lines(
                     ),
                     Span::styled(bar, Style::default().fg(theme.accent)),
                     Span::styled(
-                        format!(" {:>5.1}% ({done}/{total})", frac * 100.0),
+                        format!(" {:>5.1}% ({}/{total})", pct, (*done).min(*total)),
                         Style::default().fg(theme.text),
                     ),
                 ]));
+                rendered_bar = true;
             }
 
             let speed_txt = speed_bps.map_or_else(
@@ -397,10 +459,34 @@ fn build_progress_header_lines(
                 |bps| format!("{}/s", format_bytes_iec(ByteSize(bps))),
             );
             let eta_txt = eta_secs.map_or_else(|| "unknown".to_owned(), |s| format!("{s}s"));
-            lines.push(Line::from(Span::styled(
-                format!("Speed: {speed_txt}   ETA: {eta_txt}"),
-                theme.muted_style(),
-            )));
+
+            if !rendered_bar {
+                // Treat `total == 0` (with no valid package or byte totals) as indeterminate, never `0.0% (0/0)`.
+                let spinner = if reduced_motion {
+                    icons.reduced_motion_busy
+                } else {
+                    icons.spinner_frames[exec.spinner_frame % icons.spinner_frames.len()]
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{spinner} "),
+                        Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{}: working (indeterminate)", kind.label()),
+                        Style::default().fg(theme.text),
+                    ),
+                ]));
+                lines.push(Line::from(Span::styled(
+                    format!("Progress: indeterminate   Speed: {speed_txt}   ETA: {eta_txt}"),
+                    theme.muted_style(),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("Speed: {speed_txt}   ETA: {eta_txt}"),
+                    theme.muted_style(),
+                )));
+            }
         }
         (None, Some((_, ProgressSignal::Indeterminate { .. }))) | (None, None) => {
             let spinner = if reduced_motion {
@@ -483,7 +569,11 @@ pub fn render_exec_modal(
         ),
     };
 
-    let title = format!(" {} — {} ", exec.command_label, status_badge);
+    let is_ascii = icons.kind == IconMode::Ascii;
+    let dot = if is_ascii { "|" } else { "·" };
+    let dash = if is_ascii { "-" } else { "—" };
+    let up = if is_ascii { "^" } else { "↑" };
+    let title = format!(" {} {dash} {} ", exec.command_label, status_badge);
     let block = Block::default()
         .title(Span::styled(
             title,
@@ -491,6 +581,7 @@ pub fn render_exec_modal(
                 .fg(match &exec.completion {
                     None => theme.accent,
                     Some(d) if d.success => theme.success,
+                    Some(d) if d.interrupted => theme.warning,
                     Some(_) => theme.danger,
                 })
                 .add_modifier(Modifier::BOLD),
@@ -508,7 +599,7 @@ pub fn render_exec_modal(
     }
 
     let header_lines = build_progress_header_lines(exec, theme, icons, reduced_motion, inner.width);
-    let header_h = (header_lines.len() as u16).min(inner.height.saturating_sub(5).max(1));
+    let header_h = clamp_exec_header_height(header_lines.len() as u16, inner.height);
 
     let sections = Layout::default()
         .direction(Direction::Vertical)
@@ -528,7 +619,7 @@ pub fn render_exec_modal(
             Some(snap) => {
                 let mut label = format!(" Live Terminal ({}x{}", snap.cols, snap.rows);
                 if snap.scroll_offset > 0 {
-                    label.push_str(&format!(" · ↑{}", snap.scroll_offset));
+                    label.push_str(&format!(" {dot} {up}{}", snap.scroll_offset));
                 }
                 label.push(')');
                 if exec.interactive && exec.running {
@@ -626,24 +717,22 @@ pub fn render_exec_modal(
             }
 
             if !done.success
-                && done.tail_lines.iter().any(|l| {
-                    l.contains("unable to lock database") || l.contains("could not lock database")
-                })
+                && let Some(hint) = lock_failure_hint(exec, &done.tail_lines)
             {
                 lines.push(Line::raw(""));
                 lines.push(Line::from(Span::styled(
-                    if exec.origin_plan.is_some() {
-                        "Next step: check running package managers (ps -C pacman), remove stale db.lck manually, then press r."
-                    } else {
-                        "Next step: check running package managers (ps -C pacman) and remove stale db.lck manually."
-                    },
+                    hint,
                     Style::default().fg(theme.warning),
                 )));
             }
             lines
         } else {
             vec![Line::from(Span::styled(
-                "Live terminal collapsed — press t to expand.",
+                if is_ascii {
+                    "Live terminal collapsed - press t to expand."
+                } else {
+                    "Live terminal collapsed — press t to expand."
+                },
                 theme.muted_style(),
             ))]
         };
@@ -654,7 +743,11 @@ pub fn render_exec_modal(
 
     let (footer_text, footer_style) = if exec.running && exec.interactive {
         (
-            "Interactive PTY input active · Ctrl+] Leave Interactive  PgUp/PgDn Scroll  Ctrl+C Signal",
+            if is_ascii {
+                "Interactive PTY input active | Ctrl+] Leave Interactive  PgUp/PgDn Scroll  Ctrl+C Signal"
+            } else {
+                "Interactive PTY input active · Ctrl+] Leave Interactive  PgUp/PgDn Scroll  Ctrl+C Signal"
+            },
             theme.muted_style(),
         )
     } else if exec.running && exec.confirm_cancel {
@@ -685,4 +778,218 @@ pub fn render_exec_modal(
         (text, theme.muted_style())
     };
     Paragraph::new(Line::from(Span::styled(footer_text, footer_style))).render(sections[2], buf);
+}
+
+fn lock_failure_hint(exec: &ExecModalState, tail_lines: &[String]) -> Option<&'static str> {
+    let lower_tail: Vec<String> = tail_lines.iter().map(|l| l.to_ascii_lowercase()).collect();
+    let tail_has = |needle: &str| lower_tail.iter().any(|l| l.contains(needle));
+
+    let has_db_lck = tail_has("db.lck");
+    let has_apt_lock = tail_has("dpkg/lock")
+        || tail_has("could not get lock")
+        || tail_has("unable to acquire the dpkg")
+        || tail_has("waiting for cache lock");
+    let has_dnf_lock = tail_has("rpmtransaction.lock")
+        || tail_has("waiting for process with pid")
+        || tail_has("failed to acquire lock");
+    let has_generic_lock = has_db_lck
+        || has_apt_lock
+        || has_dnf_lock
+        || tail_has("unable to lock")
+        || tail_has("could not lock")
+        || tail_has("locked by another process");
+    if !has_generic_lock {
+        return None;
+    }
+
+    let cmd = exec.command_label.to_ascii_lowercase();
+    let is_arch_cmd = cmd.contains("pacman") || cmd.contains("paru") || cmd.contains("yay");
+    let is_apt_cmd =
+        cmd.contains("apt-get") || cmd.contains("apt ") || cmd == "apt" || cmd.contains("dpkg");
+    let is_dnf_cmd = cmd.contains("dnf") || cmd.contains("rpm");
+
+    let plan_backends = |backend_match: fn(BackendId) -> bool| -> bool {
+        exec.origin_plan.as_ref().is_some_and(|p| {
+            p.to_install
+                .iter()
+                .chain(p.to_upgrade.iter())
+                .chain(p.to_remove.iter())
+                .any(|k| backend_match(k.backend))
+        })
+    };
+    let can_retry = exec.origin_plan.is_some();
+
+    if has_apt_lock
+        || is_apt_cmd
+        || (!is_arch_cmd && !is_dnf_cmd && plan_backends(|b| b == BackendId::Apt))
+    {
+        return Some(if can_retry {
+            "Next step: check running apt/dpkg (ps -C apt,dpkg) and /var/lib/dpkg/lock-frontend, then press r."
+        } else {
+            "Next step: check running apt/dpkg (ps -C apt,dpkg) and /var/lib/dpkg/lock-frontend."
+        });
+    }
+
+    if has_dnf_lock || is_dnf_cmd || (!is_arch_cmd && plan_backends(|b| b == BackendId::Dnf)) {
+        return Some(if can_retry {
+            "Next step: check running dnf/rpm (ps -C dnf,dnf5,rpm) and /run/dnf/rpmtransaction.lock, then press r."
+        } else {
+            "Next step: check running dnf/rpm (ps -C dnf,dnf5,rpm) and /run/dnf/rpmtransaction.lock."
+        });
+    }
+
+    if is_arch_cmd || has_db_lck {
+        return Some(if can_retry {
+            "Next step: check running package managers (ps -C pacman), remove stale db.lck manually, then press r."
+        } else {
+            "Next step: check running package managers (ps -C pacman) and remove stale db.lck manually."
+        });
+    }
+
+    Some(if can_retry {
+        "Next step: wait for any other running package manager to finish, then press r."
+    } else {
+        "Next step: wait for any other running package manager to finish before retrying."
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ExecCompletion;
+    use crate::theme::{ColorDepth, detect_icon_mode, resolve_theme};
+    use rig_core::{PkgKey, PkgScope, TxPlan};
+
+    #[test]
+    fn subcell_bar_and_percent_never_show_full_before_completion() {
+        let icons = detect_icon_mode(
+            IconMode::Unicode,
+            Some("xterm-256color"),
+            Some("C.UTF-8"),
+            None,
+        );
+        let almost_full = format_subcell_bar(0.9999, 20, &icons);
+        assert!(
+            almost_full.chars().count() == 20 && !almost_full.chars().all(|c| c == '█'),
+            "expected incomplete bar for 0.9999, got {almost_full:?}"
+        );
+        let full = format_subcell_bar(1.0, 20, &icons);
+        assert!(full.chars().all(|c| c == '█'));
+
+        let (_, pct) = honest_progress(9999, 10000);
+        assert_eq!(format!("{pct:>5.1}%"), " 99.9%");
+        let (_, done_pct) = honest_progress(10000, 10000);
+        assert_eq!(format!("{done_pct:>5.1}%"), "100.0%");
+    }
+
+    #[test]
+    fn determinate_zero_total_renders_indeterminate_never_zero_of_zero() {
+        let theme = resolve_theme(&rig_core::ThemeId::TokyoNight, ColorDepth::Truecolor);
+        let icons = detect_icon_mode(
+            IconMode::Unicode,
+            Some("xterm-256color"),
+            Some("C.UTF-8"),
+            None,
+        );
+        let mut exec = ExecModalState::new("apt-get upgrade".into(), false);
+        exec.progress.phases[1].status = PhaseStatus::Active(ProgressSignal::Determinate {
+            done: 0,
+            total: 0,
+            bytes_done: None,
+            bytes_total: None,
+            speed_bps: None,
+            eta_secs: None,
+        });
+        let lines = build_progress_header_lines(&exec, &theme, &icons, false, 100);
+        let joined: String = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains("0/0"), "got:\n{joined}");
+        assert!(joined.contains("indeterminate"), "got:\n{joined}");
+    }
+
+    #[test]
+    fn exec_term_inner_size_for_clamps_tiny_viewports_and_header_height() {
+        assert_eq!(exec_term_inner_size_for((0, 0), 3), (0, 0));
+        let (tc, tr) = exec_term_inner_size_for((10, 5), 3);
+        assert!(tc <= 10 && tr <= 5 && tc >= 1 && tr >= 1);
+        let (tc2, tr2) = exec_term_inner_size_for((30, 10), 10);
+        assert!(tc2 <= 30 && tr2 <= 10 && tc2 >= 1 && tr2 >= 1);
+
+        let (_, rows_3) = exec_term_inner_size_for((120, 40), 3);
+        let (_, rows_5) = exec_term_inner_size_for((120, 40), 5);
+        assert_eq!(rows_3 - rows_5, 2);
+        assert_eq!(
+            exec_term_inner_size((120, 40)),
+            exec_term_inner_size_for((120, 40), 3)
+        );
+    }
+
+    #[test]
+    fn lock_failure_hint_is_strictly_backend_scoped() {
+        let make_exec = |cmd: &str, backend: Option<BackendId>, tail: &str| {
+            let mut exec = ExecModalState::new(cmd.into(), false);
+            exec.running = false;
+            exec.origin_plan = backend.map(|b| TxPlan {
+                to_install: vec![PkgKey::new(b, "repo", PkgScope::System, "pkg")],
+                ..TxPlan::default()
+            });
+            exec.completion = Some(ExecCompletion {
+                exit_code: Some(1),
+                interrupted: false,
+                success: false,
+                tail_lines: vec![tail.into()],
+                applied: Vec::new(),
+                download_size: None,
+                net_size_delta: None,
+            });
+            exec
+        };
+
+        let apt = make_exec(
+            "apt-get install curl",
+            Some(BackendId::Apt),
+            "E: Could not get lock /var/lib/dpkg/lock-frontend",
+        );
+        let apt_hint = lock_failure_hint(
+            &apt,
+            &["E: Could not get lock /var/lib/dpkg/lock-frontend".into()],
+        )
+        .unwrap();
+        assert!(apt_hint.contains("dpkg") && apt_hint.contains("/var/lib/dpkg/lock-frontend"));
+        assert!(!apt_hint.contains("db.lck") && !apt_hint.contains("pacman"));
+
+        let dnf = make_exec(
+            "dnf5 install curl",
+            Some(BackendId::Dnf),
+            "Failed to acquire lock /run/dnf/rpmtransaction.lock",
+        );
+        let dnf_hint = lock_failure_hint(
+            &dnf,
+            &["Failed to acquire lock /run/dnf/rpmtransaction.lock".into()],
+        )
+        .unwrap();
+        assert!(dnf_hint.contains("rpm") && dnf_hint.contains("/run/dnf/rpmtransaction.lock"));
+        assert!(!dnf_hint.contains("db.lck") && !dnf_hint.contains("pacman"));
+
+        let arch = make_exec(
+            "pacman -S curl",
+            Some(BackendId::Arch),
+            "error: unable to lock database",
+        );
+        let arch_hint =
+            lock_failure_hint(&arch, &["error: unable to lock database".into()]).unwrap();
+        assert!(arch_hint.contains("ps -C pacman") && arch_hint.contains("db.lck"));
+
+        let unknown = make_exec(
+            "custom-pm install curl",
+            None,
+            "error: unable to lock database",
+        );
+        let unknown_hint =
+            lock_failure_hint(&unknown, &["error: unable to lock database".into()]).unwrap();
+        assert!(!unknown_hint.contains("db.lck") && !unknown_hint.contains("pacman"));
+    }
 }

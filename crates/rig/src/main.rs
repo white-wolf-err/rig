@@ -1,36 +1,60 @@
+#![forbid(unsafe_code)]
+
 mod catalog_service;
 mod cli;
 mod config_io;
+mod multi_source;
+mod ops;
 mod paths;
 mod runtime;
 mod terminal_guard;
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
-use clap::Parser;
-use rig_core::{BackendId, PkgKey, PkgScope, ThemeId, TxRequest};
+use rig_backends::read_os_release;
+use rig_core::{AurHelperMode, BackendId, MissingSourceKind, PkgKey, PkgScope, ThemeId, TxRequest};
 use rig_exec::{InstanceLock, PtyCommandSpec, run_askpass_client};
 use rig_tui::{
     AppState, ColorEnv, ThemeOverride, detect_color_depth, detect_icon_mode, resolve_custom_theme,
-    resolve_theme,
+    resolve_theme, theme_contrast_warnings,
 };
+use rustix::fs::{Mode, OFlags};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
 use crate::catalog_service::{
-    CliListOpts, CliTxOpts, HostBackends, resolve_pkg_keys, run_cli_aur_search, run_cli_complete,
-    run_cli_info, run_cli_list, run_cli_non_arch_tx, run_cli_search, run_cli_tx,
+    CliListOpts, CliTxOpts, HostBackends, is_arch_host, resolve_pkg_keys, run_cli_aur_search,
+    run_cli_complete, run_cli_info, run_cli_list, run_cli_non_arch_tx, run_cli_search, run_cli_tx,
 };
-use crate::cli::{Cli, Commands};
+use crate::cli::{Commands, HostCliProfile, parse_cli};
 use crate::config_io::{load_config, load_custom_themes};
+use crate::multi_source::{
+    print_shell_completion, run_cli_all_list, run_cli_all_search, run_cli_aur_list,
+    run_cli_info_all, run_cli_info_aur, run_cli_install_all, run_cli_install_aur,
+    run_cli_remove_all, run_cli_remove_aur, run_cli_update_all, run_cli_update_aur,
+};
 use crate::paths::{detect_distro_id, resolve_app_paths};
-use crate::runtime::{InitialExec, RuntimeContext};
+use crate::runtime::{InitialExec, RuntimeContext, TuiSourceMode};
 use crate::terminal_guard::{TerminalSession, install_panic_hook};
+
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+fn rotate_log_if_oversized(path: &Path, max_bytes: u64) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || meta.len() <= max_bytes {
+        return;
+    }
+    let backup = path.with_extension("log.1");
+    let _ = fs::remove_file(&backup);
+    let _ = fs::rename(path, &backup);
+}
 
 fn init_file_tracing(log_path: Option<&Path>) -> Option<WorkerGuard> {
     let path = log_path?;
@@ -43,11 +67,15 @@ fn init_file_tracing(log_path: Option<&Path>) -> Option<WorkerGuard> {
             .create(parent);
     }
 
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .ok()?;
+    rotate_log_if_oversized(path, MAX_LOG_BYTES);
+
+    let fd = rustix::fs::open(
+        path,
+        OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    )
+    .ok()?;
+    let file = File::from(fd);
     let (non_blocking, guard) = tracing_appender::non_blocking(file);
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -104,25 +132,106 @@ fn resolve_configured_theme(
     (resolve_theme(theme_id, color_depth), None)
 }
 
-#[tokio::main]
-async fn main() -> color_eyre::Result<()> {
-    let cli = Cli::parse();
+fn main() -> color_eyre::Result<()> {
+    let os_release_path = Path::new("/etc/os-release");
+    let os = read_os_release(os_release_path);
+    let is_arch = is_arch_host(os_release_path);
+    let is_debian = !is_arch && os.matches_family("debian");
+    let is_fedora =
+        !is_arch && !is_debian && (os.matches_family("fedora") || os.matches_family("rhel"));
+    let has_flatpak = rig_backends::FlatpakBackend::probe_system().is_some();
+    let cli_profile = HostCliProfile {
+        is_arch,
+        is_debian,
+        is_fedora,
+        has_flatpak,
+    };
+    let cli = parse_cli(cli_profile);
 
+    // Synchronous fast paths: zero Tokio worker threads, zero backend probing for askpass (`P-03`).
     if let Some(sock_path) = cli.askpass_client {
         run_askpass_client(&sock_path)?;
         return Ok(());
     }
 
+    // Fast shell-completion script output: zero tracing init, zero Tokio, zero lock, zero network.
+    if let Some(Commands::Completions { shell }) = cli.command {
+        print_shell_completion(shell, is_arch, has_flatpak);
+        return Ok(());
+    }
+
     let distro = detect_distro_id();
-    let app_paths = resolve_app_paths(cli.config, &distro);
+    let app_paths = resolve_app_paths(cli.config.clone(), &distro);
     let cfg_outcome = load_config(app_paths.config_file.as_deref());
-    let mut cfg = cfg_outcome.config;
+    let cfg = cfg_outcome.config.clone();
 
     let host_backends = HostBackends::probe(
         Path::new("/etc/os-release"),
         cfg.general.aur_helper,
         cli.backend.as_deref(),
     );
+
+    // Fast cache-only completion path: zero Tokio, zero tracing init, zero subprocesses (`RT-21`, `P-03`).
+    if let Some(Commands::Complete { args }) = cli.command {
+        let stamps = host_backends.primary_source_stamps();
+        run_cli_complete(
+            &stamps,
+            app_paths.cache_file.as_deref(),
+            &args,
+            is_arch,
+            has_flatpak,
+        );
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main(
+        cli,
+        is_arch,
+        distro,
+        app_paths,
+        cfg_outcome,
+        host_backends,
+    ))
+}
+
+async fn async_main(
+    cli: cli::Cli,
+    is_arch: bool,
+    distro: String,
+    app_paths: paths::AppPaths,
+    cfg_outcome: config_io::ConfigLoadOutcome,
+    host_backends: HostBackends,
+) -> color_eyre::Result<()> {
+    let mut cfg = cfg_outcome.config;
+    if cli.official && !is_arch {
+        eprintln!("error: --official is only available on Arch-based Linux distributions.");
+        std::process::exit(1);
+    }
+    if let Some(ref helper_raw) = cli.aur_helper {
+        if !is_arch {
+            eprintln!("error: AUR is only available on Arch-based Linux distributions.");
+            std::process::exit(1);
+        }
+        let Some(mode) = AurHelperMode::parse(helper_raw) else {
+            eprintln!(
+                "error: invalid --aur-helper value '{helper_raw}' (expected auto, paru, yay, or none)"
+            );
+            std::process::exit(2);
+        };
+        cfg.general.aur_helper = mode;
+    }
+    let host_backends = if cli.aur_helper.is_some() {
+        HostBackends::probe(
+            Path::new("/etc/os-release"),
+            cfg.general.aur_helper,
+            cli.backend.as_deref(),
+        )
+    } else {
+        host_backends
+    };
     let registry = host_backends.to_registry();
 
     if cli.backends {
@@ -132,36 +241,74 @@ async fn main() -> color_eyre::Result<()> {
             println!("0 backends available for filter {:?}", cli.backend);
             std::process::exit(1);
         }
+        let mut entries = Vec::new();
         for b in list {
             let det = b.detect(&cancel).await;
-            let status = if det.available {
-                det.version
-                    .as_deref()
-                    .map_or_else(|| "available".to_owned(), |v| format!("available ({v})"))
-            } else {
-                "unavailable".to_owned()
-            };
-            println!("{}: {}", b.id(), status);
+            entries.push(serde_json::json!({
+                "id": b.id().to_string(),
+                "available": det.available,
+                "version": det.version,
+            }));
+            if !cli.json {
+                let status = if det.available {
+                    det.version
+                        .as_deref()
+                        .map_or_else(|| "available".to_owned(), |v| format!("available ({v})"))
+                } else {
+                    "unavailable".to_owned()
+                };
+                println!("{}: {}", b.id(), status);
+            }
+        }
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema": 1,
+                    "is_arch": is_arch,
+                    "backends": entries,
+                    "aur_missing": is_arch && host_backends.aur.is_none() && cfg.general.aur_helper != AurHelperMode::None,
+                    "flatpak_missing": host_backends.flatpak.is_none(),
+                }))?
+            );
+            return Ok(());
+        }
+        if cli.backend.is_none() {
+            if is_arch && host_backends.aur.is_none() {
+                if cfg.general.aur_helper == AurHelperMode::None {
+                    println!("aur: disabled (aur_helper = \"none\")");
+                } else {
+                    println!("aur: missing (install paru or yay to enable AUR)");
+                }
+            }
+            if host_backends.flatpak.is_none() {
+                println!("flatpak: missing (install flatpak to enable Flatpak)");
+            }
         }
         return Ok(());
     }
 
-    // Fast cache-only completion path: zero tracing init, zero subprocesses, zero network (`RT-21`).
-    if let Some(Commands::Complete { scope, prefix }) = cli.command {
-        let stamps = host_backends.primary_source_stamps();
-        if !stamps.is_empty() {
-            run_cli_complete(&stamps, app_paths.cache_file.as_deref(), &scope, &prefix);
-        }
-        return Ok(());
+    let aur_requested = cli.aur
+        || matches!(
+            &cli.command,
+            Some(
+                Commands::Search { aur: true, .. }
+                    | Commands::List { aur: true, .. }
+                    | Commands::Info { aur: true, .. }
+                    | Commands::Install { aur: true, .. }
+                    | Commands::Remove { aur: true, .. }
+                    | Commands::Update { aur: true, .. }
+            )
+        );
+    if aur_requested && !is_arch {
+        eprintln!("error: AUR is only available on Arch-based Linux distributions.");
+        std::process::exit(1);
     }
 
     let log_path = app_paths.state_dir.as_ref().map(|d| d.join("rig.log"));
     let _log_guard = init_file_tracing(log_path.as_deref());
 
-    if cli.backend.is_some()
-        && registry.list().is_empty()
-        && !matches!(cli.command, Some(Commands::Exec { .. }))
-    {
+    if cli.backend.is_some() && registry.list().is_empty() {
         eprintln!(
             "error: backend {:?} is not available on this host",
             cli.backend.as_deref().unwrap_or("")
@@ -191,25 +338,81 @@ async fn main() -> color_eyre::Result<()> {
     };
     let color_depth = detect_color_depth(&color_env);
     let (custom_themes, mut startup_warnings) = load_custom_themes(app_paths.themes_dir.as_deref());
-    if let Some(w) = cfg_outcome.warning {
-        startup_warnings.push(w);
+    if let Some(ref w) = cfg_outcome.warning {
+        startup_warnings.push(w.clone());
     }
     let (theme, theme_warning) =
         resolve_configured_theme(&cfg.general.theme, &custom_themes, color_depth);
     if let Some(w) = theme_warning {
         startup_warnings.push(w);
     }
+    if matches!(cfg.general.theme, ThemeId::Custom(_)) {
+        startup_warnings.extend(theme_contrast_warnings(&theme));
+    }
 
-    let aur = host_backends.aur.clone();
+    let mut host_backends = host_backends;
+    let mut aur = host_backends.aur.clone();
+    let aur_requested_subcmd = matches!(
+        &cli.command,
+        Some(
+            Commands::Search { aur: true, .. }
+                | Commands::List { aur: true, .. }
+                | Commands::Info { aur: true, .. }
+                | Commands::Install { aur: true, .. }
+                | Commands::Remove { aur: true, .. }
+                | Commands::Update { aur: true, .. }
+        )
+    );
+    if aur_requested_subcmd
+        && is_arch
+        && aur.is_none()
+        && cfg.general.aur_helper != AurHelperMode::None
+    {
+        let installed = multi_source::prompt_missing_source_cli(
+            MissingSourceKind::AurHelper,
+            &host_backends,
+            &mut cfg,
+            app_paths.config_file.as_deref(),
+            app_paths.cache_file.as_deref(),
+            &distro,
+            CliTxOpts {
+                dry_run: false,
+                yes: false,
+                no_color: theme.monochrome,
+                aur_scoped: true,
+            },
+        )
+        .await?;
+        if installed {
+            host_backends.aur = rig_backends::AurBackend::probe_system(cfg.general.aur_helper)
+                .map(std::sync::Arc::new);
+            aur = host_backends.aur.clone();
+        }
+    }
     let aur_label = aur.as_ref().map(|a| a.helper_kind().as_str().to_owned());
 
     match cli.command {
         Some(Commands::Search {
             aur: aur_only,
+            all,
             query,
         }) => {
             let joined = query.join(" ");
-            if aur_only {
+            if all {
+                let primary = host_backends.primary_backend();
+                let stamps = host_backends.primary_source_stamps();
+                run_cli_all_search(
+                    primary.as_deref(),
+                    aur.as_deref(),
+                    host_backends.flatpak.as_deref(),
+                    stamps,
+                    app_paths.cache_file.as_deref(),
+                    &distro,
+                    cfg.search.clone(),
+                    &joined,
+                )
+                .await?;
+            } else if aur_only {
                 let helper = aur
                     .as_deref()
                     .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
@@ -232,53 +435,107 @@ async fn main() -> color_eyre::Result<()> {
             return Ok(());
         }
         Some(Commands::List {
+            aur: aur_only,
+            all,
             installed,
             updates,
             orphans,
             explicit,
             foreign,
         }) => {
-            let primary = host_backends
-                .primary_backend()
-                .ok_or_else(|| color_eyre::eyre::eyre!("No supported backend available"))?;
-            let stamps = host_backends.primary_source_stamps();
-            run_cli_list(
-                primary.as_ref(),
-                stamps,
-                app_paths.cache_file.as_deref(),
-                &distro,
-                CliListOpts {
-                    installed,
-                    updates,
-                    orphans,
-                    explicit,
-                    foreign,
-                },
-            )
-            .await?;
+            let list_opts = CliListOpts {
+                installed,
+                updates,
+                orphans,
+                explicit,
+                foreign,
+            };
+            if all {
+                let primary = host_backends.primary_backend();
+                let stamps = host_backends.primary_source_stamps();
+                run_cli_all_list(
+                    primary.as_deref(),
+                    aur.as_deref(),
+                    host_backends.flatpak.as_deref(),
+                    stamps,
+                    app_paths.cache_file.as_deref(),
+                    &distro,
+                    list_opts,
+                )
+                .await?;
+            } else if aur_only {
+                let helper = aur
+                    .as_deref()
+                    .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
+                run_cli_aur_list(helper).await?;
+            } else {
+                let primary = host_backends
+                    .primary_backend()
+                    .ok_or_else(|| color_eyre::eyre::eyre!("No supported backend available"))?;
+                let stamps = host_backends.primary_source_stamps();
+                run_cli_list(
+                    primary.as_ref(),
+                    stamps,
+                    app_paths.cache_file.as_deref(),
+                    &distro,
+                    list_opts,
+                )
+                .await?;
+            }
             return Ok(());
         }
-        Some(Commands::Info { package }) => {
-            let primary = host_backends
-                .primary_backend()
-                .ok_or_else(|| color_eyre::eyre::eyre!("No supported backend available"))?;
-            let stamps = host_backends.primary_source_stamps();
-            run_cli_info(
-                primary.as_ref(),
-                aur.as_deref(),
-                stamps,
-                app_paths.cache_file.as_deref(),
-                &distro,
-                &package,
-            )
-            .await?;
+        Some(Commands::Info {
+            aur: aur_only,
+            all,
+            package,
+        }) => {
+            if all {
+                let primary = host_backends.primary_backend();
+                let stamps = host_backends.primary_source_stamps();
+                run_cli_info_all(
+                    primary.as_deref(),
+                    aur.as_deref(),
+                    host_backends.flatpak.as_deref(),
+                    stamps,
+                    app_paths.cache_file.as_deref(),
+                    &distro,
+                    &package,
+                )
+                .await?;
+            } else if aur_only {
+                let helper = aur
+                    .as_deref()
+                    .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
+                run_cli_info_aur(helper, &package).await?;
+            } else {
+                let primary = host_backends
+                    .primary_backend()
+                    .ok_or_else(|| color_eyre::eyre::eyre!("No supported backend available"))?;
+                let stamps = host_backends.primary_source_stamps();
+                run_cli_info(
+                    primary.as_ref(),
+                    aur.as_deref(),
+                    stamps,
+                    app_paths.cache_file.as_deref(),
+                    &distro,
+                    &package,
+                )
+                .await?;
+            }
             return Ok(());
         }
         Some(Commands::Install {
+            aur: aur_only,
+            all,
             dry_run,
             yes,
             packages,
         }) => {
+            let packages = ops::expand_stdin_targets(&packages)?;
+            if packages.is_empty() {
+                eprintln!("error: no packages provided");
+                std::process::exit(2);
+            }
             let _lock = match (!dry_run)
                 .then_some(app_paths.lock_file.as_deref())
                 .flatten()
@@ -286,17 +543,51 @@ async fn main() -> color_eyre::Result<()> {
                 Some(path) => Some(InstanceLock::try_acquire(path)?),
                 None => None,
             };
+            if !dry_run {
+                tracing::info!(packages = ?packages, aur_only, all, "planning CLI install");
+            } else {
+                tracing::info!(packages = ?packages, aur_only, all, "running CLI install dry-run");
+            }
             let opts = CliTxOpts {
                 dry_run,
                 yes,
                 no_color: theme.monochrome,
-                aur_scoped: host_backends.aur_scoped,
+                aur_scoped: host_backends.aur_scoped || aur_only,
             };
-            let code = if let Some(arch) = &host_backends.arch {
+            let state_dir = app_paths.state_dir.as_deref();
+            let outcome = if all {
+                let stamps = host_backends.primary_source_stamps();
+                run_cli_install_all(
+                    &host_backends,
+                    stamps,
+                    app_paths.cache_file.as_deref(),
+                    state_dir,
+                    &distro,
+                    &cfg,
+                    &packages,
+                    opts,
+                )
+                .await?
+            } else if aur_only {
+                let helper = aur
+                    .as_deref()
+                    .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
+                run_cli_install_aur(
+                    host_backends.arch.as_deref(),
+                    helper,
+                    app_paths.cache_file.as_deref(),
+                    state_dir,
+                    &cfg,
+                    &packages,
+                    opts,
+                )
+                .await?
+            } else if let Some(arch) = &host_backends.arch {
                 run_cli_tx(
                     arch,
                     aur.as_deref(),
                     app_paths.cache_file.as_deref(),
+                    state_dir,
                     &distro,
                     &cfg,
                     |cat| TxRequest {
@@ -316,7 +607,8 @@ async fn main() -> color_eyre::Result<()> {
                     remove: Vec::new(),
                     upgrade: false,
                 };
-                run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), &cfg, req, opts).await?
+                run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), state_dir, &cfg, req, opts)
+                    .await?
             } else if let Some(dnf) = &host_backends.dnf {
                 let req = TxRequest {
                     install: packages
@@ -326,13 +618,69 @@ async fn main() -> color_eyre::Result<()> {
                     remove: Vec::new(),
                     upgrade: false,
                 };
-                run_cli_non_arch_tx(dnf.as_ref(), None, &cfg, req, opts).await?
+                run_cli_non_arch_tx(dnf.as_ref(), None, state_dir, &cfg, req, opts).await?
+            } else if let Some(zypper) = &host_backends.zypper {
+                let req = TxRequest {
+                    install: packages
+                        .iter()
+                        .map(|n| {
+                            PkgKey::new(BackendId::Zypper, "zypp", PkgScope::System, n.as_str())
+                        })
+                        .collect(),
+                    remove: Vec::new(),
+                    upgrade: false,
+                };
+                run_cli_non_arch_tx(zypper.as_ref(), None, state_dir, &cfg, req, opts).await?
+            } else if let Some(apk) = &host_backends.apk {
+                let req = TxRequest {
+                    install: packages
+                        .iter()
+                        .map(|n| PkgKey::new(BackendId::Apk, "apk", PkgScope::System, n.as_str()))
+                        .collect(),
+                    remove: Vec::new(),
+                    upgrade: false,
+                };
+                run_cli_non_arch_tx(apk.as_ref(), None, state_dir, &cfg, req, opts).await?
+            } else if let Some(fp) = &host_backends.flatpak {
+                let req = TxRequest {
+                    install: packages
+                        .iter()
+                        .map(|n| {
+                            PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, n.as_str())
+                        })
+                        .collect(),
+                    remove: Vec::new(),
+                    upgrade: false,
+                };
+                multi_source::run_cli_flatpak_tx(fp, state_dir, &cfg, req, opts).await?
             } else {
                 return Err(color_eyre::eyre::eyre!("No supported backend available"));
             };
-            std::process::exit(code);
+            if !dry_run && outcome.executed {
+                ops::clear_active_run_marker(state_dir);
+                ops::record_tx_history(
+                    state_dir,
+                    &ops::HistoryEntry {
+                        timestamp_secs: ops::now_unix_secs(),
+                        action: "install".to_owned(),
+                        packages: packages.clone(),
+                        exit_code: Some(outcome.exit_code),
+                        success: outcome.exit_code == 0,
+                    },
+                );
+                tracing::info!(
+                    packages = ?packages,
+                    exit_code = outcome.exit_code,
+                    success = (outcome.exit_code == 0),
+                    "finished CLI install"
+                );
+            }
+            drop(_log_guard);
+            std::process::exit(outcome.exit_code);
         }
         Some(Commands::Remove {
+            aur: aur_only,
+            all,
             dry_run,
             yes,
             packages,
@@ -344,17 +692,56 @@ async fn main() -> color_eyre::Result<()> {
                 Some(path) => Some(InstanceLock::try_acquire(path)?),
                 None => None,
             };
+            if !dry_run {
+                tracing::info!(packages = ?packages, aur_only, all, "planning CLI remove");
+            } else {
+                tracing::info!(packages = ?packages, aur_only, all, "running CLI remove dry-run");
+            }
             let opts = CliTxOpts {
                 dry_run,
                 yes,
                 no_color: theme.monochrome,
-                aur_scoped: host_backends.aur_scoped,
+                aur_scoped: host_backends.aur_scoped || aur_only,
             };
-            let code = if let Some(arch) = &host_backends.arch {
+            let state_dir = app_paths.state_dir.as_deref();
+            let outcome = if all {
+                let stamps = host_backends.primary_source_stamps();
+                run_cli_remove_all(
+                    &host_backends,
+                    stamps,
+                    app_paths.cache_file.as_deref(),
+                    state_dir,
+                    &distro,
+                    &cfg,
+                    &packages,
+                    opts,
+                )
+                .await?
+            } else if aur_only {
+                let arch = host_backends
+                    .arch
+                    .as_deref()
+                    .ok_or_else(|| color_eyre::eyre::eyre!("AUR remove requires pacman"))?;
+                let helper = aur
+                    .as_deref()
+                    .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
+                run_cli_remove_aur(
+                    arch,
+                    helper,
+                    app_paths.cache_file.as_deref(),
+                    state_dir,
+                    &distro,
+                    &cfg,
+                    &packages,
+                    opts,
+                )
+                .await?
+            } else if let Some(arch) = &host_backends.arch {
                 run_cli_tx(
                     arch,
                     aur.as_deref(),
                     app_paths.cache_file.as_deref(),
+                    state_dir,
                     &distro,
                     &cfg,
                     |cat| TxRequest {
@@ -374,7 +761,8 @@ async fn main() -> color_eyre::Result<()> {
                         .collect(),
                     upgrade: false,
                 };
-                run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), &cfg, req, opts).await?
+                run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), state_dir, &cfg, req, opts)
+                    .await?
             } else if let Some(dnf) = &host_backends.dnf {
                 let req = TxRequest {
                     install: Vec::new(),
@@ -384,13 +772,72 @@ async fn main() -> color_eyre::Result<()> {
                         .collect(),
                     upgrade: false,
                 };
-                run_cli_non_arch_tx(dnf.as_ref(), None, &cfg, req, opts).await?
+                run_cli_non_arch_tx(dnf.as_ref(), None, state_dir, &cfg, req, opts).await?
+            } else if let Some(zypper) = &host_backends.zypper {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: packages
+                        .iter()
+                        .map(|n| {
+                            PkgKey::new(BackendId::Zypper, "zypp", PkgScope::System, n.as_str())
+                        })
+                        .collect(),
+                    upgrade: false,
+                };
+                run_cli_non_arch_tx(zypper.as_ref(), None, state_dir, &cfg, req, opts).await?
+            } else if let Some(apk) = &host_backends.apk {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: packages
+                        .iter()
+                        .map(|n| PkgKey::new(BackendId::Apk, "apk", PkgScope::System, n.as_str()))
+                        .collect(),
+                    upgrade: false,
+                };
+                run_cli_non_arch_tx(apk.as_ref(), None, state_dir, &cfg, req, opts).await?
+            } else if let Some(fp) = &host_backends.flatpak {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: packages
+                        .iter()
+                        .map(|n| {
+                            PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, n.as_str())
+                        })
+                        .collect(),
+                    upgrade: false,
+                };
+                multi_source::run_cli_flatpak_tx(fp, state_dir, &cfg, req, opts).await?
             } else {
                 return Err(color_eyre::eyre::eyre!("No supported backend available"));
             };
-            std::process::exit(code);
+            if !dry_run && outcome.executed {
+                ops::clear_active_run_marker(state_dir);
+                ops::record_tx_history(
+                    state_dir,
+                    &ops::HistoryEntry {
+                        timestamp_secs: ops::now_unix_secs(),
+                        action: "remove".to_owned(),
+                        packages: packages.clone(),
+                        exit_code: Some(outcome.exit_code),
+                        success: outcome.exit_code == 0,
+                    },
+                );
+                tracing::info!(
+                    packages = ?packages,
+                    exit_code = outcome.exit_code,
+                    success = (outcome.exit_code == 0),
+                    "finished CLI remove"
+                );
+            }
+            drop(_log_guard);
+            std::process::exit(outcome.exit_code);
         }
-        Some(Commands::Update { dry_run, yes }) => {
+        Some(Commands::Update {
+            aur: aur_only,
+            all,
+            dry_run,
+            yes,
+        }) => {
             let _lock = match (!dry_run)
                 .then_some(app_paths.lock_file.as_deref())
                 .flatten()
@@ -398,17 +845,39 @@ async fn main() -> color_eyre::Result<()> {
                 Some(path) => Some(InstanceLock::try_acquire(path)?),
                 None => None,
             };
+            if !dry_run {
+                tracing::info!(aur_only, all, "planning CLI update");
+            } else {
+                tracing::info!(aur_only, all, "running CLI update dry-run");
+            }
             let opts = CliTxOpts {
                 dry_run,
                 yes,
                 no_color: theme.monochrome,
-                aur_scoped: host_backends.aur_scoped,
+                aur_scoped: host_backends.aur_scoped || aur_only,
             };
-            let code = if let Some(arch) = &host_backends.arch {
+            let state_dir = app_paths.state_dir.as_deref();
+            let outcome = if all {
+                run_cli_update_all(
+                    &host_backends,
+                    app_paths.cache_file.as_deref(),
+                    state_dir,
+                    &distro,
+                    &cfg,
+                    opts,
+                )
+                .await?
+            } else if aur_only {
+                let helper = aur
+                    .as_deref()
+                    .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
+                run_cli_update_aur(helper, state_dir, &cfg, opts).await?
+            } else if let Some(arch) = &host_backends.arch {
                 run_cli_tx(
                     arch,
                     aur.as_deref(),
                     app_paths.cache_file.as_deref(),
+                    state_dir,
                     &distro,
                     &cfg,
                     |_| TxRequest {
@@ -425,18 +894,139 @@ async fn main() -> color_eyre::Result<()> {
                     remove: Vec::new(),
                     upgrade: true,
                 };
-                run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), &cfg, req, opts).await?
+                run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), state_dir, &cfg, req, opts)
+                    .await?
             } else if let Some(dnf) = &host_backends.dnf {
                 let req = TxRequest {
                     install: Vec::new(),
                     remove: Vec::new(),
                     upgrade: true,
                 };
-                run_cli_non_arch_tx(dnf.as_ref(), None, &cfg, req, opts).await?
+                run_cli_non_arch_tx(dnf.as_ref(), None, state_dir, &cfg, req, opts).await?
+            } else if let Some(zypper) = &host_backends.zypper {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: Vec::new(),
+                    upgrade: true,
+                };
+                run_cli_non_arch_tx(zypper.as_ref(), None, state_dir, &cfg, req, opts).await?
+            } else if let Some(apk) = &host_backends.apk {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: Vec::new(),
+                    upgrade: true,
+                };
+                run_cli_non_arch_tx(apk.as_ref(), None, state_dir, &cfg, req, opts).await?
+            } else if let Some(fp) = &host_backends.flatpak {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: Vec::new(),
+                    upgrade: true,
+                };
+                multi_source::run_cli_flatpak_tx(fp, state_dir, &cfg, req, opts).await?
             } else {
                 return Err(color_eyre::eyre::eyre!("No supported backend available"));
             };
+            if !dry_run && outcome.executed {
+                ops::clear_active_run_marker(state_dir);
+                ops::record_tx_history(
+                    state_dir,
+                    &ops::HistoryEntry {
+                        timestamp_secs: ops::now_unix_secs(),
+                        action: "update".to_owned(),
+                        packages: Vec::new(),
+                        exit_code: Some(outcome.exit_code),
+                        success: outcome.exit_code == 0,
+                    },
+                );
+                tracing::info!(
+                    exit_code = outcome.exit_code,
+                    success = (outcome.exit_code == 0),
+                    "finished CLI update"
+                );
+            }
+            drop(_log_guard);
+            std::process::exit(outcome.exit_code);
+        }
+        Some(Commands::Doctor { json }) => {
+            let lc_all = non_empty_env("LC_ALL");
+            let lang = non_empty_env("LANG");
+            let icons = detect_icon_mode(
+                cfg.general.icons,
+                term.as_deref(),
+                lc_all.as_deref(),
+                lang.as_deref(),
+            );
+            ops::run_cli_doctor(
+                &host_backends,
+                &cfg,
+                cfg_outcome.warning.as_deref(),
+                &app_paths,
+                &distro,
+                color_depth,
+                icons,
+                is_arch,
+                json,
+            )
+            .await?;
+            return Ok(());
+        }
+        Some(Commands::Config { action }) => {
+            tracing::info!(action = ?action, "running CLI config");
+            let code = ops::run_cli_config(action, &app_paths, is_arch)?;
+            drop(_log_guard);
             std::process::exit(code);
+        }
+        Some(Commands::Clean {
+            cache,
+            orphans,
+            dry_run,
+            yes,
+        }) => {
+            tracing::info!(cache, orphans, dry_run, "starting CLI clean");
+            let code = ops::run_cli_clean(
+                &host_backends,
+                &cfg,
+                app_paths.cache_file.as_deref(),
+                &distro,
+                cache,
+                orphans,
+                dry_run,
+                yes,
+                theme.monochrome,
+            )
+            .await?;
+            tracing::info!(
+                cache,
+                orphans,
+                dry_run,
+                exit_code = code,
+                "finished CLI clean"
+            );
+            drop(_log_guard);
+            std::process::exit(code);
+        }
+        Some(Commands::Files { package }) => {
+            let code = ops::run_cli_files(&host_backends, &package)?;
+            std::process::exit(code);
+        }
+        Some(Commands::Owns { path }) => {
+            let code = ops::run_cli_owns(&host_backends, &path)?;
+            std::process::exit(code);
+        }
+        Some(Commands::Export { explicit }) => {
+            ops::run_cli_export(
+                &host_backends,
+                app_paths.cache_file.as_deref(),
+                &distro,
+                explicit,
+            )
+            .await?;
+            return Ok(());
+        }
+        Some(Commands::History { limit, json }) => {
+            ops::run_cli_history(app_paths.state_dir.as_deref(), limit, json)?;
+            return Ok(());
         }
         Some(Commands::Exec { interactive, cmd }) => {
             let _instance_lock = match app_paths.lock_file.as_deref() {
@@ -497,18 +1087,22 @@ async fn main() -> color_eyre::Result<()> {
                     cfg,
                     config_file: app_paths.config_file,
                     cache_file: app_paths.cache_file,
+                    state_dir: app_paths.state_dir,
                     distro_id: distro,
                     initial_exec: Some(InitialExec {
                         spec,
                         interactive,
                         label,
                     }),
+                    tui_mode: TuiSourceMode::Default,
                 },
             )
             .await?;
             return Ok(());
         }
-        Some(Commands::Complete { .. }) => unreachable!("handled above"),
+        Some(Commands::Complete { .. } | Commands::Completions { .. }) => {
+            unreachable!("handled above")
+        }
         None => {}
     }
 
@@ -552,13 +1146,67 @@ async fn main() -> color_eyre::Result<()> {
     startup_warnings.extend(key_warnings);
     state.reduced_motion = reduced_motion;
     state.has_aur_helper = aur_label.is_some();
+    state.has_flatpak = host_backends.flatpak.is_some();
+    state.source_status = runtime::build_source_status(&host_backends, &cfg, is_arch);
     state.recompute_chips();
+    if let Some(stale) = ops::check_stale_active_run(app_paths.state_dir.as_deref()) {
+        startup_warnings.push(stale);
+        ops::clear_active_run_marker(app_paths.state_dir.as_deref());
+    }
     if !startup_warnings.is_empty() {
         state.status_notice = Some(startup_warnings.join(" | "));
     }
 
+    let tui_mode = if cli.all {
+        TuiSourceMode::All
+    } else if cli.aur || host_backends.aur_scoped {
+        TuiSourceMode::Aur
+    } else if cli.official
+        || cli
+            .backend
+            .as_deref()
+            .is_some_and(|b| matches!(b.to_ascii_lowercase().as_str(), "pacman" | "arch"))
+    {
+        TuiSourceMode::Official
+    } else if is_arch && host_backends.aur.is_some() {
+        // Interactive TUI on Arch lazy-loads installed AUR packages in background and
+        // queries live AUR search on demand (never in non-TUI CLI mode unless --aur/--all).
+        TuiSourceMode::Default
+    } else {
+        TuiSourceMode::Official
+    };
+    if tui_mode == TuiSourceMode::Official {
+        state.has_aur_helper = false;
+        state.has_flatpak = false;
+        state.recompute_chips();
+        if cli.official && startup_warnings.is_empty() {
+            state.status_notice = Some("Official repositories only (--official).".to_owned());
+        }
+    } else if tui_mode == TuiSourceMode::Aur {
+        state.has_flatpak = false;
+        state.recompute_chips();
+    }
+    let mut missing = state.source_status.unignored_missing();
+    let initial_prompt = if !missing.is_empty() {
+        let first = missing.remove(0);
+        let aur_in_repo = if first == MissingSourceKind::AurHelper {
+            multi_source::is_pkg_in_pacman_repo("paru")
+        } else {
+            false
+        };
+        Some((first, aur_in_repo, missing))
+    } else {
+        None
+    };
     let _session = TerminalSession::enter()?;
     let (msg_tx, mut msg_rx) = mpsc::channel(128);
+    if let Some((kind, aur_in_repo, remaining)) = initial_prompt {
+        let _ = msg_tx.try_send(rig_tui::Msg::OpenMissingSourcePrompt {
+            kind,
+            aur_in_repo,
+            remaining,
+        });
+    }
     runtime::run_event_loop(
         &mut state,
         msg_tx,
@@ -568,11 +1216,14 @@ async fn main() -> color_eyre::Result<()> {
             cfg,
             config_file: app_paths.config_file,
             cache_file: app_paths.cache_file,
+            state_dir: app_paths.state_dir,
             distro_id: distro,
             initial_exec: None,
+            tui_mode,
         },
     )
     .await?;
+    tracing::info!("exiting rig TUI");
 
     Ok(())
 }

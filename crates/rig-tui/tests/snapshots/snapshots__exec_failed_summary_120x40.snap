@@ -13,7 +13,7 @@ expression: failed_with_plan
 "│   ○ │ Reading package lists... Done                                                                            │ta,  │"
 "│     │ error: unable to lock database                                                                           │     │"
 "│     │                                                                                                          │     │"
-"│     │ Next step: check running package managers (ps -C pacman), remove stale db.lck manually, then press r.    │     │"
+"│     │ Next step: check running apt/dpkg (ps -C apt,dpkg) and /var/lib/dpkg/lock-frontend, then press r.        │     │"
 "│     │                                                                                                          │     │"
 "│     │                                                                                                          │     │"
 "│     │                                                                                                          │     │"

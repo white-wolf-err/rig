@@ -1,0 +1,541 @@
+use super::*;
+
+#[test]
+fn rt11_status_fd_fifo_has_private_permissions() {
+    let (dir, fifo) = create_status_fd_fifo().expect("create fifo");
+    let dir_mode = std::fs::metadata(dir.path())
+        .expect("dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    let fifo_mode = std::fs::metadata(&fifo)
+        .expect("fifo meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(fifo_mode, 0o600);
+}
+
+#[test]
+fn stream_emitter_skips_incomplete_pacman_bars_and_emits_final_100() {
+    let mut emitter = StreamLineEmitter::default();
+    let frame1 = vec![
+        ":: Retrieving packages...".to_owned(),
+        "(0/1) checking keys in keyring                 [C o o o o o o o]   0%".to_owned(),
+    ];
+    let frame2 = vec![
+        ":: Retrieving packages...".to_owned(),
+        "(1/1) checking keys in keyring                 [---------------] 100%".to_owned(),
+    ];
+    let out1 = emitter.observe_live(&frame1);
+    let out2 = emitter.finish(&frame2);
+    let all: Vec<String> = out1.into_iter().chain(out2).collect();
+    assert!(
+        !all.iter().any(|l| l.contains(" 0%") || l.contains("(0/1)")),
+        "incomplete 0% bar should not be duplicated in {all:?}"
+    );
+    assert!(
+        all.iter()
+            .any(|l| l.contains("(1/1)") && l.contains("100%")),
+        "expected finalized 100% bar in {all:?}"
+    );
+}
+
+#[test]
+fn active_prompt_flusher_prints_sudo_prompt_immediately_without_duplicate() {
+    let mut emitter = StreamLineEmitter::default();
+    let mut flusher = ActivePromptFlusher::default();
+
+    // First live snapshot has ONLY the sudo prompt (no trailing newline yet).
+    let first = vec!["[sudo] password for atomic:".to_owned()];
+    let out1 = String::from_utf8(flusher.update(&mut emitter, &first, true)).unwrap();
+    assert_eq!(out1, "[sudo] password for atomic: ");
+
+    // Repeated snapshot while waiting must not emit duplicate bytes.
+    let out1_repeat = flusher.update(&mut emitter, &first, true);
+    assert!(out1_repeat.is_empty());
+
+    // When user hits Enter and output continues, newline separates and prompt isn't repeated.
+    let second = vec![
+        "[sudo] password for atomic:".to_owned(),
+        "resolving dependencies...".to_owned(),
+        "done".to_owned(),
+    ];
+    let out2 = String::from_utf8(flusher.update(&mut emitter, &second, true)).unwrap();
+    assert_eq!(out2, "\nresolving dependencies...\ndone");
+    assert!(!out2.contains("[sudo] password"));
+
+    // Non-interactive mode still flushes `[Y/n]` prompts live.
+    let mut em2 = StreamLineEmitter::default();
+    let mut fl2 = ActivePromptFlusher::default();
+    let prompt = vec!["Proceed? [y/N]".to_owned()];
+    let p_out = String::from_utf8(fl2.update(&mut em2, &prompt, false)).unwrap();
+    assert_eq!(p_out, "Proceed? [y/N] ");
+    let fin = String::from_utf8(fl2.finish(&mut em2, &prompt)).unwrap();
+    assert_eq!(fin, "\n");
+}
+
+#[test]
+fn stream_emitter_suppresses_dnf5_multiline_redraw_spam() {
+    let mut emitter = StreamLineEmitter::default();
+    let hdr = vec![
+        "Updating and loading repositories:".to_owned(),
+        "Repositories loaded.".to_owned(),
+        "Installing: figlet".to_owned(),
+    ];
+    let mut frame1 = hdr.clone();
+    frame1.push("[1/1] figlet 11%".to_owned());
+    let mut frame2 = hdr.clone();
+    frame2.push("[1/1] figlet 45%".to_owned());
+    let mut frame_final = hdr.clone();
+    frame_final.push("[1/1] figlet 100%".to_owned());
+    frame_final.push("Complete!".to_owned());
+
+    let out1 = emitter.observe_live(&frame1);
+    let out2 = emitter.observe_live(&frame2);
+    let out3 = emitter.finish(&frame_final);
+    assert!(!out2.iter().any(|l| l.contains("45%")));
+    let all: Vec<String> = out1.into_iter().chain(out2).chain(out3).collect();
+    let hdr_count = all
+        .iter()
+        .filter(|l| l.as_str() == "Repositories loaded.")
+        .count();
+    assert_eq!(hdr_count, 1, "header duplicated in {all:?}");
+    assert!(all.iter().any(|l| l == "Complete!"));
+}
+
+#[test]
+fn stream_emitter_emits_new_lines_below_common_prefix() {
+    let mut emitter = StreamLineEmitter::default();
+    let frame1 = vec![
+        "Header A".to_owned(),
+        "Header B".to_owned(),
+        "[1/1] pkg 10%".to_owned(),
+    ];
+    let frame2 = vec![
+        "Header A".to_owned(),
+        "Header B".to_owned(),
+        "[1/1] pkg 80%".to_owned(),
+        "error: checksum mismatch".to_owned(),
+    ];
+    let _ = emitter.observe_live(&frame1);
+    let out2 = emitter.observe_live(&frame2);
+    assert_eq!(out2, vec!["error: checksum mismatch".to_owned()]);
+}
+
+#[test]
+fn format_lock_error_surfaces_unknown_as_warn_not_block() {
+    let lock = LockStatus::Unknown {
+        path: "/var/lib/dpkg/lock-frontend".into(),
+        reason: "Permission denied".into(),
+    };
+    assert!(matches!(evaluate_lock(&lock), LockDecision::Warn(_)));
+    let msg = format_lock_error(&lock).expect("unknown lock should warn");
+    assert!(msg.contains("Permission denied"));
+    assert!(msg.contains("/var/lib/dpkg/lock-frontend"));
+    let locked = LockStatus::Locked {
+        path: "/var/lib/pacman/db.lck".into(),
+        holder_pid: Some(42),
+        holder_cmd: Some("pacman".into()),
+        possibly_stale: false,
+    };
+    assert!(matches!(evaluate_lock(&locked), LockDecision::Block(_)));
+}
+
+#[test]
+fn resolve_pkg_keys_respects_default_backend() {
+    let cat = Catalog::default();
+    let apt_keys = resolve_pkg_keys(&cat, &["figlet".to_owned()], false, BackendId::Apt);
+    assert_eq!(apt_keys[0].backend, BackendId::Apt);
+    assert_eq!(apt_keys[0].repo, "apt");
+    let dnf_keys = resolve_pkg_keys(&cat, &["fedora/figlet".to_owned()], false, BackendId::Dnf);
+    assert_eq!(dnf_keys[0].backend, BackendId::Dnf);
+    assert_eq!(dnf_keys[0].repo, "fedora");
+}
+
+#[test]
+fn statusfd_chunk_buffers_split_utf8_and_forwards_warnings() {
+    let mut extractor = AptStatusFdExtractor::default();
+    let mut state = ProgressState::new(None);
+    let mut pending = Vec::new();
+    let full = "pmconffile:/etc/café.conf:10.0:10.0:modified\n".as_bytes();
+    // Split right in the middle of the 2-byte UTF-8 sequence for 'é' (0xC3 0xA9).
+    let split_at = full.iter().position(|&b| b == 0xC3).unwrap() + 1;
+    assert!(!process_statusfd_chunk(
+        &mut pending,
+        &full[..split_at],
+        &mut extractor,
+        &mut state
+    ));
+    assert!(process_statusfd_chunk(
+        &mut pending,
+        &full[split_at..],
+        &mut extractor,
+        &mut state
+    ));
+    assert_eq!(state.warnings.len(), 1);
+    assert!(
+        state.warnings[0].contains("/etc/café.conf"),
+        "expected intact UTF-8 warning, got {:?}",
+        state.warnings
+    );
+}
+
+#[test]
+fn stream_emitter_emits_percent_text_and_repeated_lines_live() {
+    let mut emitter = StreamLineEmitter::default();
+    let frame1 = vec![
+        "Header A".to_owned(),
+        "Header B".to_owned(),
+        "Starting step".to_owned(),
+    ];
+    let frame2 = vec![
+        "Header A".to_owned(),
+        "Header B".to_owned(),
+        "100% pure Python".to_owned(),
+        "Starting step".to_owned(),
+    ];
+    let _ = emitter.observe_live(&frame1);
+    let out2 = emitter.observe_live(&frame2);
+    assert_eq!(
+        out2,
+        vec!["100% pure Python".to_owned(), "Starting step".to_owned()]
+    );
+}
+
+#[test]
+fn resolve_canonical_update_keys_matches_catalog_repos() {
+    let cat = Catalog {
+        distro_id: "arch".into(),
+        packages: vec![Package {
+            key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+            version: "14.1.0-1".into(),
+            installed_version: Some("14.0.0-1".into()),
+            desc: "search".into(),
+            installed_size: None,
+            download_size: None,
+            installed: true,
+            explicit: true,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        }],
+        repo_counts: Vec::new(),
+    };
+    let keys = resolve_canonical_update_keys(&cat, ["ripgrep", "unknown-pkg"]);
+    assert_eq!(
+        keys,
+        vec![
+            PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+            PkgKey::new(BackendId::Arch, "sync", PkgScope::System, "unknown-pkg"),
+        ]
+    );
+}
+
+#[test]
+fn wrap_command_rejects_bad_env_keys_and_equals_program_and_scrubs_askpass() {
+    let mut cfg = Config::default();
+    cfg.general.privilege_escalator = rig_core::EscalatorMode::Sudo;
+
+    let bad_env = CommandSpec {
+        program: "apt-get".to_owned(),
+        args: vec!["--version".to_owned()],
+        env: vec![("-u".to_owned(), "evil".to_owned())],
+        needs_root: true,
+    };
+    assert!(wrap_command_with_privilege(&bad_env, &cfg, None, 1000, false, (80, 24)).is_err());
+
+    let bad_prog = CommandSpec {
+        program: "FOO=bar".to_owned(),
+        args: Vec::new(),
+        env: vec![("CUSTOM".to_owned(), "1".to_owned())],
+        needs_root: true,
+    };
+    if detect_escalator(cfg.general.privilege_escalator) != Some(EscalatorKind::DirectRoot) {
+        assert!(wrap_command_with_privilege(&bad_prog, &cfg, None, 1000, false, (80, 24)).is_err());
+    }
+
+    let scrub = CommandSpec {
+        program: "apt-get".to_owned(),
+        args: vec!["--version".to_owned()],
+        env: vec![
+            ("GIT_ASKPASS".to_owned(), "/tmp/bad".to_owned()),
+            ("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned()),
+            ("SUDO_PROMPT".to_owned(), "bad".to_owned()),
+            ("ASKPASS".to_owned(), "/tmp/bad".to_owned()),
+            ("KEEP_ME".to_owned(), "ok".to_owned()),
+        ],
+        needs_root: true,
+    };
+    if let Ok((spec, escalator)) =
+        wrap_command_with_privilege(&scrub, &cfg, None, 1000, false, (80, 24))
+        && escalator != EscalatorKind::DirectRoot
+    {
+        assert!(
+            !spec
+                .args
+                .iter()
+                .any(|a| a.contains("ASKPASS") || a.contains("SUDO_PROMPT"))
+        );
+        assert!(spec.args.iter().any(|a| a == "KEEP_ME=ok"));
+    }
+}
+
+#[test]
+fn wrap_command_forwards_extra_env_via_env_wrapper() {
+    let cmd = CommandSpec {
+        program: "apt-get".to_owned(),
+        args: vec!["install".to_owned(), "-y".to_owned(), "figlet".to_owned()],
+        env: vec![
+            ("DEBIAN_FRONTEND".to_owned(), "noninteractive".to_owned()),
+            ("CUSTOM_FLAG".to_owned(), "1".to_owned()),
+        ],
+        needs_root: true,
+    };
+    let mut cfg = Config::default();
+    cfg.general.privilege_escalator = rig_core::EscalatorMode::Sudo;
+    if let Ok((spec, escalator)) =
+        wrap_command_with_privilege(&cmd, &cfg, None, 1000, false, (100, 30))
+    {
+        if escalator != EscalatorKind::DirectRoot {
+            assert!(
+                spec.args.iter().any(|a| a == "CUSTOM_FLAG=1"),
+                "missing CUSTOM_FLAG=1 in {:?}",
+                spec.args
+            );
+        } else {
+            assert!(spec.env.iter().any(|(k, v)| k == "CUSTOM_FLAG" && v == "1"));
+        }
+    }
+}
+
+#[test]
+fn enable_apt_fancy_progress_prepends_option_for_apt_get() {
+    let mut cmd = CommandSpec {
+        program: "/usr/bin/apt-get".to_owned(),
+        args: vec!["install".to_owned(), "-y".to_owned(), "figlet".to_owned()],
+        env: Vec::new(),
+        needs_root: true,
+    };
+    enable_apt_fancy_progress(&mut cmd);
+    assert_eq!(
+        cmd.args,
+        vec!["-o", "Dpkg::Progress-Fancy=1", "install", "-y", "figlet"]
+    );
+
+    let mut dnf = CommandSpec {
+        program: "/usr/bin/dnf5".to_owned(),
+        args: vec!["install".to_owned(), "-y".to_owned(), "figlet".to_owned()],
+        env: Vec::new(),
+        needs_root: true,
+    };
+    enable_apt_fancy_progress(&mut dnf);
+    assert_eq!(dnf.args, vec!["install", "-y", "figlet"]);
+}
+
+#[test]
+fn plan_summary_hides_dry_run_unless_requested_and_confirm_defaults_yes() {
+    let plan = TxPlan {
+        to_install: vec![PkgKey::new(
+            BackendId::Arch,
+            "extra",
+            PkgScope::System,
+            "ripgrep",
+        )],
+        download_size: Some(rig_core::ByteSize(2048)),
+        ..TxPlan::default()
+    };
+    let live = format_plan_summary_text(&plan, false, false);
+    assert!(live.starts_with("Transaction Plan\n"), "got:\n{live}");
+    assert!(!live.contains("dry-run"), "got:\n{live}");
+    assert!(live.contains("+ Install (1)"), "got:\n{live}");
+    assert!(live.contains("extra/ripgrep"), "got:\n{live}");
+
+    let dry = format_plan_summary_text(&plan, true, false);
+    assert!(dry.contains("(dry-run)"), "got:\n{dry}");
+
+    assert!(is_confirm_yes(""));
+    assert!(is_confirm_yes("\n"));
+    assert!(is_confirm_yes("y"));
+    assert!(is_confirm_yes("YES"));
+    assert!(!is_confirm_yes("n"));
+    assert!(!is_confirm_yes("no"));
+    assert!(!is_confirm_yes("q"));
+}
+
+#[test]
+fn parse_complete_args_skips_flag_values() {
+    let args = vec![
+        "--backend".to_owned(),
+        "pacman".to_owned(),
+        "install".to_owned(),
+        "fire".to_owned(),
+    ];
+    let parsed = parse_complete_args(&args, true, true);
+    assert_eq!(parsed.positionals, vec!["install", "fire"]);
+    assert!(!parsed.aur_only);
+    assert!(!parsed.flatpak_only);
+    assert!(parsed.active_flag.is_none());
+
+    let aur_args = vec![
+        "--backend".to_owned(),
+        "aur".to_owned(),
+        "install".to_owned(),
+    ];
+    let aur_parsed = parse_complete_args(&aur_args, true, true);
+    assert!(aur_parsed.aur_only);
+    assert!(!aur_parsed.flatpak_only);
+
+    let fp_args = vec!["install".to_owned(), "--backend=flatpak".to_owned()];
+    let fp_parsed = parse_complete_args(&fp_args, true, true);
+    assert!(fp_parsed.flatpak_only);
+    assert!(!fp_parsed.aur_only);
+
+    let flag_args = vec!["install".to_owned(), "--d".to_owned()];
+    let flag_parsed = parse_complete_args(&flag_args, true, false);
+    assert_eq!(flag_parsed.active_flag, Some(("install", "--d")));
+}
+
+#[test]
+fn write_cli_complete_uses_lazy_aur_and_flatpak_caches_without_200_cap() {
+    let dir = TempDir::new().expect("tempdir");
+    let main_cache = dir.path().join("catalog-cachyos.rkyv");
+    let aur_cache = dir.path().join(AUR_CATALOG_CACHE_FILE);
+    let fp_cache = dir.path().join(FLATPAK_CATALOG_CACHE_FILE);
+
+    let main_cat = CachedCatalog {
+        stamps: vec![SourceStamp {
+            path: "/var/lib/pacman/local".to_owned(),
+            size_bytes: 1,
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            inode: 1,
+        }],
+        catalog: Catalog {
+            distro_id: "cachyos".into(),
+            packages: vec![
+                Package {
+                    key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+                    version: "14.0-1".into(),
+                    installed_version: Some("14.0-1".into()),
+                    desc: String::new().into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: true,
+                    explicit: true,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                },
+                Package {
+                    key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "local-aur"),
+                    version: "1.0-1".into(),
+                    installed_version: Some("1.0-1".into()),
+                    desc: String::new().into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: true,
+                    explicit: true,
+                    orphan: false,
+                    foreign: true,
+                    has_update: false,
+                },
+            ],
+            repo_counts: Vec::new(),
+        },
+    };
+    write_catalog_atomic(&main_cache, &main_cat).unwrap();
+
+    let aur_pkgs: Vec<Package> = (0..260)
+        .map(|i| Package {
+            key: PkgKey::new(
+                BackendId::Aur,
+                "aur",
+                PkgScope::System,
+                format!("aur-{i:03}"),
+            ),
+            version: "1.0-1".into(),
+            installed_version: None,
+            desc: String::new().into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        })
+        .collect();
+    write_catalog_atomic(
+        &aur_cache,
+        &CachedCatalog {
+            stamps: Vec::new(),
+            catalog: Catalog {
+                distro_id: "aur".into(),
+                packages: aur_pkgs,
+                repo_counts: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+
+    let fp_cat = CachedCatalog {
+        stamps: Vec::new(),
+        catalog: Catalog {
+            distro_id: "flatpak".into(),
+            packages: vec![Package {
+                key: PkgKey::new(
+                    BackendId::Flatpak,
+                    "flathub",
+                    PkgScope::System,
+                    "org.mozilla.firefox",
+                ),
+                version: "162.0".into(),
+                installed_version: None,
+                desc: String::new().into(),
+                installed_size: None,
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            }],
+            repo_counts: Vec::new(),
+        },
+    };
+    write_catalog_atomic(&fp_cache, &fp_cat).unwrap();
+
+    let run = |raw: &[&str]| -> Vec<String> {
+        let args: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+        let mut buf = Vec::new();
+        write_cli_complete(&[], Some(&main_cache), &args, true, true, &mut buf);
+        String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+
+    let aur_all = run(&["install", "--aur", ""]);
+    assert_eq!(aur_all.len(), 261, "expected 260 cached + 1 installed AUR");
+    assert!(aur_all.iter().any(|l| l == "aur-259"));
+    assert!(aur_all.iter().any(|l| l == "local-aur"));
+
+    let aur_prefixed = run(&["install", "aur/local-"]);
+    assert_eq!(aur_prefixed, vec!["aur/local-aur"]);
+
+    let fp_backend = run(&["install", "--backend", "flatpak", ""]);
+    assert_eq!(fp_backend, vec!["org.mozilla.firefox"]);
+
+    let fp_prefixed = run(&["install", "flatpak/org.moz"]);
+    assert_eq!(fp_prefixed, vec!["flatpak/org.mozilla.firefox"]);
+
+    let all = run(&["install", "--all", ""]);
+    assert_eq!(all.len(), 263);
+
+    // `remove --aur` stays strictly installed-only.
+    let rm_aur = run(&["remove", "--aur", ""]);
+    assert_eq!(rm_aur, vec!["local-aur"]);
+}

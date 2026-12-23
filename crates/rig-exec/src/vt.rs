@@ -168,9 +168,9 @@ impl TerminalEmulator for AvtEmulator {
                 }
                 coord = range.end;
             }
-            let target_len = cols_u.saturating_mul(rows_u);
-            cells.resize(target_len, TermCell::default());
         }
+        let target_len = cols_u.saturating_mul(rows_u);
+        cells.resize(target_len, TermCell::default());
 
         let avt_cur = self.terminal.cursor();
         let cursor = TermCursor {
@@ -358,5 +358,48 @@ mod tests {
 
         vt.resize(20, 6);
         assert_eq!(vt.screen_text_lines()[0], "abcdefghij12345");
+    }
+
+    #[test]
+    fn minimal_and_zero_dimensions_and_max_scroll_offset_never_panic() {
+        let mut vt = AvtEmulator::new(0, 0, 0);
+        vt.feed_bytes(b"hello\r\nworld\r\n");
+        let s0 = vt.snapshot(usize::MAX);
+        assert_eq!((s0.cols, s0.rows), (1, 1));
+        assert_eq!(s0.cells.len(), 1);
+
+        vt.resize(1, 1);
+        vt.feed_bytes(b"abcdef");
+        let s1 = vt.snapshot(0);
+        assert_eq!(s1.cells.len(), 1);
+        let s2 = vt.snapshot(usize::MAX);
+        assert_eq!(s2.cells.len(), 1);
+
+        vt.resize(0, 10);
+        let s3 = vt.snapshot(0);
+        assert_eq!((s3.cols, s3.rows), (1, 10));
+        assert_eq!(s3.cells.len(), 10);
+
+        vt.resize(10, 0);
+        let s4 = vt.snapshot(usize::MAX);
+        assert_eq!((s4.cols, s4.rows), (10, 1));
+        assert_eq!(s4.cells.len(), 10);
+    }
+
+    #[test]
+    fn combining_marks_cjk_reflow_and_incomplete_trailing_utf8_do_not_corrupt() {
+        let mut vt = AvtEmulator::new(8, 4, 16);
+        // CJK wide chars wrap cleanly without panic and reflow when widened.
+        vt.feed_bytes("中文テストabc".as_bytes());
+        assert!(!vt.screen_text_lines()[0].is_empty());
+        vt.resize(20, 4);
+        assert!(vt.screen_text_lines()[0].contains("中文テスト"));
+
+        // Combining mark and truncated UTF-8 tail bytes never panic.
+        let mut vt2 = AvtEmulator::new(20, 3, 16);
+        vt2.feed_bytes("cafe\u{0301} ".as_bytes());
+        vt2.feed_bytes(&[0xE2, 0x9C]); // incomplete UTF-8 sequence (2 of 3 bytes)
+        let lines = vt2.screen_text_lines();
+        assert!(lines[0].contains("caf"));
     }
 }

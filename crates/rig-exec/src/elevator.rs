@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use rig_core::config::{AskpassMode, EscalatorMode};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::OFlags;
+use rustix::fs::{Access, AtFlags, CWD, OFlags, accessat};
 use rustix::net::sockopt::socket_peercred;
 use rustix::process::{Uid, getuid};
 use secrecy::{ExposeSecret, SecretString};
@@ -23,6 +24,7 @@ use zeroize::Zeroizing;
 use crate::pty_engine::PtyCommandSpec;
 
 const CRED_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const ASKPASS_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ASKPASS_LEN: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,17 +38,31 @@ pub enum EscalatorKind {
 pub enum ElevatorError {
     #[error("neither sudo nor doas was found in PATH")]
     NoEscalatorFound,
+    #[error("invalid elevated program name {0:?}: must be non-empty and must not contain '='")]
+    InvalidProgram(String),
     #[error("askpass socket setup failed: {0}")]
     Io(#[from] io::Error),
 }
 
-fn find_in_path(bin: &str) -> Option<PathBuf> {
+/// Resolves an executable in `$PATH`, skipping empty segments and enforcing `EXEC_OK`.
+#[must_use]
+pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    for dir in env::split_paths(&path) {
+    find_in_path_value(bin, &path)
+}
+
+/// Resolves an executable in an explicit `PATH` value, skipping empty segments and enforcing `EXEC_OK`.
+#[must_use]
+pub fn find_in_path_value(bin: &str, path: &OsStr) -> Option<PathBuf> {
+    for dir in env::split_paths(path) {
+        // Never treat empty PATH segments (e.g. ":/usr/bin" or "/bin:") as cwd.
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = dir.join(bin);
         if let Ok(meta) = fs::metadata(&candidate)
             && meta.is_file()
-            && (meta.permissions().mode() & 0o111) != 0
+            && accessat(CWD, &candidate, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
         {
             return Some(candidate);
         }
@@ -252,6 +268,15 @@ fn run_askpass_client_to(
     expected_uid: Uid,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    run_askpass_client_to_with_timeout(sock_path, expected_uid, ASKPASS_READ_TIMEOUT, out)
+}
+
+fn run_askpass_client_to_with_timeout(
+    sock_path: &Path,
+    expected_uid: Uid,
+    read_timeout: Duration,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let meta = fs::symlink_metadata(sock_path)?;
     if meta.file_type().is_symlink() {
         return Err(io::Error::new(
@@ -274,6 +299,7 @@ fn run_askpass_client_to(
             "askpass socket server peer UID mismatch",
         ));
     }
+    stream.set_read_timeout(Some(read_timeout))?;
 
     // Read directly into a zeroizing buffer with no BufReader copy, bounded to MAX_ASKPASS_LEN.
     let mut raw = Zeroizing::new(Vec::with_capacity(64));
@@ -299,6 +325,13 @@ fn run_askpass_client_to(
         }
     }
 
+    if raw.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "askpass server closed connection without sending a response",
+        ));
+    }
+
     if std::str::from_utf8(raw.as_slice()).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -310,25 +343,25 @@ fn run_askpass_client_to(
     out.flush()
 }
 
-/// Builds a `PtyCommandSpec` that wraps privilege escalation cleanly (`RT-17`, `RT-19`):
-/// - Never sets `RIG_SUDO_PASS`.
-/// - Passes `LC_ALL=C` / `LANG=C` (and optional `DEBIAN_FRONTEND=noninteractive`) *after* `sudo`/`doas`
-///   via `env` so `sudoers env_reset` does not strip them.
-/// - Never passes `-A` or `-S` to `doas` (`doas(1)` lacks both).
-#[must_use]
-pub fn build_elevated_pty_spec(
+/// Fallible counterpart to [`build_elevated_pty_spec`] that rejects empty program names
+/// or names containing `=` (which GNU `env` would interpret as an environment assignment).
+pub fn try_build_elevated_pty_spec(
     escalator: EscalatorKind,
     askpass: Option<(&AskpassSocketGuard, AskpassMode)>,
     program: &str,
     args: &[String],
     debian_noninteractive: bool,
-) -> PtyCommandSpec {
+) -> Result<PtyCommandSpec, ElevatorError> {
+    if program.is_empty() || program.contains('=') {
+        return Err(ElevatorError::InvalidProgram(program.to_owned()));
+    }
+
     let mut env_args = vec!["LC_ALL=C".to_owned(), "LANG=C".to_owned()];
     if debian_noninteractive {
         env_args.push("DEBIAN_FRONTEND=noninteractive".to_owned());
     }
 
-    match escalator {
+    let spec = match escalator {
         EscalatorKind::DirectRoot => {
             let mut spec = PtyCommandSpec::new(program).args(args.iter().cloned());
             spec.env.push(("LC_ALL".to_owned(), "C".to_owned()));
@@ -352,6 +385,7 @@ pub fn build_elevated_pty_spec(
                 ));
                 scrub = false;
             }
+            // Do NOT insert `--` before env assignments: GNU env treats `--` as end of assignments.
             full_args.push("env".to_owned());
             full_args.extend(env_args);
             full_args.push(program.to_owned());
@@ -373,7 +407,30 @@ pub fn build_elevated_pty_spec(
             spec.scrub_askpass_env = true;
             spec
         }
-    }
+    };
+    Ok(spec)
+}
+
+/// Builds a `PtyCommandSpec` that wraps privilege escalation cleanly (`RT-17`, `RT-19`):
+/// - Never sets `RIG_SUDO_PASS`.
+/// - Passes `LC_ALL=C` / `LANG=C` (and optional `DEBIAN_FRONTEND=noninteractive`) *after* `sudo`/`doas`
+///   via `env` so `sudoers env_reset` does not strip them.
+/// - Never passes `-A` or `-S` to `doas` (`doas(1)` lacks both).
+///
+/// # Panics
+///
+/// Panics if `program` is empty or contains `=`. Prefer [`try_build_elevated_pty_spec`] for
+/// non-constant program names.
+#[must_use]
+pub fn build_elevated_pty_spec(
+    escalator: EscalatorKind,
+    askpass: Option<(&AskpassSocketGuard, AskpassMode)>,
+    program: &str,
+    args: &[String],
+    debian_noninteractive: bool,
+) -> PtyCommandSpec {
+    try_build_elevated_pty_spec(escalator, askpass, program, args, debian_noninteractive)
+        .expect("elevated program name must be non-empty and must not contain '='")
 }
 
 fn shell_quote(s: &str) -> String {
@@ -519,10 +576,11 @@ mod tests {
                 .any(|(k, _)| k == "DEBIAN_FRONTEND")
         );
 
-        // Spawn an unprivileged child inspecting `/proc/self/environ` directly.
+        // Spawn an unprivileged child inspecting its real process environment directly.
+        // (`env` reads its own environment; `< /proc/self/environ` redirected by `sh` can yield 0 bytes on some kernels.)
         let mut spec = PtyCommandSpec::new("sh").args([
             "-c",
-            "tr '\\0' '\\n' < /proc/self/environ | grep -E '^(RIG_SUDO_PASS|SUDO_ASKPASS|SSH_ASKPASS|COLUMNS|LINES)=' || echo ENV_CLEAN",
+            "env | grep -E '^(RIG_SUDO_PASS|SUDO_ASKPASS|SSH_ASKPASS|COLUMNS|LINES)=' || echo ENV_CLEAN",
         ]);
         spec.env.push(("RIG_SUDO_PASS".into(), "secret".into()));
         spec.env.push(("SUDO_ASKPASS".into(), "/tmp/evil".into()));
@@ -572,5 +630,103 @@ mod tests {
         assert_eq!(sudo_spec.program, "sudo");
         assert_eq!(sudo_spec.args[0], "env");
         assert!(sudo_spec.args.contains(&"LC_ALL=C".to_owned()));
+    }
+
+    #[test]
+    fn askpass_client_errors_on_empty_eof_and_read_timeout() {
+        let dir = TempDir::new().unwrap();
+        let eof_sock = dir.path().join("eof.sock");
+        let eof_listener = UnixListener::bind(&eof_sock).unwrap();
+        let eof_srv = thread::spawn(move || {
+            let _ = eof_listener.accept();
+        });
+        let mut out = Vec::new();
+        let eof_err = run_askpass_client_to(&eof_sock, getuid(), &mut out).unwrap_err();
+        assert_eq!(eof_err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(out.is_empty());
+        eof_srv.join().unwrap();
+
+        let silent_sock = dir.path().join("silent.sock");
+        let silent_listener = UnixListener::bind(&silent_sock).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let silent_srv = thread::spawn(move || {
+            if let Ok((_stream, _)) = silent_listener.accept() {
+                let _ = done_rx.recv();
+            }
+        });
+        let t0 = Instant::now();
+        let timeout_err = run_askpass_client_to_with_timeout(
+            &silent_sock,
+            getuid(),
+            Duration::from_millis(200),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                timeout_err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "expected timeout error, got {timeout_err:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let _ = done_tx.send(());
+        silent_srv.join().unwrap();
+    }
+
+    #[test]
+    fn find_in_path_skips_empty_segments_and_checks_executability() {
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let bin = bin_dir.join("rig-probe-bin");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bin, Permissions::from_mode(0o644)).unwrap();
+
+        // Non-executable file must not be returned.
+        let path_nonexec = env::join_paths([Path::new(""), bin_dir.as_path()]).unwrap();
+        assert_eq!(find_in_path_value("rig-probe-bin", &path_nonexec), None);
+
+        // Empty PATH segment must never resolve a relative file in cwd.
+        let cwd_dir = dir.path().join("cwd");
+        fs::create_dir(&cwd_dir).unwrap();
+        let cwd_bin = cwd_dir.join("Cargo.toml");
+        assert!(find_in_path_value("Cargo.toml", OsStr::new(":")).is_none());
+        let _ = cwd_bin;
+
+        // Executable file in non-empty dir resolves properly.
+        fs::set_permissions(&bin, Permissions::from_mode(0o755)).unwrap();
+        let path_exec = env::join_paths([Path::new(""), bin_dir.as_path()]).unwrap();
+        assert_eq!(find_in_path_value("rig-probe-bin", &path_exec), Some(bin));
+    }
+
+    #[test]
+    fn elevated_pty_spec_rejects_equals_in_program_and_keeps_env_assignments_before_program() {
+        let err = try_build_elevated_pty_spec(
+            EscalatorKind::Sudo,
+            None,
+            "FOO=bar",
+            &["arg".to_owned()],
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ElevatorError::InvalidProgram(ref p) if p == "FOO=bar"));
+
+        let empty_err =
+            try_build_elevated_pty_spec(EscalatorKind::Doas, None, "", &[], false).unwrap_err();
+        assert!(matches!(empty_err, ElevatorError::InvalidProgram(_)));
+
+        let spec = try_build_elevated_pty_spec(
+            EscalatorKind::Sudo,
+            None,
+            "pacman",
+            &["-Syu".to_owned()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.args,
+            vec!["env", "LC_ALL=C", "LANG=C", "pacman", "-Syu"]
+        );
     }
 }

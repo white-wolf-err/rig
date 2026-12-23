@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
-use rig_core::Config;
+use rig_core::{AurHelperMode, Config, MissingSourceKind};
 use rig_tui::ThemeOverride;
 use serde::Deserialize;
 use tempfile::Builder;
@@ -72,9 +72,19 @@ pub fn load_config(path: Option<&Path>) -> ConfigLoadOutcome {
     match toml::from_str::<Config>(&raw) {
         Ok(mut cfg) => {
             cfg.clamp_invariants();
+            let unknown = find_unknown_config_keys(&raw);
+            let warning = if unknown.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "Config ({}): unknown key(s): {}",
+                    path.display(),
+                    unknown.join(", ")
+                ))
+            };
             ConfigLoadOutcome {
                 config: cfg,
-                warning: None,
+                warning,
             }
         }
         Err(err) => ConfigLoadOutcome {
@@ -85,6 +95,60 @@ pub fn load_config(path: Option<&Path>) -> ConfigLoadOutcome {
             )),
         },
     }
+}
+
+fn find_unknown_config_keys(raw: &str) -> Vec<String> {
+    const KNOWN_ROOT: &[&str] = &["general", "search", "keys"];
+    const KNOWN_GENERAL: &[&str] = &[
+        "theme",
+        "color",
+        "icons",
+        "reduced_motion",
+        "privilege_escalator",
+        "sudo_askpass_mode",
+        "aur_helper",
+        "aur_eager_preload",
+        "ignore_missing_aur_helper",
+        "ignore_missing_flatpak",
+        "terminal_progress",
+        "terminal_osc52",
+        "remove_flags",
+        "default_exec_mode",
+        "scrollback_rows",
+        "show_terminal_pane",
+        "omarchy_guard_bypass",
+    ];
+    const KNOWN_SEARCH: &[&str] = &["smart_case", "normalize_latin"];
+
+    let Ok(table) = toml::from_str::<toml::Table>(raw) else {
+        return Vec::new();
+    };
+    let mut unknown = Vec::new();
+    for (k, v) in &table {
+        if !KNOWN_ROOT.contains(&k.as_str()) {
+            unknown.push(k.clone());
+            continue;
+        }
+        if k == "general"
+            && let Some(sub) = v.as_table()
+        {
+            for sk in sub.keys() {
+                if !KNOWN_GENERAL.contains(&sk.as_str()) {
+                    unknown.push(format!("general.{sk}"));
+                }
+            }
+        } else if k == "search"
+            && let Some(sub) = v.as_table()
+        {
+            for sk in sub.keys() {
+                if !KNOWN_SEARCH.contains(&sk.as_str()) {
+                    unknown.push(format!("search.{sk}"));
+                }
+            }
+        }
+    }
+    unknown.sort();
+    unknown
 }
 
 /// Loads optional custom theme TOML files from `$XDG_CONFIG_HOME/rig/themes/*.toml`.
@@ -184,6 +248,30 @@ pub fn save_theme_preference(path: &Path, theme_id: &str) -> Result<(), String> 
     if theme_id.trim().is_empty() {
         return Err("theme id must not be empty".to_owned());
     }
+    let escaped = theme_id.replace('\\', "\\\\").replace('"', "\\\"");
+    save_general_setting(path, "theme", &format!("\"{escaped}\""))
+}
+
+/// Atomically persists `[general].aur_helper` (`auto`, `paru`, `yay`, or `none`).
+pub fn save_aur_helper_preference(path: &Path, mode: AurHelperMode) -> Result<(), String> {
+    save_general_setting(path, "aur_helper", &format!("\"{}\"", mode.as_str()))
+}
+
+/// Atomically persists ignore preference for a missing optional source (`aur_helper` or `flatpak`).
+pub fn save_ignore_missing_source(
+    path: &Path,
+    kind: MissingSourceKind,
+    ignore: bool,
+) -> Result<(), String> {
+    let key = match kind {
+        MissingSourceKind::AurHelper => "ignore_missing_aur_helper",
+        MissingSourceKind::Flatpak => "ignore_missing_flatpak",
+    };
+    save_general_setting(path, key, if ignore { "true" } else { "false" })
+}
+
+/// Atomically upserts one key inside `[general]` while preserving comments, CRLF, and root keys.
+pub fn save_general_setting(path: &Path, key: &str, value_toml: &str) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -199,7 +287,7 @@ pub fn save_theme_preference(path: &Path, theme_id: &str) -> Result<(), String> 
         }
     };
 
-    let updated = upsert_general_theme(&existing, theme_id);
+    let updated = upsert_general_key(&existing, key, value_toml);
     // Validate the generated TOML parses cleanly before replacing the user's file.
     toml::from_str::<Config>(&updated)
         .map_err(|err| format!("refusing to write invalid config TOML: {err}"))?;
@@ -226,53 +314,100 @@ pub fn save_theme_preference(path: &Path, theme_id: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn upsert_general_theme(raw: &str, theme_id: &str) -> String {
-    let escaped = theme_id.replace('\\', "\\\\").replace('"', "\\\"");
-    let new_line = format!("theme = \"{escaped}\"");
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn trailing_toml_comment(line: &str) -> &str {
+    let code = strip_toml_comment(line);
+    &line[code.len()..]
+}
+
+fn upsert_general_key(raw: &str, key: &str, value_toml: &str) -> String {
+    let new_line = format!("{key} = {value_toml}");
     if raw.trim().is_empty() {
         return format!("[general]\n{new_line}\n");
     }
 
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = raw.lines().map(ToOwned::to_owned).collect();
     let mut section_start: Option<usize> = None;
     let mut section_end: usize = lines.len();
 
     for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let code = strip_toml_comment(line).trim();
+        if code.starts_with('[') && code.ends_with(']') {
             if section_start.is_some() {
                 section_end = idx;
                 break;
             }
-            if trimmed == "[general]" {
+            if code == "[general]" {
                 section_start = Some(idx);
             }
         }
     }
 
     if let Some(start) = section_start {
+        let mut replaced = false;
         for line in &mut lines[start + 1..section_end] {
             let trimmed = line.trim_start();
-            if let Some(rest) = trimmed.strip_prefix("theme")
+            if let Some(rest) = trimmed.strip_prefix(key)
                 && rest.trim_start().starts_with('=')
             {
                 let indent_len = line.len() - trimmed.len();
-                *line = format!("{}{new_line}", &line[..indent_len]);
-                let mut out = lines.join("\n");
-                out.push('\n');
-                return out;
+                let comment = trailing_toml_comment(line);
+                let suffix = if comment.is_empty() {
+                    String::new()
+                } else {
+                    let code_tail = &strip_toml_comment(line);
+                    let trailing_ws_len = code_tail.len() - code_tail.trim_end().len();
+                    format!(
+                        "{}{comment}",
+                        &code_tail[code_tail.len() - trailing_ws_len..]
+                    )
+                };
+                *line = format!("{}{new_line}{suffix}", &line[..indent_len]);
+                replaced = true;
+                break;
             }
         }
-        lines.insert(start + 1, new_line);
+        if !replaced {
+            lines.insert(start + 1, new_line);
+        }
     } else {
-        lines.insert(0, "[general]".to_owned());
-        lines.insert(1, new_line);
-        lines.insert(2, String::new());
+        // Append at EOF so existing root-level keys are never re-parented into `[general]`.
+        if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[general]".to_owned());
+        lines.push(new_line);
     }
 
-    let mut out = lines.join("\n");
-    out.push('\n');
+    let mut out = lines.join(eol);
+    out.push_str(eol);
     out
+}
+
+#[cfg(test)]
+fn upsert_general_theme(raw: &str, theme_id: &str) -> String {
+    let escaped = theme_id.replace('\\', "\\\\").replace('"', "\\\"");
+    upsert_general_key(raw, "theme", &format!("\"{escaped}\""))
 }
 
 #[cfg(test)]
@@ -317,6 +452,31 @@ mod tests {
         );
         assert!(reloaded.config.general.reduced_motion);
         assert!(!reloaded.config.search.smart_case);
+    }
+
+    #[test]
+    fn upsert_theme_preserves_comments_crlf_and_root_keys() {
+        // Inline comment on theme key + comment on `[general]` header + CRLF preserved.
+        let crlf =
+            "[general] # header note\r\ntheme = \"nord\" # favorite\r\nreduced_motion = true\r\n";
+        let updated = upsert_general_theme(crlf, "tokyo-night");
+        assert_eq!(
+            updated,
+            "[general] # header note\r\ntheme = \"tokyo-night\" # favorite\r\nreduced_motion = true\r\n"
+        );
+        let parsed: Config = toml::from_str(&updated).unwrap();
+        assert_eq!(parsed.general.theme, rig_core::ThemeId::TokyoNight);
+        assert!(parsed.general.reduced_motion);
+
+        // Absent `[general]` must not re-parent root-level keys.
+        let with_root = "custom_root = \"kept\"\n\n[search]\nsmart_case = false\n";
+        let appended = upsert_general_theme(with_root, "nord");
+        assert!(appended.starts_with("custom_root = \"kept\"\n"));
+        assert!(appended.ends_with("\n[general]\ntheme = \"nord\"\n"));
+        let val: toml::Value = toml::from_str(&appended).unwrap();
+        assert_eq!(val["custom_root"].as_str(), Some("kept"));
+        assert_eq!(val["general"]["theme"].as_str(), Some("nord"));
+        assert_eq!(val["search"]["smart_case"].as_bool(), Some(false));
     }
 
     #[test]

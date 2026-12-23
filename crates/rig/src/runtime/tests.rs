@@ -1,0 +1,301 @@
+use super::*;
+
+#[test]
+fn pty_auth_does_not_drop_noninteractive_pm_flags() {
+    let apt = Arc::new(AptBackend::new(rig_backends::AptBackendConfig {
+        apt_get_bin: PathBuf::from("/usr/bin/apt-get"),
+        apt_cache_bin: PathBuf::from("/usr/bin/apt-cache"),
+        apt_mark_bin: None,
+        dpkg_query_bin: PathBuf::from("/usr/bin/dpkg-query"),
+        status_file: PathBuf::from("/var/lib/dpkg/status"),
+        lists_dir: PathBuf::from("/var/lib/apt/lists"),
+        extra_protected: Vec::new(),
+    }));
+    let backends = HostBackends {
+        arch: None,
+        aur: None,
+        apt: Some(Arc::clone(&apt)),
+        dnf: None,
+        zypper: None,
+        apk: None,
+        flatpak: None,
+        aur_scoped: false,
+    };
+    let plan = TxPlan {
+        to_remove: vec![PkgKey::new(
+            BackendId::Apt,
+            "apt",
+            rig_core::PkgScope::System,
+            "figlet",
+        )],
+        ..TxPlan::default()
+    };
+    let steps =
+        build_steps_for_plan(&backends, apt.as_ref(), &plan, false, true, false).expect("steps");
+    assert_eq!(steps.len(), 1);
+    assert!(!steps[0].pm_interactive);
+    assert!(steps[0].pty_interactive);
+    assert!(
+        steps[0].cmd.args.iter().any(|a| a == "-y"),
+        "missing -y in {:?}",
+        steps[0].cmd.args
+    );
+}
+
+#[test]
+fn pure_aur_plan_steps_do_not_require_root_elevation() {
+    let arch = Arc::new(rig_backends::ArchBackend::default());
+    let aur = Arc::new(rig_backends::AurBackend::new(
+        rig_backends::AurBackendConfig {
+            helper: rig_backends::AurHelperKind::Paru,
+            helper_bin: PathBuf::from("/usr/bin/paru"),
+            pacman_bin: PathBuf::from("/usr/bin/pacman"),
+            lock_path: PathBuf::from("/var/lib/pacman/db.lck"),
+            extra_protected: Vec::new(),
+        },
+    ));
+    let backends = HostBackends {
+        arch: Some(Arc::clone(&arch)),
+        aur: Some(aur),
+        apt: None,
+        dnf: None,
+        zypper: None,
+        apk: None,
+        flatpak: None,
+        aur_scoped: true,
+    };
+    let plan = TxPlan {
+        to_install: vec![PkgKey::new(
+            BackendId::Aur,
+            "aur",
+            rig_core::PkgScope::System,
+            "paru-bin",
+        )],
+        ..TxPlan::default()
+    };
+    let steps =
+        build_steps_for_plan(&backends, arch.as_ref(), &plan, false, false, false).expect("steps");
+    assert_eq!(steps.len(), 1);
+    assert!(!steps[0].cmd.needs_root);
+    assert!(steps[0].pty_interactive);
+}
+
+#[test]
+fn rt13_frame_gate_caps_1000_chunks_over_100ms_to_60fps_with_trailing_flush() {
+    let mut gate = FrameGate::default();
+    let start = Instant::now();
+    let mut dirty = false;
+    let mut draws = 0_usize;
+
+    for step in 0..1_000 {
+        let now = start + Duration::from_micros(step * 100);
+        dirty = true;
+        if gate.should_draw_now(dirty, now) {
+            draws += 1;
+            dirty = false;
+            gate.mark_drawn(now);
+        }
+    }
+    if dirty {
+        let flush_at = start + Duration::from_millis(120);
+        if gate.should_draw_now(dirty, flush_at) {
+            draws += 1;
+            gate.mark_drawn(flush_at);
+        }
+    }
+
+    assert!(
+        draws <= 7,
+        "expected <= 7 draws in 100ms (60fps), got {draws}"
+    );
+    assert!(
+        draws >= 6,
+        "expected trailing flush + ~6 draws, got {draws}"
+    );
+}
+
+#[test]
+fn merge_aur_catalog_preserves_installed_and_fills_descriptions() {
+    let base = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: PkgKey::new(BackendId::Arch, "core", PkgScope::System, "bash"),
+                version: "5.3-1".into(),
+                installed_version: Some("5.3-1".into()),
+                desc: "GNU shell".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "disktree-bin"),
+                version: "0.11.0-1".into(),
+                installed_version: Some("0.11.0-1".into()),
+                desc: CompactString::default(),
+                installed_size: Some(rig_core::ByteSize(4_096)),
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: true,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "local-only-pkg"),
+                version: "1.0-1".into(),
+                installed_version: Some("1.0-1".into()),
+                desc: CompactString::default(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: true,
+                has_update: false,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    let aur_meta = vec![
+        Package {
+            key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "disktree-bin"),
+            version: "0.11.0-1".into(),
+            installed_version: None,
+            desc: "Treemap disk tool".into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        },
+        Package {
+            key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "010editor"),
+            version: "17.0-1".into(),
+            installed_version: None,
+            desc: "Hex editor".into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        },
+    ];
+
+    let merged = merge_aur_catalog(&base, &aur_meta);
+    assert_eq!(merged.packages.len(), 4);
+    let dt = merged
+        .packages
+        .iter()
+        .find(|p| p.key.name == "disktree-bin")
+        .unwrap();
+    assert!(dt.installed);
+    assert_eq!(dt.desc.as_str(), "Treemap disk tool");
+    assert_eq!(dt.installed_size, Some(rig_core::ByteSize(4_096)));
+    assert!(
+        merged
+            .packages
+            .iter()
+            .any(|p| p.key.name == "local-only-pkg" && p.installed)
+    );
+    assert!(
+        merged
+            .packages
+            .iter()
+            .any(|p| p.key.name == "010editor" && !p.installed)
+    );
+}
+
+#[test]
+fn merge_flatpak_catalog_preserves_scopes_and_installed_metadata() {
+    let sys_key = PkgKey::new(
+        BackendId::Flatpak,
+        "flathub",
+        PkgScope::System,
+        "ai.jan.Jan",
+    );
+    let usr_key = PkgKey::new(BackendId::Flatpak, "flathub", PkgScope::User, "ai.jan.Jan");
+    let local_key = PkgKey::new(
+        BackendId::Flatpak,
+        "custom",
+        PkgScope::User,
+        "org.local.App",
+    );
+    let base = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: sys_key.clone(),
+                version: "0.8.8".into(),
+                installed_version: Some("0.8.8".into()),
+                desc: CompactString::default(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: local_key.clone(),
+                version: "1.0".into(),
+                installed_version: Some("1.0".into()),
+                desc: "Local only".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    let remote = vec![
+        Package {
+            key: sys_key.clone(),
+            version: "0.8.8".into(),
+            installed_version: None,
+            desc: "Private offline AI assistant".into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        },
+        Package {
+            key: usr_key.clone(),
+            version: "0.8.8".into(),
+            installed_version: None,
+            desc: "Private offline AI assistant".into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        },
+    ];
+
+    let merged = merge_flatpak_catalog(&base, &remote);
+    assert_eq!(merged.packages.len(), 3);
+    let sys = merged.packages.iter().find(|p| p.key == sys_key).unwrap();
+    let usr = merged.packages.iter().find(|p| p.key == usr_key).unwrap();
+    assert!(sys.installed);
+    assert_eq!(sys.desc.as_str(), "Private offline AI assistant");
+    assert!(!usr.installed);
+    assert!(merged.packages.iter().any(|p| p.key == local_key));
+}

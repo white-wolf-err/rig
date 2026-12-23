@@ -861,29 +861,74 @@ pub fn resolve_theme(id: &ThemeId, depth: ColorDepth) -> ResolvedTheme {
     }
 }
 
+fn srgb_channel(c: u8) -> f64 {
+    let v = f64::from(c) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn rel_luminance(rgb: (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_channel(rgb.0) + 0.7152 * srgb_channel(rgb.1) + 0.0722 * srgb_channel(rgb.2)
+}
+
+/// Computes the WCAG 2.2 luminance contrast ratio between two sRGB colors (`1.0..=21.0`).
+#[must_use]
+pub fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let la = rel_luminance(a);
+    let lb = rel_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Returns non-blocking WCAG 2.2 AA warnings for a resolved RGB theme (custom or built-in).
+#[must_use]
+pub fn theme_contrast_warnings(theme: &ResolvedTheme) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let (Color::Rgb(br, bg, bb), Color::Rgb(sr, sg, sb)) = (theme.bg, theme.surface) else {
+        return warnings;
+    };
+    let bg_rgb = (br, bg, bb);
+    let surf_rgb = (sr, sg, sb);
+    let text_checks = [
+        ("text", theme.text, bg_rgb, "bg", 4.5),
+        ("text", theme.text, surf_rgb, "surface", 4.5),
+        ("text_muted", theme.text_muted, bg_rgb, "bg", 4.5),
+        ("accent", theme.accent, bg_rgb, "bg", 4.5),
+        ("warning", theme.warning, bg_rgb, "bg", 4.5),
+        ("danger", theme.danger, bg_rgb, "bg", 4.5),
+        ("border_focus", theme.border_focus, bg_rgb, "bg", 3.0),
+    ];
+    for (fg_name, fg_col, bg_val, bg_name, min_ratio) in text_checks {
+        if let Color::Rgb(fr, fg, fb) = fg_col {
+            let ratio = contrast_ratio((fr, fg, fb), bg_val);
+            if ratio < min_ratio {
+                warnings.push(format!(
+                    "theme '{}': {fg_name} on {bg_name} contrast {ratio:.2}:1 < {min_ratio:.1}:1",
+                    theme.id
+                ));
+            }
+        }
+    }
+    if let (Color::Rgb(fr, fg, fb), Color::Rgb(sbr, sbg, sbb)) =
+        (theme.selection_fg, theme.selection_bg)
+    {
+        let ratio = contrast_ratio((fr, fg, fb), (sbr, sbg, sbb));
+        if ratio < 4.5 {
+            warnings.push(format!(
+                "theme '{}': selection_fg on selection_bg contrast {ratio:.2}:1 < 4.5:1",
+                theme.id
+            ));
+        }
+    }
+    warnings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn srgb_channel(c: u8) -> f64 {
-        let v = f64::from(c) / 255.0;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    }
-
-    fn rel_luminance(rgb: (u8, u8, u8)) -> f64 {
-        0.2126 * srgb_channel(rgb.0) + 0.7152 * srgb_channel(rgb.1) + 0.0722 * srgb_channel(rgb.2)
-    }
-
-    fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
-        let la = rel_luminance(a);
-        let lb = rel_luminance(b);
-        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-        (hi + 0.05) / (lo + 0.05)
-    }
 
     fn xterm256_rgb(idx: u8) -> (u8, u8, u8) {
         assert!(
@@ -971,6 +1016,23 @@ mod tests {
                     );
                 }
             }
+
+            // Selected-row secondary text (desc/version/size) renders with `selection_fg` on `selection_bg`.
+            let sel_text_ratio = contrast_ratio(p.selection_fg.rgb, p.selection_bg.rgb);
+            assert!(
+                sel_text_ratio >= 4.5,
+                "{}: text_muted_on_sel (selection_fg on selection_bg) truecolor contrast {sel_text_ratio:.2} < 4.5",
+                p.id
+            );
+            let sel_text_256 = contrast_ratio(
+                xterm256_rgb(p.selection_fg.x256),
+                xterm256_rgb(p.selection_bg.x256),
+            );
+            assert!(
+                sel_text_256 >= 4.5,
+                "{}: text_muted_on_sel (selection_fg on selection_bg) xterm-256 contrast {sel_text_256:.2} < 4.5",
+                p.id
+            );
 
             // Muted text >= 4.5:1 on bg and surface
             for (bg_name, bg) in [("bg", p.bg), ("surface", p.surface)] {
@@ -1098,5 +1160,28 @@ mod tests {
 
         let empty_id = ThemeOverride::default();
         assert!(resolve_custom_theme(&empty_id, ColorDepth::Truecolor).is_err());
+    }
+
+    #[test]
+    fn custom_theme_contrast_warnings_flag_low_contrast_pairs() {
+        let low = ThemeOverride {
+            id: "low".to_owned(),
+            bg: Some("#111111".to_owned()),
+            surface: Some("#111111".to_owned()),
+            text: Some("#222222".to_owned()),
+            ..Default::default()
+        };
+        let resolved = resolve_custom_theme(&low, ColorDepth::Truecolor).expect("valid hex");
+        let warnings = theme_contrast_warnings(&resolved);
+        assert!(
+            warnings.iter().any(|w| w.contains("text on bg")),
+            "expected text contrast warning: {warnings:?}"
+        );
+
+        let tokyo = resolve_theme(&ThemeId::TokyoNight, ColorDepth::Truecolor);
+        assert!(
+            theme_contrast_warnings(&tokyo).is_empty(),
+            "built-in Tokyo Night should have zero contrast warnings"
+        );
     }
 }

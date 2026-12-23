@@ -1,14 +1,20 @@
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use compact_str::CompactString;
 use rig_core::LockStatus;
+use rustix::fs::OFlags;
 use rustix::process::{Flock, FlockOffsetType, FlockType, fcntl_getlk};
 
 /// Checks `/var/lib/pacman/db.lck` (or custom path) without ever modifying or unlinking it.
-/// Identifies holders via open `/proc/<pid>/fd/*` links matching `lock_path` (when readable)
-/// or exact `/proc/<pid>/comm == "pacman"`, avoiding substring matches on cmdline (`F-23`).
+///
+/// Identifies confirmed holders via open `/proc/<pid>/fd/*` links matching `lock_path`
+/// (`possibly_stale: false`). If no readable fd matches, falls back conservatively to a
+/// `comm == "pacman"` process whose `/proc/<pid>/fd` was unreadable (`possibly_stale: true`),
+/// never blaming a read-only `pacman` whose readable `/proc/<pid>/fd` proved it does not hold
+/// the lock (`F-23`).
 #[must_use]
 pub fn check_pacman_lock(lock_path: &Path) -> LockStatus {
     match fs::symlink_metadata(lock_path) {
@@ -23,11 +29,11 @@ pub fn check_pacman_lock(lock_path: &Path) -> LockStatus {
     }
 
     match find_pacman_lock_holder(lock_path) {
-        Some((pid, comm)) => LockStatus::Locked {
+        Some((pid, comm, possibly_stale)) => LockStatus::Locked {
             path: CompactString::from(lock_path.to_string_lossy()),
             holder_pid: Some(pid),
             holder_cmd: if comm.is_empty() { None } else { Some(comm) },
-            possibly_stale: false,
+            possibly_stale,
         },
         None => LockStatus::Locked {
             path: CompactString::from(lock_path.to_string_lossy()),
@@ -41,11 +47,16 @@ pub fn check_pacman_lock(lock_path: &Path) -> LockStatus {
 /// Checks POSIX `fcntl(F_GETLK)` write-lock status read-only (for APT/dpkg/DNF5/RPM lockfiles,
 /// which normally exist on disk even when unlocked — `RT-27b`).
 ///
-/// Surfaces `EACCES`/`EPERM` and unexpected I/O errors as [`LockStatus::Unknown`] rather than
-/// silently reporting [`LockStatus::Unlocked`].
+/// Opens with `O_NOFOLLOW | O_NONBLOCK` and rejects non-regular files (e.g. rogue FIFOs) so lock
+/// detection never blocks. Surfaces `EACCES`/`EPERM`, symlinks, non-regular files, and unexpected
+/// I/O errors as [`LockStatus::Unknown`] rather than silently reporting [`LockStatus::Unlocked`].
 #[must_use]
 pub fn check_fcntl_lock(lock_path: &Path) -> LockStatus {
-    let file = match File::open(lock_path) {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(lock_path)
+    {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return LockStatus::Unlocked,
         Err(err) => {
@@ -55,6 +66,22 @@ pub fn check_fcntl_lock(lock_path: &Path) -> LockStatus {
             };
         }
     };
+
+    match file.metadata() {
+        Ok(meta) if !meta.is_file() => {
+            return LockStatus::Unknown {
+                path: CompactString::from(lock_path.to_string_lossy()),
+                reason: CompactString::from("lock path is not a regular file"),
+            };
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return LockStatus::Unknown {
+                path: CompactString::from(lock_path.to_string_lossy()),
+                reason: CompactString::from(err.to_string()),
+            };
+        }
+    }
 
     let query = Flock {
         start: 0,
@@ -128,31 +155,51 @@ fn read_proc_comm(pid: u32) -> Option<CompactString> {
     }
 }
 
-fn proc_has_open_path(pid: u32, lock_path: &Path, canonical_target: Option<&Path>) -> bool {
-    let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
+enum FdCheck {
+    HoldsLock,
+    DoesNotHold,
+    Unreadable,
+}
+
+fn proc_has_open_path(pid: u32, lock_path: &Path, canonical_target: Option<&Path>) -> FdCheck {
+    let fds = match fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(fds) => fds,
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => return FdCheck::Unreadable,
+        Err(_) => return FdCheck::DoesNotHold,
     };
+    let mut saw_unreadable = false;
     for fd in fds.flatten() {
-        let Ok(target) = fs::read_link(fd.path()) else {
-            continue;
+        let target = match fs::read_link(fd.path()) {
+            Ok(target) => target,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                saw_unreadable = true;
+                continue;
+            }
+            Err(_) => continue,
         };
         if target == lock_path {
-            return true;
+            return FdCheck::HoldsLock;
         }
         if let Some(canon) = canonical_target
             && target == canon
         {
-            return true;
+            return FdCheck::HoldsLock;
         }
     }
-    false
+    if saw_unreadable {
+        FdCheck::Unreadable
+    } else {
+        FdCheck::DoesNotHold
+    }
 }
 
-fn find_pacman_lock_holder(lock_path: &Path) -> Option<(u32, CompactString)> {
+/// Returns `(pid, comm, possibly_stale)`.
+/// Confirmed open-fd matches always win over unreadable-fd `comm == "pacman"` fallbacks.
+fn find_pacman_lock_holder(lock_path: &Path) -> Option<(u32, CompactString, bool)> {
     let self_pid = std::process::id();
     let canonical_target = fs::canonicalize(lock_path).ok();
     let entries = fs::read_dir("/proc").ok()?;
-    let mut comm_match: Option<(u32, CompactString)> = None;
+    let mut unreadable_pacman: Option<(u32, CompactString)> = None;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -165,23 +212,25 @@ fn find_pacman_lock_holder(lock_path: &Path) -> Option<(u32, CompactString)> {
             continue;
         }
         let comm = read_proc_comm(pid).unwrap_or_default();
-        if proc_has_open_path(pid, lock_path, canonical_target.as_deref()) {
-            return Some((pid, comm));
-        }
-        if comm_match.is_none() && comm == "pacman" {
-            comm_match = Some((pid, comm));
+        match proc_has_open_path(pid, lock_path, canonical_target.as_deref()) {
+            FdCheck::HoldsLock => return Some((pid, comm, false)),
+            FdCheck::Unreadable if unreadable_pacman.is_none() && comm == "pacman" => {
+                unreadable_pacman = Some((pid, comm));
+            }
+            FdCheck::DoesNotHold | FdCheck::Unreadable => {}
         }
     }
-    comm_match
+    unreadable_pacman.map(|(pid, comm)| (pid, comm, true))
 }
 
 #[cfg(test)]
 mod tests {
     use std::env;
-    use std::fs::{OpenOptions, Permissions};
+    use std::fs::Permissions;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     use rustix::fs::{FlockOperation, fcntl_lock};
     use rustix::process::getuid;
@@ -355,5 +404,35 @@ mod tests {
             }
             other => panic!("expected Locked with holder pid, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fcntl_lock_does_not_block_on_fifo_and_rejects_symlink() {
+        let dir = TempDir::new().unwrap();
+        let fifo = dir.path().join("rogue.lock");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+
+        let t0 = Instant::now();
+        let fifo_status = check_fcntl_lock(&fifo);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "check_fcntl_lock blocked on FIFO for {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            matches!(fifo_status, LockStatus::Unknown { .. }),
+            "expected Unknown for FIFO lockfile, got {fifo_status:?}"
+        );
+
+        let real = dir.path().join("real.lock");
+        fs::write(&real, b"").unwrap();
+        let link = dir.path().join("link.lock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_status = check_fcntl_lock(&link);
+        assert!(
+            matches!(link_status, LockStatus::Unknown { .. }),
+            "expected Unknown for symlink lockfile, got {link_status:?}"
+        );
     }
 }

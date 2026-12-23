@@ -1,7 +1,158 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rig_core::{ColorMode, IconMode};
+
+/// Lightweight host capability summary used to tailor CLI `--help` text to the current distro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostCliProfile {
+    pub is_arch: bool,
+    pub is_debian: bool,
+    pub is_fedora: bool,
+    pub has_flatpak: bool,
+}
+
+impl HostCliProfile {
+    #[must_use]
+    pub fn show_all_flag(self) -> bool {
+        self.is_arch || self.has_flatpak
+    }
+
+    fn all_sources_phrase(self) -> &'static str {
+        match (self.is_arch, self.has_flatpak) {
+            (true, true) => "official repos, AUR, and Flatpak",
+            (true, false) => "official repos and AUR",
+            (false, true) => "official repos and Flatpak",
+            (false, false) => "official repos",
+        }
+    }
+
+    fn backend_choices(self) -> &'static str {
+        match (
+            self.is_arch,
+            self.is_debian,
+            self.is_fedora,
+            self.has_flatpak,
+        ) {
+            (true, _, _, true) => "pacman, aur, flatpak",
+            (true, _, _, false) => "pacman, aur",
+            (false, true, _, true) => "apt, flatpak",
+            (false, true, _, false) => "apt",
+            (false, false, true, true) => "dnf, flatpak",
+            (false, false, true, false) => "dnf",
+            (false, false, false, true) => "flatpak",
+            (false, false, false, false) => "detected system package manager",
+        }
+    }
+
+    fn pkg_examples(self) -> &'static str {
+        match (self.is_arch, self.has_flatpak) {
+            (true, true) => "Packages (`name`, `repo/name`, `aur/name`, or Flatpak app ID)",
+            (true, false) => "Packages (`name`, `repo/name`, or `aur/name`)",
+            (false, true) => "Packages (`name`, `repo/name`, or Flatpak app ID)",
+            (false, false) => "Packages (`name` or `repo/name`)",
+        }
+    }
+
+    fn info_examples(self) -> &'static str {
+        match (self.is_arch, self.has_flatpak) {
+            (true, true) => "Package name, `repo/name`, `aur/name`, or Flatpak app ID",
+            (true, false) => "Package name, `repo/name`, or `aur/name`",
+            (false, true) => "Package name, `repo/name`, or Flatpak app ID",
+            (false, false) => "Package name or `repo/name`",
+        }
+    }
+}
+
+/// Builds the clap `Command` with help text tailored to the current distro (hiding AUR on
+/// non-Arch hosts, hiding Flatpak wording when absent, and hiding internal `exec`).
+#[must_use]
+pub fn build_cli_command(profile: HostCliProfile) -> clap::Command {
+    let sources = profile.all_sources_phrase();
+    let backend_help = format!(
+        "Limit execution to one backend ({})",
+        profile.backend_choices()
+    );
+    let all_root_help = format!("Open TUI across {sources} (live search)");
+    let all_search_help = format!("Search {sources} together");
+    let all_list_help = match (profile.is_arch, profile.has_flatpak) {
+        (true, true) => "Include official repos, installed AUR packages, and installed Flatpaks",
+        (true, false) => "Include official repos and installed AUR packages",
+        (false, true) => "Include official repos and installed Flatpaks",
+        (false, false) => "Include all available sources",
+    };
+    let all_info_help = format!("Look up in {sources} together");
+    let all_install_help = format!("Query {sources} together and pick the match");
+    let all_remove_help = format!("Match across {sources}");
+    let all_update_help = format!("Upgrade {sources}");
+    let search_about = if profile.show_all_flag() {
+        if profile.is_arch {
+            format!("Search packages (add --aur for AUR, or --all for {sources})")
+        } else {
+            format!("Search packages (add --all for {sources})")
+        }
+    } else {
+        "Search packages".to_owned()
+    };
+    let info_about = format!("Show details for a package ({})", profile.info_examples());
+    let install_arg_help = format!("{} to install", profile.pkg_examples());
+    let info_arg_help = profile.info_examples().to_owned();
+    let hide_aur = !profile.is_arch;
+    let hide_all = !profile.show_all_flag();
+
+    let mut cmd = Cli::command()
+        .mut_arg("aur", |a| a.hide(hide_aur))
+        .mut_arg("official", |a| a.hide(hide_aur))
+        .mut_arg("aur_helper", |a| a.hide(hide_aur))
+        .mut_arg("all", |a| a.hide(hide_all).help(all_root_help))
+        .mut_arg("backend", |a| a.help(backend_help));
+
+    cmd = cmd.mut_subcommand("search", |sc| {
+        sc.about(search_about)
+            .mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("all", |a| a.hide(hide_all).help(all_search_help))
+    });
+    cmd = cmd.mut_subcommand("list", |sc| {
+        sc.mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("all", |a| a.hide(hide_all).help(all_list_help))
+    });
+    cmd = cmd.mut_subcommand("info", |sc| {
+        sc.about(info_about)
+            .mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("all", |a| a.hide(hide_all).help(all_info_help))
+            .mut_arg("package", |a| a.help(info_arg_help))
+    });
+    cmd = cmd.mut_subcommand("install", |sc| {
+        sc.mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("all", |a| a.hide(hide_all).help(all_install_help))
+            .mut_arg("packages", |a| a.help(install_arg_help))
+    });
+    cmd = cmd.mut_subcommand("remove", |sc| {
+        sc.mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("all", |a| a.hide(hide_all).help(all_remove_help))
+    });
+    cmd = cmd.mut_subcommand("update", |sc| {
+        sc.mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("all", |a| a.hide(hide_all).help(all_update_help))
+    });
+    let config_about = if profile.is_arch {
+        "Inspect, initialize, check, or edit config.toml (and choose AUR helper)"
+    } else {
+        "Inspect, initialize, check, or edit config.toml"
+    };
+    cmd = cmd.mut_subcommand("config", |sc| {
+        sc.about(config_about)
+            .mut_subcommand("aur-helper", |sub| sub.hide(hide_aur))
+    });
+    cmd
+}
+
+/// Parses CLI arguments using distro-aware help text.
+pub fn parse_cli(profile: HostCliProfile) -> Cli {
+    let cmd = build_cli_command(profile);
+    let matches = cmd.get_matches();
+    Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliColor {
@@ -39,28 +190,67 @@ impl From<CliIcons> for IconMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CompletionShell {
+    Zsh,
+    Bash,
+    Fish,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ConfigCommand {
+    /// Print the active config.toml path
+    Path,
+    /// Write a documented default config.toml
+    Init {
+        /// Overwrite existing config.toml
+        #[arg(long)]
+        force: bool,
+    },
+    /// Validate config.toml and report unknown or invalid keys
+    Check,
+    /// Open config.toml in $VISUAL / $EDITOR
+    Edit,
+    /// Show or choose which AUR helper to use (`auto`, `paru`, `yay`, `none`)
+    #[command(name = "aur-helper")]
+    AurHelper {
+        /// Helper preference to save (omit to show current status)
+        mode: Option<String>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Run an arbitrary command inside the unified PTY + VT exec screen
+    /// Run a command inside rig's terminal screen (internal debugging command)
+    #[command(hide = true)]
     Exec {
-        /// Forward keyboard input directly to the PTY from start
+        /// Forward keyboard input directly to the command from start
         #[arg(long)]
         interactive: bool,
         /// Command and arguments to execute
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
-    /// Search available and installed packages using nucleo + inline filter DSL
+    /// Search packages (add --aur for AUR, or --all for repo + AUR + Flatpak)
     Search {
-        /// Search AUR on demand (unprivileged, scrubbed env; never preloads 130k entries)
-        #[arg(long)]
+        /// Search AUR packages via paru/yay
+        #[arg(long, conflicts_with = "all")]
         aur: bool,
-        /// Free text and/or filter tokens (repo:, is:, size:)
+        /// Search official repos, AUR, and Flatpak together
+        #[arg(long, conflicts_with = "aur")]
+        all: bool,
+        /// Search text and optional filters (repo:, is:, size:)
         #[arg(required = true)]
         query: Vec<String>,
     },
-    /// List packages from cache/backend with optional status filters
+    /// List packages with optional filters
     List {
+        /// Show installed AUR/foreign packages
+        #[arg(long, conflicts_with = "all")]
+        aur: bool,
+        /// Include official repos, installed AUR packages, and installed Flatpaks
+        #[arg(long, conflicts_with = "aur")]
+        all: bool,
         /// Only installed packages
         #[arg(long)]
         installed: bool,
@@ -77,63 +267,154 @@ pub enum Commands {
         #[arg(long)]
         foreign: bool,
     },
-    /// Show detailed metadata for a package (`pkg`, `repo/pkg`, or `aur/pkg`)
+    /// Show details for a package (`pkg`, `repo/pkg`, `aur/pkg`, or Flatpak ID)
     Info {
-        /// Package name or `repo/name`
+        /// Look up the package in AUR
+        #[arg(long, conflicts_with = "all")]
+        aur: bool,
+        /// Search official repos, AUR, and Flatpak together
+        #[arg(long, conflicts_with = "aur")]
+        all: bool,
+        /// Package name, `repo/name`, `aur/name`, or Flatpak app ID
         package: String,
     },
-    /// Plan and install packages via dry-run preview + unified PTY engine
+    /// Install packages (shows a plan before making changes)
     Install {
-        /// Preview dry-run plan without modifying the system
+        /// Install from AUR (no `aur/` prefix required)
+        #[arg(long, conflicts_with = "all")]
+        aur: bool,
+        /// Query official repos, AUR, and Flatpak together and pick the match
+        #[arg(long, conflicts_with = "aur")]
+        all: bool,
+        /// Show the plan without changing the system
         #[arg(long)]
         dry_run: bool,
-        /// Skip non-protected confirmation prompt
+        /// Skip confirmation prompt (except for protected packages)
         #[arg(long)]
         yes: bool,
-        /// Packages (`name`, `repo/name`, or `aur/name`) to install
+        /// Packages (`name`, `repo/name`, `aur/name`, or Flatpak app ID) to install
         #[arg(required = true)]
         packages: Vec<String>,
     },
-    /// Plan and remove installed packages (protected targets require exact CONFIRM)
+    /// Remove installed packages (protected packages require typing CONFIRM)
     Remove {
-        /// Preview dry-run plan without modifying the system
+        /// Remove installed AUR/foreign packages
+        #[arg(long, conflicts_with = "all")]
+        aur: bool,
+        /// Match across official repos, AUR, and Flatpak
+        #[arg(long, conflicts_with = "aur")]
+        all: bool,
+        /// Show the plan without changing the system
         #[arg(long)]
         dry_run: bool,
-        /// Skip non-protected confirmation prompt
+        /// Skip confirmation prompt (except for protected packages)
         #[arg(long)]
         yes: bool,
         /// Packages to remove
         #[arg(required = true)]
         packages: Vec<String>,
     },
-    /// Run a full system upgrade (dry-run plan shown first; never partial -Sy)
+    /// Upgrade installed packages (shows a plan first)
     Update {
-        /// Preview dry-run plan without modifying the system
+        /// Upgrade AUR packages only (`paru`/`yay -Sua`)
+        #[arg(long, conflicts_with = "all")]
+        aur: bool,
+        /// Upgrade official repos, AUR, and Flatpak
+        #[arg(long, conflicts_with = "aur")]
+        all: bool,
+        /// Show the plan without changing the system
         #[arg(long)]
         dry_run: bool,
-        /// Skip non-protected confirmation prompt
+        /// Skip confirmation prompt (except for protected packages)
         #[arg(long)]
         yes: bool,
     },
-    /// Fast cache-only completion candidates (< 50 ms, zero subprocess/network calls)
+    /// Print shell completion script (`zsh`, `bash`, or `fish`)
+    Completions {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+    /// Diagnose backends, locks, privilege tools, cache, and terminal settings
+    Doctor {
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, initialize, check, or edit config.toml (and choose AUR helper on Arch)
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+    /// Clean package cache and/or orphan dependencies (shows sizes first)
+    Clean {
+        /// Clean package cache only
+        #[arg(long, conflicts_with = "orphans")]
+        cache: bool,
+        /// Remove orphan dependencies only
+        #[arg(long, conflicts_with = "cache")]
+        orphans: bool,
+        /// Preview without removing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List files installed by a package
+    Files {
+        /// Installed package name
+        package: String,
+    },
+    /// Show which installed package owns a file path
+    Owns {
+        /// File path to query
+        path: String,
+    },
+    /// Export installed package names (one per line)
+    Export {
+        /// Only explicitly installed packages
+        #[arg(long)]
+        explicit: bool,
+    },
+    /// Show recent transactions recorded by rig
+    History {
+        /// Maximum entries to display
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fast cache-only completion candidates (zero subprocess/network calls)
     #[command(name = "__complete", hide = true)]
     Complete {
-        /// Completion context (`install`, `remove`, `info`, `update`)
-        scope: String,
-        /// Optional prefix typed so far
-        #[arg(default_value = "")]
-        prefix: String,
+        /// Completion context and optional flags/prefix
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
-/// rig v2 — cross-distro package manager TUI
+/// rig — fast cross-distro package manager TUI and CLI
 #[derive(Debug, Parser)]
 #[command(
     name = "rig",
     version,
-    about = "Fast, honest cross-distro package manager TUI"
+    about = "Cross-distro package manager TUI & CLI"
 )]
 pub struct Cli {
+    /// Open TUI focused on AUR packages (installed + live search)
+    #[arg(long, conflicts_with_all = ["all", "official"])]
+    pub aur: bool,
+
+    /// Open TUI across official repos, AUR, and Flatpak (live search)
+    #[arg(long, conflicts_with_all = ["aur", "official"])]
+    pub all: bool,
+
+    /// Open TUI with official repository packages only (skip AUR)
+    #[arg(long, conflicts_with_all = ["aur", "all"])]
+    pub official: bool,
+
     /// Color output mode
     #[arg(long, value_enum)]
     pub color: Option<CliColor>,
@@ -146,7 +427,7 @@ pub struct Cli {
     #[arg(long)]
     pub theme: Option<String>,
 
-    /// Scope execution strictly to one backend (`pacman`, `aur`, `apt`, `dnf`)
+    /// Limit execution to one backend (`pacman`, `aur`, `apt`, `dnf`, `flatpak`)
     #[arg(long, alias = "source")]
     pub backend: Option<String>,
 
@@ -154,13 +435,21 @@ pub struct Cli {
     #[arg(long)]
     pub reduced_motion: bool,
 
+    /// Override AUR helper choice for this run (`auto`, `paru`, `yay`, or `none`)
+    #[arg(long)]
+    pub aur_helper: Option<String>,
+
     /// Path to config.toml
     #[arg(long)]
     pub config: Option<PathBuf>,
 
-    /// Print detected/registered backend status and exit
+    /// Print detected backend status and exit
     #[arg(long)]
     pub backends: bool,
+
+    /// Emit structured JSON output where supported (e.g. with --backends)
+    #[arg(long)]
+    pub json: bool,
 
     /// Internal askpass socket client invoked by SUDO_ASKPASS
     #[arg(long, hide = true)]
@@ -168,4 +457,79 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_help(profile: HostCliProfile, sub: Option<&str>) -> String {
+        let mut cmd = build_cli_command(profile);
+        if let Some(name) = sub {
+            let sc = cmd.find_subcommand_mut(name).expect("subcommand");
+            sc.render_help().to_string()
+        } else {
+            cmd.render_help().to_string()
+        }
+    }
+
+    #[test]
+    fn help_hides_aur_on_debian_and_fedora_and_hides_exec_everywhere() {
+        let debian = HostCliProfile {
+            is_arch: false,
+            is_debian: true,
+            is_fedora: false,
+            has_flatpak: false,
+        };
+        for sub in [
+            None,
+            Some("search"),
+            Some("list"),
+            Some("info"),
+            Some("install"),
+            Some("remove"),
+            Some("update"),
+        ] {
+            let h = render_help(debian, sub);
+            assert!(
+                !h.to_ascii_lowercase().contains("aur"),
+                "Debian help for {sub:?} leaked AUR:\n{h}"
+            );
+            assert!(
+                !h.contains("--official"),
+                "Debian help for {sub:?} leaked --official:\n{h}"
+            );
+            assert!(
+                !h.to_ascii_lowercase().contains("flatpak"),
+                "Debian help without flatpak leaked Flatpak:\n{h}"
+            );
+            assert!(!h.contains("  exec "), "Root help leaked exec:\n{h}");
+        }
+
+        let fedora_fp = HostCliProfile {
+            is_arch: false,
+            is_debian: false,
+            is_fedora: true,
+            has_flatpak: true,
+        };
+        let fed_install = render_help(fedora_fp, Some("install"));
+        assert!(!fed_install.to_ascii_lowercase().contains("aur"));
+        assert!(fed_install.contains("Flatpak"));
+        assert!(fed_install.contains("--all"));
+
+        let arch_fp = HostCliProfile {
+            is_arch: true,
+            is_debian: false,
+            is_fedora: false,
+            has_flatpak: true,
+        };
+        let arch_root = render_help(arch_fp, None);
+        assert!(arch_root.contains("--aur"));
+        assert!(arch_root.contains("--official"));
+        assert!(arch_root.contains("--all"));
+        assert!(!arch_root.contains("  exec "));
+        let arch_install = render_help(arch_fp, Some("install"));
+        assert!(arch_install.contains("--aur"));
+        assert!(arch_install.contains("Flatpak"));
+    }
 }

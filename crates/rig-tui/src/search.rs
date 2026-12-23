@@ -126,6 +126,7 @@ pub fn matches_chip_filter(chip: &ChipFilter, pkg: &Package) -> bool {
         ChipFilter::Foreign => pkg.foreign,
         ChipFilter::Repo(repo) => pkg.key.repo.eq_ignore_ascii_case(repo),
         ChipFilter::Aur => pkg.key.backend == BackendId::Aur,
+        ChipFilter::Flatpak => pkg.key.backend == BackendId::Flatpak,
     }
 }
 
@@ -181,17 +182,20 @@ pub fn filter_indices_with_chip(
             .cmp(pb.key.name.as_bytes().iter().map(u8::to_ascii_lowercase))
             .then_with(|| pa.key.name.cmp(&pb.key.name))
             .then_with(|| pa.key.repo.cmp(&pb.key.repo))
+            .then_with(|| pa.key.cmp(&pb.key))
     });
     indices
 }
 
-/// Parallel incremental fuzzy search engine backed by `nucleo` + `nucleo-matcher`.
+/// Parallel incremental fuzzy search engine backed by `nucleo`.
 pub struct NucleoSearchEngine {
     nucleo: Nucleo<u32>,
     matcher: Matcher,
     utf32_scratch: Vec<char>,
     last_free_text: String,
     catalog_len: usize,
+    tab_bits_remove: Vec<u64>,
+    tab_bits_updates: Vec<u64>,
     search_config: SearchConfig,
     config_dirty: bool,
 }
@@ -213,6 +217,8 @@ impl NucleoSearchEngine {
             utf32_scratch: Vec::with_capacity(128),
             last_free_text: String::new(),
             catalog_len: 0,
+            tab_bits_remove: Vec::new(),
+            tab_bits_updates: Vec::new(),
             search_config,
             config_dirty: false,
         }
@@ -252,9 +258,21 @@ impl NucleoSearchEngine {
     ) -> SearchOutcome {
         let snap = self.nucleo.snapshot();
         let matched_len = snap.matched_item_count();
+        let tab_bits = match tab {
+            Tab::Install => None,
+            Tab::Remove => Some(self.tab_bits_remove.as_slice()),
+            Tab::Updates => Some(self.tab_bits_updates.as_slice()),
+        };
         let mut indices = Vec::with_capacity((matched_len as usize).min(catalog.packages.len()));
         for item in snap.matched_items(0..matched_len) {
             let idx = *item.data as usize;
+            if let Some(bits) = tab_bits {
+                let word = idx / 64;
+                let mask = 1u64 << (idx % 64);
+                if bits.get(word).is_none_or(|w| (w & mask) == 0) {
+                    continue;
+                }
+            }
             if let Some(pkg) = catalog.packages.get(idx)
                 && matches_chip_filter(chip, pkg)
                 && matches_tab_and_filters(tab, ast, pkg)
@@ -272,14 +290,33 @@ impl SearchEngine for NucleoSearchEngine {
         self.catalog_len = catalog.packages.len();
         self.last_free_text.clear();
         self.config_dirty = true;
+        let words = catalog.packages.len().div_ceil(64);
+        self.tab_bits_remove.clear();
+        self.tab_bits_remove.resize(words, 0);
+        self.tab_bits_updates.clear();
+        self.tab_bits_updates.resize(words, 0);
+        // Reuse one scratch buffer across all 100k+ packages instead of `format!()` per row (`P-08`).
+        let mut scratch = String::with_capacity(256);
         let injector = self.nucleo.injector();
         for (idx, pkg) in catalog.packages.iter().enumerate() {
+            let word = idx / 64;
+            let mask = 1u64 << (idx % 64);
+            if pkg.installed {
+                self.tab_bits_remove[word] |= mask;
+            }
+            if pkg.has_update {
+                self.tab_bits_updates[word] |= mask;
+            }
             let idx_u32 = idx as u32;
             injector.push(idx_u32, |_, cols| {
                 if pkg.desc.is_empty() {
                     cols[0] = pkg.key.name.as_str().into();
                 } else {
-                    cols[0] = format!("{} {}", pkg.key.name, pkg.desc).into();
+                    scratch.clear();
+                    scratch.push_str(pkg.key.name.as_str());
+                    scratch.push(' ');
+                    scratch.push_str(pkg.desc.as_str());
+                    cols[0] = scratch.as_str().into();
                 }
             });
         }

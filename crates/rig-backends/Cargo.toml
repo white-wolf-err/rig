@@ -11,9 +11,12 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 compact_str.workspace = true
+crc32fast.workspace = true
 rig-core.workspace = true
 rig-exec.workspace = true
 rkyv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

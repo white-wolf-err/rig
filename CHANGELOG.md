@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to `rig` are documented in this file.
+
+## Unreleased (0.1.0)
+
+### Architecture & Structure
+- Re-engineered `rig` into a 5-crate Rust workspace (`edition = "2024"`, MSRV `1.88`): `rig-core`, `rig-exec`, `rig-backends`, `rig-tui`, and `rig`.
+- Enforced `#![forbid(unsafe_code)]` across workspace crates and strict zero-I/O boundary inside `rig-tui`.
+- Relicense workspace under `GPL-3.0-or-later` (`LICENSE`) and remove obsolete planning docs, verification dumps, scratch files, dev skill folders, and unused fixture `.timing` files.
+- Split the four largest source files into focused Rust 2024 submodules: `view/{chrome,list,detail,modals,tests}.rs`, `update/{actions,modals,tests}.rs`, `catalog_service/{complete,statusfd,tx,tests}.rs`, and `runtime/{catalog_loads,exec,tests}.rs`.
+- Pruned unused Cargo feature flags and redundant direct dependencies (323 -> 252 locked crates).
+
+### Backends & Execution
+- Unified PTY + VT engine (`avt` + `pty-process`) with zero-backpressure `watch` snapshots, `EIO`/EOF draining, dynamic `TIOCSWINSZ` sizing, `LC_ALL=C` + explicit `--color never`, `DEC ?2026` synchronized updates, and `panic = "abort"` terminal restore hook.
+- Privilege isolation: Unix-socket `SUDO_ASKPASS` (`SecretString`, `SO_PEERCRED`), `doas` PTY fallback, `sudo-rs` compatibility, and scrubbed askpass env vars for AUR helpers and remote metadata loaders.
+- Distro backends verified across a 7-distro rootless `podman` matrix:
+  - **Arch (`pacman`)**: `expac`/`-Si`/`-Sl`, `-Q*`, `checkupdates`/`-Qu`, `pacman-conf`, `/proc` lock checks, partial-upgrade prevention (`no -Sy <pkg>`).
+  - **AUR (`paru`/`yay`)**: lazy `-Qm`/`-Qe`, on-demand `-Ssa`, `-Sia` with `-Qi` fallback, mixed native-before-AUR ordering, helper picker (`A` / `--aur-helper`), and lazy full `aur-catalog.rkyv` loader with HTTP `ETag`/`304`, real byte progress, and offline/mid-download stale-cache fallback.
+  - **Debian/Ubuntu (`apt`)**: `dpkg-query`/`apt-cache`/`apt-mark`/`apt-get -s`, `APT::Status-Fd=3` private FIFO, live `pmconffile:` capture, phased-update / reboot-required helpers, `fcntl(F_GETLK)` locks, verified with `sudo-rs`.
+  - **Fedora/Rocky (`dnf5`/`dnf4`)**: `dnf5 check-upgrade --json`, `--assumeno` solver plans, honest indeterminate progress, `fcntl(F_GETLK)` locks; both `dnf5` and `dnf4` verified.
+  - **Alpine (`apk-tools 3.x`)**: `ApkBackend` with simulate/list/info/upgradable parsers.
+  - **openSUSE (`zypper`)**: `ZypperBackend` with `--xmlout` dry-run byte totals and exit codes `100`–`106`.
+  - **Flatpak**: system and user scopes preserved separately, lazy `flatpak-catalog.rkyv` loader (`--cached` fast path + live refresh + offline fallback).
+
+### TUI, CLI & Operations
+- Built-in truecolor semantic themes (`terminal` default, `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `rose-pine`, `kanagawa-wave`) plus custom TOML theme overrides with WCAG contrast warnings, `NO_COLOR`/monochrome support, and reduced-motion mode.
+- Horizontal `Filter [h/l]` chips including lazy `AUR` and `Flatpak` tabs (deduping overlapping backend repo chips), two-column tiled `Selected Packages` panel (up to 12 visible items), distinct Install/Remove/Upgrade markers, `c` deselect-all, `y`/`Y` `OSC 52` copy, `OSC 9;4` terminal progress, bracketed paste protection, `R` config reload, and missing-source install/ignore prompts.
+- CLI subcommands: `search`, `list`, `info`, `install`, `remove`, `update`, `clean`, `files`, `owns`, `export`, `history` (UTC timestamps), `doctor` (including `aur-catalog.rkyv` and `flatpak-catalog.rkyv` health), `config`, `completions` (`zsh`, `bash`, `fish`), and cache-only `__complete` reading full `aur-catalog.rkyv` and `flatpak-catalog.rkyv` caches without network calls or 200-item truncation.
+- Pretty TTY-colored CLI transaction plans (showing `(dry-run)` only with `--dry-run`) and default-`Y` confirmation prompts while keeping exact `CONFIRM` required for protected package removal.
+- `history.jsonl` + `active_run.json` crash recovery markers and rotating `rig.log` (`0600`, `O_NOFOLLOW`, 5 MiB cap).
+
+### Security & Verification
+- SIMD `crc32fast` + `rkyv::access` (`bytecheck`) atomic cache validation (`RIGCAT02`), `find_in_path` (`EXEC_OK`), `cargo deny check`, `cargo audit`, CI honesty/purity gate, compiled-binary `e2e_tui` PTY test, and static `x86_64-unknown-linux-musl` binary verification.
+- Still unverified / deferred: live AUR build/install PTY capture, live Flatpak install mutation, `snapd` backend, `PKGBUILD` diff/review UI, and `aarch64` CI build job.

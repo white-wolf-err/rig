@@ -22,6 +22,11 @@ impl KeyModifiers {
         ctrl: false,
         alt: false,
     };
+    pub const ALT: Self = Self {
+        shift: false,
+        ctrl: false,
+        alt: true,
+    };
 }
 
 /// Backend-agnostic key codes.
@@ -33,6 +38,7 @@ pub enum KeyCode {
     Tab,
     BackTab,
     Backspace,
+    Insert,
     Delete,
     Up,
     Down,

@@ -3,10 +3,12 @@ use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
+use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{
     self, Event as CrosstermEvent, KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyEventKind,
     KeyModifiers as CtKeyModifiers, MouseButton as CtMouseButton, MouseEvent as CtMouseEvent,
@@ -18,21 +20,23 @@ use futures_core::Stream;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use rig_backends::{
-    AptBackend, Backend, CommandSpec, ExecOpts, ProgressExtractor, QueryContext,
-    derive_applied_changes,
+    AptBackend, AurBackend, AurHelperAvailability, Backend, CommandSpec, ExecOpts,
+    ProgressExtractor, QueryContext, derive_applied_changes, load_aur_catalog_cached,
+    load_flatpak_catalog_cached,
 };
 use rig_core::{
-    AppliedChange, AskpassMode, BackendId, ByteSize, Catalog, Config, KeyCode, KeyEvent,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind, PkgKey, PkgScope, ProgressState,
-    QueryAst, Tab, TermSnapshot, TxPlan, TxRequest, parse_query,
+    AppliedChange, AskpassMode, AurHelperMode, BackendId, Catalog, Config, KeyCode, KeyEvent,
+    KeyModifiers, MissingSourceKind, MouseButton, MouseEvent, MouseEventKind, Package, PkgKey,
+    PkgScope, ProgressState, QueryAst, Tab, TermSnapshot, TxPlan, TxRequest, parse_query,
 };
 use rig_exec::{
     AskpassSocketGuard, EscalatorKind, PtyCommandSpec, PtyController, PtyHandle, detect_escalator,
-    has_cached_credentials,
+    find_in_path, has_cached_credentials,
 };
 use rig_tui::{
-    AppState, ChipFilter, Effect, Msg, NucleoSearchEngine, SearchEngine, SearchOutcome,
-    exec_term_inner_size, update, view,
+    AppState, AurCatalogState, ChipFilter, Effect, FlatpakCatalogState, ModalState, Msg,
+    NucleoSearchEngine, SearchEngine, SearchOutcome, SourceStatus, exec_term_inner_size, update,
+    view,
 };
 use secrecy::SecretString;
 use tokio::signal::unix::{SignalKind, signal};
@@ -41,16 +45,45 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog_service::{
     HostBackends, LockDecision, StatusFdSession, evaluate_lock, observe_snapshot_progress,
-    protected_targets_for_plan, spawn_apt_statusfd_session, sync_and_cache_catalog,
-    try_load_warm_catalog, wrap_command_with_privilege,
+    protected_targets_for_plan, resolve_canonical_update_keys, spawn_apt_statusfd_session,
+    sync_and_cache_catalog, try_load_warm_catalog, wrap_command_with_privilege,
 };
-use crate::config_io::save_theme_preference;
+use crate::config_io::{
+    load_config, save_aur_helper_preference, save_ignore_missing_source, save_theme_preference,
+};
+use crate::multi_source::{is_pkg_in_pacman_repo, validate_aur_helper_git_prereqs};
 
 const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
 const EXEC_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const DETAIL_DEBOUNCE: Duration = Duration::from_millis(80);
+const REMOTE_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const SEARCH_TIMEOUT_MS: u64 = 12;
+
+mod catalog_loads;
+mod exec;
+#[cfg(test)]
+mod tests;
+
+use catalog_loads::{
+    handle_aur_load_event, handle_flatpak_load_event, merge_aur_catalog, merge_flatpak_catalog,
+    spawn_aur_catalog_load, spawn_flatpak_catalog_load, spawn_inspect, spawn_refresh,
+    spawn_remote_search, spawn_startup_load,
+};
+#[cfg(test)]
+use exec::build_steps_for_plan;
+use exec::{launch_pending_step, launch_plan_execution, spawn_plan, spawn_raw_pty};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuiSourceMode {
+    /// Interactive TUI default: official catalog first, plus lazy AUR on Arch.
+    #[default]
+    Default,
+    /// Strictly official repository packages only (`--official` or non-Arch hosts).
+    Official,
+    Aur,
+    All,
+}
 
 pub struct InitialExec {
     pub spec: PtyCommandSpec,
@@ -75,11 +108,11 @@ struct ActiveExec {
     extractor: Option<Box<dyn ProgressExtractor>>,
     progress_state: ProgressState,
     step_plan: Option<TxPlan>,
+    tx_meta: Option<(String, Vec<String>)>,
     remaining_steps: VecDeque<PendingStep>,
     accumulated_applied: Vec<AppliedChange>,
     accumulated_tail: Vec<String>,
-    total_download_size: Option<ByteSize>,
-    total_net_size_delta: Option<i64>,
+    askpass_guard: Option<AskpassSocketGuard>,
     had_failure: bool,
     had_interrupt: bool,
 }
@@ -124,16 +157,59 @@ pub struct RuntimeContext {
     pub cfg: Config,
     pub config_file: Option<PathBuf>,
     pub cache_file: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
     pub distro_id: String,
     pub initial_exec: Option<InitialExec>,
+    pub tui_mode: TuiSourceMode,
+}
+
+enum AurLoadEvent {
+    Loaded {
+        generation: u64,
+        packages: Arc<Vec<Package>>,
+        from_stale_cache: bool,
+        offline_reason: Option<String>,
+    },
+    Failed {
+        generation: u64,
+        reason: String,
+    },
+}
+
+enum FlatpakLoadEvent {
+    Loaded {
+        generation: u64,
+        packages: Arc<Vec<Package>>,
+        from_stale_cache: bool,
+        offline_reason: Option<String>,
+    },
+    Failed {
+        generation: u64,
+        reason: String,
+    },
 }
 
 struct LoopServices {
     backends: HostBackends,
     primary: Option<Arc<dyn Backend>>,
+    tui_mode: TuiSourceMode,
+    base_catalog: Option<Arc<Catalog>>,
+    aur_full_packages: Option<Arc<Vec<Package>>>,
+    aur_catalog_cancel: Option<CancellationToken>,
+    aur_catalog_loading: bool,
+    latest_aur_gen: Arc<AtomicU64>,
+    aur_done_tx: mpsc::UnboundedSender<AurLoadEvent>,
+    aur_done_rx: mpsc::UnboundedReceiver<AurLoadEvent>,
+    flatpak_full_packages: Option<Arc<Vec<Package>>>,
+    flatpak_catalog_cancel: Option<CancellationToken>,
+    flatpak_catalog_loading: bool,
+    latest_flatpak_gen: Arc<AtomicU64>,
+    flatpak_done_tx: mpsc::UnboundedSender<FlatpakLoadEvent>,
+    flatpak_done_rx: mpsc::UnboundedReceiver<FlatpakLoadEvent>,
     cfg: Config,
     config_file: Option<PathBuf>,
     cache_file: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     distro_id: String,
     msg_tx: mpsc::Sender<Msg>,
     search: NucleoSearchEngine,
@@ -144,9 +220,13 @@ struct LoopServices {
     last_search_ast: QueryAst,
     last_indexed_catalog_id: Option<u64>,
     last_highlight_center: Option<usize>,
-    next_sync_gen: u64,
-    next_plan_gen: u64,
-    next_inspect_gen: u64,
+    latest_sync_gen: Arc<AtomicU64>,
+    latest_plan_gen: Arc<AtomicU64>,
+    latest_inspect_gen: Arc<AtomicU64>,
+    latest_remote_search_gen: Arc<AtomicU64>,
+    remote_search_debounce: Option<(String, Instant)>,
+    remote_search_cancel: Option<CancellationToken>,
+    last_remote_query: Option<String>,
     detail_debounce: Option<(PkgKey, Instant)>,
     inspect_cancel: Option<CancellationToken>,
     plan_cancel: Option<CancellationToken>,
@@ -160,6 +240,25 @@ impl LoopServices {
             self.search.set_catalog(catalog);
             self.last_indexed_catalog_id = Some(catalog_id);
             self.last_highlight_center = None;
+        }
+    }
+
+    fn clear_remote_search_overlay(&mut self, state: &mut AppState) {
+        self.remote_search_debounce = None;
+        if let Some(prev) = self.remote_search_cancel.take() {
+            prev.cancel();
+        }
+        self.latest_remote_search_gen.fetch_add(1, Ordering::AcqRel);
+        if self.last_remote_query.take().is_some()
+            && let Some(base) = self.base_catalog.clone()
+        {
+            let follow_up = update(state, Msg::CatalogLoaded(Box::new(base)));
+            self.sync_search_catalog(state.catalog_id, &state.catalog);
+            for eff in follow_up {
+                if let Effect::InspectPackage(key) = eff {
+                    self.detail_debounce = Some((key, Instant::now() + DETAIL_DEBOUNCE));
+                }
+            }
         }
     }
 
@@ -230,12 +329,15 @@ pub async fn run_event_loop(
     let backend = CrosstermBackend::new(BufWriter::new(stdout));
     let mut terminal = Terminal::new(backend)?;
     terminal.hide_cursor()?;
+    let mut last_osc94: Option<Osc94State> = None;
 
     if let Ok((cols, rows)) = crossterm::terminal::size() {
         let _ = update(state, Msg::Resize(cols, rows));
     }
 
     let (search_notify_tx, search_notify_rx) = mpsc::unbounded_channel();
+    let (aur_done_tx, aur_done_rx) = mpsc::unbounded_channel();
+    let (flatpak_done_tx, flatpak_done_rx) = mpsc::unbounded_channel();
     let search = NucleoSearchEngine::with_config(
         Arc::new(move || {
             let _ = search_notify_tx.send(());
@@ -247,9 +349,24 @@ pub async fn run_event_loop(
     let mut services = LoopServices {
         backends: ctx.backends,
         primary,
+        tui_mode: ctx.tui_mode,
+        base_catalog: None,
+        aur_full_packages: None,
+        aur_catalog_cancel: None,
+        aur_catalog_loading: false,
+        latest_aur_gen: Arc::new(AtomicU64::new(0)),
+        aur_done_tx,
+        aur_done_rx,
+        flatpak_full_packages: None,
+        flatpak_catalog_cancel: None,
+        flatpak_catalog_loading: false,
+        latest_flatpak_gen: Arc::new(AtomicU64::new(0)),
+        flatpak_done_tx,
+        flatpak_done_rx,
         cfg: ctx.cfg,
         config_file: ctx.config_file,
         cache_file: ctx.cache_file,
+        state_dir: ctx.state_dir,
         distro_id: ctx.distro_id,
         msg_tx: msg_tx.clone(),
         search,
@@ -260,9 +377,13 @@ pub async fn run_event_loop(
         last_search_ast: QueryAst::default(),
         last_indexed_catalog_id: None,
         last_highlight_center: None,
-        next_sync_gen: 0,
-        next_plan_gen: 0,
-        next_inspect_gen: 0,
+        latest_sync_gen: Arc::new(AtomicU64::new(0)),
+        latest_plan_gen: Arc::new(AtomicU64::new(0)),
+        latest_inspect_gen: Arc::new(AtomicU64::new(0)),
+        latest_remote_search_gen: Arc::new(AtomicU64::new(0)),
+        remote_search_debounce: None,
+        remote_search_cancel: None,
+        last_remote_query: None,
         detail_debounce: None,
         inspect_cancel: None,
         plan_cancel: None,
@@ -283,9 +404,8 @@ pub async fn run_event_loop(
             None,
             None,
             None,
+            None,
             VecDeque::new(),
-            None,
-            None,
             None,
         );
     } else {
@@ -318,7 +438,14 @@ pub async fn run_event_loop(
         };
         let async_busy = !state.reduced_motion
             && !exec_running
-            && (state.catalog_loading || state.search_running || state.detail_loading.is_some());
+            && (state.catalog_loading
+                || state.search_running
+                || state.detail_loading.is_some()
+                || matches!(state.aur_catalog_state, AurCatalogState::Loading { .. })
+                || matches!(
+                    state.flatpak_catalog_state,
+                    FlatpakCatalogState::Loading { .. }
+                ));
         let spinner_sleep = if async_busy {
             Some(tokio::time::sleep(SPINNER_TICK_INTERVAL))
         } else {
@@ -326,6 +453,10 @@ pub async fn run_event_loop(
         };
         let detail_sleep = services
             .detail_debounce
+            .as_ref()
+            .map(|(_, deadline)| tokio::time::sleep(deadline.saturating_duration_since(now)));
+        let remote_search_sleep = services
+            .remote_search_debounce
             .as_ref()
             .map(|(_, deadline)| tokio::time::sleep(deadline.saturating_duration_since(now)));
 
@@ -420,6 +551,12 @@ pub async fn run_event_loop(
                     services.emit_search_outcome(state, gen_id, &ast, outcome);
                 }
             }
+            Some(ev) = services.aur_done_rx.recv() => {
+                handle_aur_load_event(state, ev, &mut services);
+            }
+            Some(ev) = services.flatpak_done_rx.recv() => {
+                handle_flatpak_load_event(state, ev, &mut services);
+            }
             Some(msg) = msg_rx.recv() => {
                 handle_incoming_msg(state, msg, &mut services);
                 while !state.should_quit {
@@ -436,6 +573,15 @@ pub async fn run_event_loop(
             }, if services.detail_debounce.is_some() => {
                 if let Some((key, _)) = services.detail_debounce.take() {
                     spawn_inspect(&mut services, key);
+                }
+            }
+            _ = async {
+                if let Some(sleep) = remote_search_sleep {
+                    sleep.await;
+                }
+            }, if services.remote_search_debounce.is_some() => {
+                if let Some((q, _)) = services.remote_search_debounce.take() {
+                    spawn_remote_search(&mut services, q);
                 }
             }
             _ = async {
@@ -480,10 +626,102 @@ pub async fn run_event_loop(
             draw_synchronized(&mut terminal, state)?;
             state.dirty = false;
             gate.mark_drawn(now);
+            emit_osc94_progress(&mut terminal, state, &mut last_osc94);
         }
     }
 
+    if let Some(cancel) = services.aur_catalog_cancel.take() {
+        cancel.cancel();
+    }
+    if let Some(cancel) = services.flatpak_catalog_cancel.take() {
+        cancel.cancel();
+    }
+    if last_osc94.is_some() {
+        let _ = terminal.backend_mut().write_all(b"\x1b]9;4;0\x1b\\");
+        let _ = terminal.backend_mut().flush();
+    }
+
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Osc94State {
+    Determinate(u8),
+    Indeterminate,
+    Failed,
+}
+
+/// Builds an honest snapshot of optional source availability for header/menu display.
+#[must_use]
+pub fn build_source_status(backends: &HostBackends, cfg: &Config, is_arch: bool) -> SourceStatus {
+    let avail = if is_arch {
+        AurHelperAvailability::probe()
+    } else {
+        AurHelperAvailability::default()
+    };
+    SourceStatus {
+        populated: true,
+        is_arch,
+        has_paru: avail.has_paru,
+        has_yay: avail.has_yay,
+        aur_mode: cfg.general.aur_helper,
+        active_aur_helper: backends
+            .aur
+            .as_ref()
+            .map(|a| CompactString::new(a.helper_kind().as_str())),
+        has_flatpak: backends.flatpak.is_some(),
+        ignore_missing_aur_helper: cfg.general.ignore_missing_aur_helper,
+        ignore_missing_flatpak: cfg.general.ignore_missing_flatpak,
+    }
+}
+
+fn compute_osc94_state(state: &AppState) -> Option<Osc94State> {
+    if state.theme.monochrome || !state.terminal_progress {
+        return None;
+    }
+    let ModalState::Exec(exec) = state.modal.as_ref()? else {
+        return None;
+    };
+    if exec.running {
+        for phase in &exec.progress.phases {
+            if let rig_core::PhaseStatus::Active(rig_core::ProgressSignal::Determinate {
+                done,
+                total,
+                ..
+            }) = &phase.status
+                && *total > 0
+            {
+                let pct = ((*done).min(*total) as f64 / *total as f64 * 100.0).round() as u8;
+                return Some(Osc94State::Determinate(pct.min(100)));
+            }
+        }
+        return Some(Osc94State::Indeterminate);
+    }
+    if exec.completion.as_ref().is_some_and(|c| !c.success) {
+        return Some(Osc94State::Failed);
+    }
+    None
+}
+
+fn emit_osc94_progress<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    state: &AppState,
+    last: &mut Option<Osc94State>,
+) {
+    let next = compute_osc94_state(state);
+    if next == *last {
+        return;
+    }
+    let seq = match next {
+        None => "\x1b]9;4;0\x1b\\".to_owned(),
+        Some(Osc94State::Determinate(pct)) => format!("\x1b]9;4;1;{pct}\x1b\\"),
+        Some(Osc94State::Indeterminate) => "\x1b]9;4;3\x1b\\".to_owned(),
+        Some(Osc94State::Failed) => "\x1b]9;4;2\x1b\\".to_owned(),
+    };
+    if terminal.backend_mut().write_all(seq.as_bytes()).is_ok() {
+        let _ = terminal.backend_mut().flush();
+    }
+    *last = next;
 }
 
 async fn cancel_active_exec_bounded(services: &LoopServices) {
@@ -512,6 +750,11 @@ fn handle_incoming_msg(state: &mut AppState, msg: Msg, services: &mut LoopServic
                 if let Some(sess) = exec.statusfd_session.take() {
                     sess.finish();
                 }
+                if let Some(rx) = exec.statusfd_rx.take() {
+                    let final_prog = rx.borrow().clone();
+                    exec.progress_state = final_prog.clone();
+                    process_msg(state, Msg::ExecProgress(final_prog), services);
+                }
                 let code = exit_code.unwrap_or(1);
                 if let Some(step_plan) = &exec.step_plan {
                     let step_applied = derive_applied_changes(step_plan, code);
@@ -531,19 +774,40 @@ fn handle_incoming_msg(state: &mut AppState, msg: Msg, services: &mut LoopServic
                     return;
                 }
 
+                drop(exec.askpass_guard.take());
+                let final_success = !exec.had_failure && !exec.had_interrupt;
+                if let Some((action, packages)) = exec.tx_meta {
+                    crate::ops::clear_active_run_marker(services.state_dir.as_deref());
+                    crate::ops::record_tx_history(
+                        services.state_dir.as_deref(),
+                        &crate::ops::HistoryEntry {
+                            timestamp_secs: crate::ops::now_unix_secs(),
+                            action: action.clone(),
+                            packages: packages.clone(),
+                            exit_code,
+                            success: final_success,
+                        },
+                    );
+                    tracing::info!(
+                        action = %action,
+                        packages = ?packages,
+                        exit_code = ?exit_code,
+                        interrupted = exec.had_interrupt,
+                        success = final_success,
+                        "finished TUI transaction"
+                    );
+                }
                 let final_tail = if exec.accumulated_tail.len() > 40 {
                     exec.accumulated_tail[exec.accumulated_tail.len() - 40..].to_vec()
                 } else {
                     exec.accumulated_tail
                 };
-                let _ = exec.total_download_size;
-                let _ = exec.total_net_size_delta;
                 process_msg(
                     state,
                     Msg::ExecFinished {
                         exit_code,
                         interrupted: exec.had_interrupt,
-                        success: !exec.had_failure && !exec.had_interrupt,
+                        success: final_success,
                         tail_lines: final_tail,
                         applied: exec.accumulated_applied,
                     },
@@ -564,786 +828,44 @@ fn handle_incoming_msg(state: &mut AppState, msg: Msg, services: &mut LoopServic
             }
         }
         other => {
+            let is_base_catalog = matches!(&other, Msg::CatalogLoadedGen { .. });
             let is_catalog = matches!(&other, Msg::CatalogLoaded(_) | Msg::CatalogLoadedGen { .. });
+            if let Msg::CatalogLoadedGen {
+                generation,
+                catalog,
+            } = other
+            {
+                let mut effective = if let Some(aur_pkgs) = &services.aur_full_packages {
+                    Arc::new(merge_aur_catalog(&catalog, aur_pkgs))
+                } else {
+                    *catalog
+                };
+                if let Some(fp_pkgs) = &services.flatpak_full_packages {
+                    effective = Arc::new(merge_flatpak_catalog(&effective, fp_pkgs));
+                }
+                process_msg(
+                    state,
+                    Msg::CatalogLoadedGen {
+                        generation,
+                        catalog: Box::new(effective),
+                    },
+                    services,
+                );
+                if is_base_catalog {
+                    services.base_catalog = Some(Arc::clone(&state.catalog));
+                }
+                if is_catalog {
+                    services.sync_search_catalog(state.catalog_id, &state.catalog);
+                }
+                return;
+            }
             process_msg(state, other, services);
+            if is_base_catalog {
+                services.base_catalog = Some(Arc::clone(&state.catalog));
+            }
             if is_catalog {
                 services.sync_search_catalog(state.catalog_id, &state.catalog);
             }
-        }
-    }
-}
-
-fn spawn_startup_load(services: &mut LoopServices) {
-    let Some(primary) = services.primary.clone() else {
-        let _ = services
-            .msg_tx
-            .try_send(Msg::BackendsUpdated("no backend detected".to_owned()));
-        return;
-    };
-    let cancel = CancellationToken::new();
-    services.sync_cancel = Some(cancel.clone());
-    services.next_sync_gen = services.next_sync_gen.saturating_add(1);
-    let sync_gen = services.next_sync_gen;
-    let stamps = services.backends.primary_source_stamps();
-    let arch = services.backends.arch.clone();
-    let aur_label = services
-        .backends
-        .aur
-        .as_ref()
-        .map(|a| a.helper_kind().as_str().to_owned());
-    let cache_file = services.cache_file.clone();
-    let distro = services.distro_id.clone();
-    let tx = services.msg_tx.clone();
-
-    tokio::spawn(async move {
-        let det = primary.detect(&cancel).await;
-        if det.available {
-            let ver = det.version.unwrap_or_else(|| "available".to_owned());
-            let name = match primary.id() {
-                BackendId::Arch => "pacman",
-                BackendId::Apt => "apt",
-                BackendId::Dnf => "dnf",
-                _ => "backend",
-            };
-            let label = match aur_label {
-                Some(aur) => format!("{name} ({ver}) · aur ({aur})"),
-                None => format!("{name} ({ver})"),
-            };
-            let _ = tx.send(Msg::BackendsUpdated(label)).await;
-        } else {
-            let _ = tx
-                .send(Msg::BackendsUpdated(format!(
-                    "{} unavailable",
-                    primary.id()
-                )))
-                .await;
-            return;
-        }
-
-        let _ = tx.send(Msg::SyncStarted(sync_gen)).await;
-        if let Some(warm) = try_load_warm_catalog(&stamps, cache_file.as_deref()) {
-            let _ = tx
-                .send(Msg::CatalogLoadedGen {
-                    generation: sync_gen,
-                    catalog: Box::new(Arc::new(warm)),
-                })
-                .await;
-            if let Some(arch) = arch {
-                spawn_remote_updates_refresh(arch, tx, cancel);
-            }
-            return;
-        }
-
-        match sync_and_cache_catalog(
-            primary.as_ref(),
-            stamps,
-            cache_file.as_deref(),
-            &distro,
-            &cancel,
-        )
-        .await
-        {
-            Ok(catalog) => {
-                let _ = tx
-                    .send(Msg::CatalogLoadedGen {
-                        generation: sync_gen,
-                        catalog: Box::new(Arc::new(catalog)),
-                    })
-                    .await;
-                if let Some(arch) = arch {
-                    spawn_remote_updates_refresh(arch, tx, cancel);
-                }
-            }
-            Err(err) => {
-                let _ = tx
-                    .send(Msg::StatusNotice(format!("Backend sync failed: {err}")))
-                    .await;
-            }
-        }
-    });
-}
-
-fn spawn_remote_updates_refresh(
-    arch: Arc<rig_backends::ArchBackend>,
-    tx: mpsc::Sender<Msg>,
-    cancel: CancellationToken,
-) {
-    tokio::spawn(async move {
-        let ctx = QueryContext::new();
-        if let Ok(updates) = arch.query_remote_updates(&ctx, &cancel).await {
-            let map: BTreeMap<PkgKey, String> = updates
-                .into_iter()
-                .map(|(name, ver)| {
-                    (
-                        PkgKey::new(BackendId::Arch, "sync", PkgScope::System, name.as_str()),
-                        ver.to_string(),
-                    )
-                })
-                .collect();
-            let _ = tx.send(Msg::UpdatesRefreshed(map)).await;
-        }
-    });
-}
-
-fn spawn_refresh(services: &mut LoopServices) {
-    let Some(primary) = services.primary.clone() else {
-        return;
-    };
-    if let Some(prev) = services.sync_cancel.take() {
-        prev.cancel();
-    }
-    let cancel = CancellationToken::new();
-    services.sync_cancel = Some(cancel.clone());
-    services.next_sync_gen = services.next_sync_gen.saturating_add(1);
-    let sync_gen = services.next_sync_gen;
-    let stamps = services.backends.primary_source_stamps();
-    let arch = services.backends.arch.clone();
-    let cache_file = services.cache_file.clone();
-    let distro = services.distro_id.clone();
-    let tx = services.msg_tx.clone();
-
-    tokio::spawn(async move {
-        let _ = tx.send(Msg::SyncStarted(sync_gen)).await;
-        match sync_and_cache_catalog(
-            primary.as_ref(),
-            stamps,
-            cache_file.as_deref(),
-            &distro,
-            &cancel,
-        )
-        .await
-        {
-            Ok(catalog) => {
-                let _ = tx
-                    .send(Msg::CatalogLoadedGen {
-                        generation: sync_gen,
-                        catalog: Box::new(Arc::new(catalog)),
-                    })
-                    .await;
-                if let Some(arch) = arch {
-                    spawn_remote_updates_refresh(arch, tx, cancel);
-                }
-            }
-            Err(err) => {
-                let _ = tx
-                    .send(Msg::StatusNotice(format!("Refresh failed: {err}")))
-                    .await;
-            }
-        }
-    });
-}
-
-fn spawn_inspect(services: &mut LoopServices, key: PkgKey) {
-    if let Some(prev) = services.inspect_cancel.take() {
-        prev.cancel();
-    }
-    let cancel = CancellationToken::new();
-    services.inspect_cancel = Some(cancel.clone());
-    services.next_inspect_gen = services.next_inspect_gen.saturating_add(1);
-    let _req_gen = services.next_inspect_gen;
-    let tx = services.msg_tx.clone();
-
-    let target: Option<Arc<dyn Backend>> = if key.backend == BackendId::Aur {
-        services
-            .backends
-            .aur
-            .clone()
-            .map(|a| a as Arc<dyn Backend>)
-            .or_else(|| services.primary.clone())
-    } else {
-        services.primary.clone()
-    };
-    let Some(backend) = target else {
-        return;
-    };
-
-    tokio::spawn(async move {
-        if let Ok(detail) = backend.inspect(&key, &cancel).await
-            && !cancel.is_cancelled()
-        {
-            let _ = tx
-                .send(Msg::DetailLoaded {
-                    key,
-                    detail: Box::new(detail),
-                })
-                .await;
-        }
-    });
-}
-
-fn spawn_plan(services: &mut LoopServices, req: TxRequest, catalog: Arc<Catalog>) {
-    let Some(primary) = services.primary.clone() else {
-        let _ = services
-            .msg_tx
-            .try_send(Msg::TxPlanFailed("No backend available".to_owned()));
-        return;
-    };
-    match evaluate_lock(&primary.check_locks()) {
-        LockDecision::Clear => {}
-        LockDecision::Warn(msg) => {
-            let _ = services.msg_tx.try_send(Msg::StatusNotice(msg));
-        }
-        LockDecision::Block(lock_msg) => {
-            let _ = services.msg_tx.try_send(Msg::TxPlanFailed(lock_msg));
-            return;
-        }
-    }
-
-    if let Some(prev) = services.plan_cancel.take() {
-        prev.cancel();
-    }
-    let cancel = CancellationToken::new();
-    services.plan_cancel = Some(cancel.clone());
-    services.next_plan_gen = services.next_plan_gen.saturating_add(1);
-    let _plan_gen = services.next_plan_gen;
-
-    let arch = services.backends.arch.clone();
-    let has_aur = req.install.iter().any(|k| k.backend == BackendId::Aur);
-    let tx = services.msg_tx.clone();
-
-    tokio::spawn(async move {
-        let remote_updates = if req.upgrade {
-            if let Some(arch) = &arch {
-                let ctx = QueryContext::new();
-                arch.query_remote_updates(&ctx, &cancel).await.ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let result = if has_aur && primary.id() == BackendId::Arch {
-            let native_req = TxRequest {
-                install: req
-                    .install
-                    .iter()
-                    .filter(|k| k.backend != BackendId::Aur)
-                    .cloned()
-                    .collect(),
-                remove: req.remove.clone(),
-                upgrade: req.upgrade,
-            };
-            let mut p = if !native_req.install.is_empty()
-                || !native_req.remove.is_empty()
-                || native_req.upgrade
-            {
-                match primary.plan_tx(&native_req, &cancel).await {
-                    Ok(p) => p,
-                    Err(err) => {
-                        if !cancel.is_cancelled() {
-                            let _ = tx.send(Msg::TxPlanFailed(err.to_string())).await;
-                        }
-                        return;
-                    }
-                }
-            } else {
-                TxPlan::default()
-            };
-            for aur_key in req.install.iter().filter(|k| k.backend == BackendId::Aur) {
-                p.explicit_targets.push(aur_key.clone());
-                p.to_install.push(aur_key.clone());
-            }
-            p.warnings.push(
-                "AUR targets run unprivileged after native packages with askpass env scrubbed."
-                    .to_owned(),
-            );
-            Ok(p)
-        } else {
-            primary.plan_tx(&req, &cancel).await
-        };
-
-        if cancel.is_cancelled() {
-            return;
-        }
-
-        match result {
-            Ok(mut plan) => {
-                if let Some(updates) = remote_updates
-                    && plan.to_upgrade.is_empty()
-                {
-                    for name in updates.keys() {
-                        plan.to_upgrade.push(PkgKey::new(
-                            BackendId::Arch,
-                            "sync",
-                            PkgScope::System,
-                            name.as_str(),
-                        ));
-                    }
-                }
-                let protected_targets =
-                    protected_targets_for_plan(primary.as_ref(), &catalog, &plan);
-                let _ = tx
-                    .send(Msg::TxPlanReady {
-                        request: req,
-                        plan,
-                        protected_targets,
-                    })
-                    .await;
-            }
-            Err(err) => {
-                let _ = tx.send(Msg::TxPlanFailed(err.to_string())).await;
-            }
-        }
-    });
-}
-
-fn build_steps_for_plan(
-    backends: &HostBackends,
-    primary: &dyn Backend,
-    plan: &TxPlan,
-    pm_interactive: bool,
-    pty_interactive: bool,
-    no_color: bool,
-) -> Result<Vec<PendingStep>, String> {
-    let has_aur = plan
-        .to_install
-        .iter()
-        .chain(plan.to_upgrade.iter())
-        .any(|k| k.backend == BackendId::Aur);
-    let opts = ExecOpts {
-        interactive: pm_interactive,
-        no_color,
-    };
-
-    if has_aur && let (Some(arch), Some(aur)) = (&backends.arch, &backends.aur) {
-        let cmds = aur.build_mixed_commands(arch.as_ref(), plan, &opts);
-        let mut steps = Vec::with_capacity(cmds.len());
-        for cmd in cmds {
-            let slice = if !cmd.needs_root {
-                TxPlan {
-                    to_install: plan
-                        .to_install
-                        .iter()
-                        .filter(|k| k.backend == BackendId::Aur)
-                        .cloned()
-                        .collect(),
-                    ..TxPlan::default()
-                }
-            } else {
-                TxPlan {
-                    to_install: plan
-                        .to_install
-                        .iter()
-                        .filter(|k| k.backend != BackendId::Aur)
-                        .cloned()
-                        .collect(),
-                    to_upgrade: plan.to_upgrade.clone(),
-                    to_remove: plan.to_remove.clone(),
-                    ..TxPlan::default()
-                }
-            };
-            steps.push(PendingStep {
-                pm_interactive: !cmd.needs_root || pm_interactive,
-                pty_interactive: !cmd.needs_root || pty_interactive,
-                is_apt_fifo: false,
-                cmd,
-                plan_slice: slice,
-            });
-        }
-        return Ok(steps);
-    }
-
-    if has_aur && backends.aur.is_none() {
-        return Err("No AUR helper (paru/yay) found in $PATH".to_owned());
-    }
-
-    let is_apt = primary.id() == BackendId::Apt && backends.apt.is_some();
-    let mut steps = Vec::new();
-    if !plan.to_remove.is_empty() && (!plan.to_install.is_empty() || !plan.to_upgrade.is_empty()) {
-        let rm_plan = TxPlan {
-            to_remove: plan.to_remove.clone(),
-            ..TxPlan::default()
-        };
-        let add_plan = TxPlan {
-            to_install: plan.to_install.clone(),
-            to_upgrade: plan.to_upgrade.clone(),
-            ..TxPlan::default()
-        };
-        for c in primary.build_tx_commands(&rm_plan, &opts) {
-            steps.push(PendingStep {
-                cmd: c,
-                plan_slice: rm_plan.clone(),
-                pm_interactive,
-                pty_interactive,
-                is_apt_fifo: is_apt,
-            });
-        }
-        for c in primary.build_tx_commands(&add_plan, &opts) {
-            steps.push(PendingStep {
-                cmd: c,
-                plan_slice: add_plan.clone(),
-                pm_interactive,
-                pty_interactive,
-                is_apt_fifo: is_apt,
-            });
-        }
-    } else {
-        for c in primary.build_tx_commands(plan, &opts) {
-            steps.push(PendingStep {
-                cmd: c,
-                plan_slice: plan.clone(),
-                pm_interactive,
-                pty_interactive,
-                is_apt_fifo: is_apt,
-            });
-        }
-    }
-    Ok(steps)
-}
-
-fn launch_plan_execution(
-    state: &mut AppState,
-    services: &mut LoopServices,
-    plan: TxPlan,
-    interactive: bool,
-    password: Option<SecretString>,
-) {
-    let Some(primary) = services.primary.clone() else {
-        let _ = update(state, Msg::StatusNotice("No backend available".to_owned()));
-        return;
-    };
-    match evaluate_lock(&primary.check_locks()) {
-        LockDecision::Clear => {}
-        LockDecision::Warn(msg) => {
-            let _ = update(state, Msg::StatusNotice(msg));
-        }
-        LockDecision::Block(lock_msg) => {
-            let _ = update(state, Msg::StatusNotice(lock_msg));
-            return;
-        }
-    }
-
-    let escalator = match detect_escalator(services.cfg.general.privilege_escalator) {
-        Some(e) => e,
-        None => {
-            let _ = update(
-                state,
-                Msg::StatusNotice("Neither sudo nor doas found in $PATH".to_owned()),
-            );
-            return;
-        }
-    };
-
-    let mut askpass_guard = None;
-    let mut effective_interactive = interactive;
-    if escalator == EscalatorKind::Doas {
-        // `doas(1)` has no askpass / stdin password mode; always forward PTY input (`RT-19`).
-        effective_interactive = true;
-    } else if escalator == EscalatorKind::Sudo {
-        if let Some(secret) = password {
-            match std::env::current_exe()
-                .ok()
-                .and_then(|exe| AskpassSocketGuard::start(&exe, secret).ok())
-            {
-                Some(guard) => askpass_guard = Some(guard),
-                None => {
-                    let _ = update(
-                        state,
-                        Msg::StatusNotice("Failed to initialize sudo askpass socket".to_owned()),
-                    );
-                    return;
-                }
-            }
-        } else if !interactive {
-            if services.cfg.general.sudo_askpass_mode == AskpassMode::Pty {
-                effective_interactive = true;
-            } else if !has_cached_credentials(EscalatorKind::Sudo) {
-                let _ = update(
-                    state,
-                    Msg::RequestSudoPassword {
-                        plan,
-                        interactive,
-                        error: None,
-                    },
-                );
-                return;
-            }
-        }
-    }
-
-    let steps = match build_steps_for_plan(
-        &services.backends,
-        primary.as_ref(),
-        &plan,
-        interactive,
-        effective_interactive,
-        state.theme.monochrome,
-    ) {
-        Ok(s) if !s.is_empty() => s,
-        Ok(_) => {
-            let _ = update(state, Msg::StatusNotice("Nothing to execute.".to_owned()));
-            return;
-        }
-        Err(err) => {
-            let _ = update(state, Msg::StatusNotice(err));
-            return;
-        }
-    };
-
-    let mut queue = VecDeque::from(steps);
-    let first = queue.pop_front().expect("non-empty steps");
-    let (statusfd_session, eff_cmd) = prepare_apt_fifo_if_needed(
-        &first,
-        services.backends.apt.as_deref(),
-        state.theme.monochrome,
-    );
-    let statusfd_rx = statusfd_session.as_ref().map(|s| s.rx.clone());
-
-    let (tcols, trows) = exec_term_inner_size(state.viewport);
-    let (pty_spec, _) = match wrap_command_with_privilege(
-        &eff_cmd,
-        &services.cfg,
-        askpass_guard.as_ref(),
-        services.cfg.general.scrollback_rows,
-        state.theme.monochrome,
-        (tcols, trows),
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            let _ = update(state, Msg::StatusNotice(err));
-            return;
-        }
-    };
-
-    let label = format!("{} {}", first.cmd.program, first.cmd.args.join(" "));
-    let extractor = if statusfd_session.is_some() {
-        None
-    } else {
-        Some(primary.make_progress_extractor())
-    };
-    spawn_raw_pty(
-        state,
-        services,
-        pty_spec,
-        label,
-        first.pty_interactive,
-        extractor,
-        statusfd_session,
-        statusfd_rx,
-        Some(first.plan_slice),
-        queue,
-        askpass_guard,
-        plan.download_size,
-        plan.installed_size_delta,
-    );
-}
-
-fn prepare_apt_fifo_if_needed(
-    step: &PendingStep,
-    apt: Option<&AptBackend>,
-    no_color: bool,
-) -> (Option<StatusFdSession>, CommandSpec) {
-    if step.is_apt_fifo
-        && let Some(apt) = apt
-        && let Ok(sess) = spawn_apt_statusfd_session()
-    {
-        let spec = apt.build_status_fd_fifo_command(
-            &step.plan_slice,
-            &ExecOpts {
-                interactive: step.pm_interactive,
-                no_color,
-            },
-            &sess.fifo_path,
-        );
-        return (Some(sess), spec);
-    }
-    (None, step.cmd.clone())
-}
-
-fn launch_pending_step(
-    state: &mut AppState,
-    services: &mut LoopServices,
-    step: PendingStep,
-    prev: ActiveExec,
-) {
-    let (statusfd_session, eff_cmd) = prepare_apt_fifo_if_needed(
-        &step,
-        services.backends.apt.as_deref(),
-        state.theme.monochrome,
-    );
-    let statusfd_rx = statusfd_session.as_ref().map(|s| s.rx.clone());
-    let (tcols, trows) = exec_term_inner_size(state.viewport);
-    let (pty_spec, _) = match wrap_command_with_privilege(
-        &eff_cmd,
-        &services.cfg,
-        None,
-        services.cfg.general.scrollback_rows,
-        state.theme.monochrome,
-        (tcols, trows),
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            process_msg(
-                state,
-                Msg::ExecFinished {
-                    exit_code: None,
-                    interrupted: false,
-                    success: false,
-                    tail_lines: vec![err],
-                    applied: prev.accumulated_applied,
-                },
-                services,
-            );
-            return;
-        }
-    };
-
-    let extractor = if statusfd_session.is_some() {
-        None
-    } else if !step.cmd.needs_root {
-        services
-            .backends
-            .aur
-            .as_ref()
-            .map(|a| a.make_progress_extractor())
-    } else {
-        services
-            .primary
-            .as_ref()
-            .map(|b| b.make_progress_extractor())
-    };
-
-    match PtyHandle::spawn(pty_spec) {
-        Ok(handle) => {
-            let ctrl = handle.controller();
-            let term_rx = handle.subscribe_snapshots();
-            services.active_exec = Some(ActiveExec {
-                ctrl,
-                term_rx,
-                statusfd_rx,
-                statusfd_session,
-                started_at: prev.started_at,
-                extractor,
-                progress_state: prev.progress_state,
-                step_plan: Some(step.plan_slice),
-                remaining_steps: prev.remaining_steps,
-                accumulated_applied: prev.accumulated_applied,
-                accumulated_tail: prev.accumulated_tail,
-                total_download_size: prev.total_download_size,
-                total_net_size_delta: prev.total_net_size_delta,
-                had_failure: prev.had_failure,
-                had_interrupt: prev.had_interrupt,
-            });
-            let tx = services.msg_tx.clone();
-            tokio::task::spawn_blocking(move || match handle.wait() {
-                Ok(done) => {
-                    let _ = tx.blocking_send(Msg::ExecFinished {
-                        exit_code: done.exit_status.code(),
-                        interrupted: done.interrupted,
-                        success: done.exit_status.success() && !done.interrupted,
-                        tail_lines: done.tail_lines,
-                        applied: Vec::new(),
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.blocking_send(Msg::ExecFinished {
-                        exit_code: None,
-                        interrupted: false,
-                        success: false,
-                        tail_lines: vec![err.to_string()],
-                        applied: Vec::new(),
-                    });
-                }
-            });
-        }
-        Err(err) => {
-            process_msg(
-                state,
-                Msg::ExecFinished {
-                    exit_code: None,
-                    interrupted: false,
-                    success: false,
-                    tail_lines: vec![format!("Exec failed: {err}")],
-                    applied: prev.accumulated_applied,
-                },
-                services,
-            );
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_raw_pty(
-    state: &mut AppState,
-    services: &mut LoopServices,
-    spec: PtyCommandSpec,
-    label: String,
-    interactive: bool,
-    extractor: Option<Box<dyn ProgressExtractor>>,
-    statusfd_session: Option<StatusFdSession>,
-    statusfd_rx: Option<watch::Receiver<ProgressState>>,
-    step_plan: Option<TxPlan>,
-    remaining_steps: VecDeque<PendingStep>,
-    askpass_guard: Option<AskpassSocketGuard>,
-    total_download_size: Option<ByteSize>,
-    total_net_size_delta: Option<i64>,
-) {
-    match PtyHandle::spawn(spec) {
-        Ok(handle) => {
-            let ctrl = handle.controller();
-            let term_rx = handle.subscribe_snapshots();
-            let _ = update(
-                state,
-                Msg::ExecStarted {
-                    command_label: label,
-                    interactive,
-                },
-            );
-            let initial_snap = ctrl.latest_snapshot();
-            let _ = update(state, Msg::TermSnapshotReady(initial_snap));
-            let mut initial_progress = ProgressState::new(None);
-            initial_progress.phases[0].status =
-                rig_core::PhaseStatus::Active(rig_core::ProgressSignal::Indeterminate {
-                    label: CompactString::from("Running in PTY (indeterminate)"),
-                });
-            services.active_exec = Some(ActiveExec {
-                ctrl,
-                term_rx,
-                statusfd_rx,
-                statusfd_session,
-                started_at: Instant::now(),
-                extractor,
-                progress_state: initial_progress,
-                step_plan,
-                remaining_steps,
-                accumulated_applied: Vec::new(),
-                accumulated_tail: Vec::new(),
-                total_download_size,
-                total_net_size_delta,
-                had_failure: false,
-                had_interrupt: false,
-            });
-
-            let tx = services.msg_tx.clone();
-            tokio::task::spawn_blocking(move || {
-                let res = handle.wait();
-                drop(askpass_guard);
-                match res {
-                    Ok(done) => {
-                        let _ = tx.blocking_send(Msg::ExecFinished {
-                            exit_code: done.exit_status.code(),
-                            interrupted: done.interrupted,
-                            success: done.exit_status.success() && !done.interrupted,
-                            tail_lines: done.tail_lines,
-                            applied: Vec::new(),
-                        });
-                    }
-                    Err(err) => {
-                        let _ = tx.blocking_send(Msg::ExecFinished {
-                            exit_code: None,
-                            interrupted: false,
-                            success: false,
-                            tail_lines: vec![err.to_string()],
-                            applied: Vec::new(),
-                        });
-                    }
-                }
-            });
-        }
-        Err(err) => {
-            drop(askpass_guard);
-            let _ = update(state, Msg::StatusNotice(format!("Exec failed: {err}")));
         }
     }
 }
@@ -1356,12 +878,176 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                 state.should_quit = true;
             }
             Effect::SaveTheme(theme_id) => {
+                tracing::info!(theme = %theme_id.as_str(), "saved theme preference");
                 if let Some(path) = services.config_file.as_deref()
                     && let Err(err) = save_theme_preference(path, theme_id.as_str())
                 {
                     let _ = update(
                         state,
                         Msg::StatusNotice(format!("Save theme failed: {err}")),
+                    );
+                }
+            }
+            Effect::SetAurHelper(mode) => {
+                tracing::info!(aur_helper = %mode.as_str(), "updated AUR helper preference");
+                if let Some(path) = services.config_file.as_deref()
+                    && let Err(err) = save_aur_helper_preference(path, mode)
+                {
+                    let _ = update(
+                        state,
+                        Msg::StatusNotice(format!("Save AUR helper failed: {err}")),
+                    );
+                }
+                services.cfg.general.aur_helper = mode;
+                let is_arch = services.backends.arch.is_some();
+                services.backends.aur = if is_arch {
+                    AurBackend::probe_system(mode).map(Arc::new)
+                } else {
+                    None
+                };
+                let status = build_source_status(&services.backends, &services.cfg, is_arch);
+                let _ = update(state, Msg::SourceStatusUpdated(status));
+                if is_arch && mode != AurHelperMode::None && services.backends.aur.is_none() {
+                    let msg = format!(
+                        "{} is not installed. Pick another helper (A) or install it.",
+                        mode.as_str()
+                    );
+                    let _ = update(state, Msg::StatusNotice(msg));
+                }
+            }
+            Effect::IgnoreMissingSource(kind) => {
+                tracing::info!(source = ?kind, "ignored missing source prompt");
+                match kind {
+                    MissingSourceKind::AurHelper => {
+                        services.cfg.general.ignore_missing_aur_helper = true;
+                    }
+                    MissingSourceKind::Flatpak => {
+                        services.cfg.general.ignore_missing_flatpak = true;
+                    }
+                }
+                if let Some(path) = services.config_file.as_deref()
+                    && let Err(err) = save_ignore_missing_source(path, kind, true)
+                {
+                    let _ = update(
+                        state,
+                        Msg::StatusNotice(format!("Failed saving ignore setting: {err}")),
+                    );
+                }
+            }
+            Effect::InstallMissingSource { kind, aur_mode } => {
+                tracing::info!(source = ?kind, aur_mode = ?aur_mode, "starting missing source install");
+                match kind {
+                    MissingSourceKind::Flatpak => {
+                        if let Some(primary) = &services.primary {
+                            let repo = match primary.id() {
+                                BackendId::Apt => "apt",
+                                BackendId::Dnf => "dnf",
+                                _ => "",
+                            };
+                            let req = TxRequest {
+                                install: vec![PkgKey::new(
+                                    primary.id(),
+                                    repo,
+                                    PkgScope::System,
+                                    "flatpak",
+                                )],
+                                remove: Vec::new(),
+                                upgrade: false,
+                            };
+                            let catalog = Arc::clone(&state.catalog);
+                            spawn_plan(services, req, catalog);
+                        } else {
+                            let _ = update(
+                                state,
+                                Msg::StatusNotice(
+                                    "No native package manager available to install Flatpak."
+                                        .to_owned(),
+                                ),
+                            );
+                        }
+                    }
+                    MissingSourceKind::AurHelper => {
+                        let helper_name = match aur_mode {
+                            AurHelperMode::Yay => "yay",
+                            _ => "paru",
+                        };
+                        if is_pkg_in_pacman_repo(helper_name) {
+                            let req = TxRequest {
+                                install: vec![PkgKey::new(
+                                    BackendId::Arch,
+                                    "",
+                                    PkgScope::System,
+                                    helper_name,
+                                )],
+                                remove: Vec::new(),
+                                upgrade: false,
+                            };
+                            let catalog = Arc::clone(&state.catalog);
+                            spawn_plan(services, req, catalog);
+                        } else if let Err(msg) = validate_aur_helper_git_prereqs() {
+                            let _ = update(state, Msg::StatusNotice(msg));
+                        } else if let Some(sh) = find_in_path("sh") {
+                            let (tcols, trows) = exec_term_inner_size(state.viewport);
+                            let script = format!(
+                                "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; \
+                                 git clone https://aur.archlinux.org/{helper_name}.git \"$d/{helper_name}\"; \
+                                 cd \"$d/{helper_name}\"; makepkg -si"
+                            );
+                            let spec = PtyCommandSpec::new(sh.to_string_lossy().into_owned())
+                                .args(vec!["-c".to_owned(), script])
+                                .size(tcols, trows);
+                            let mut scrubbed = spec;
+                            scrubbed.scrub_askpass_env = true;
+                            spawn_raw_pty(
+                                state,
+                                services,
+                                scrubbed,
+                                format!("Install {helper_name} from AUR"),
+                                true,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some((
+                                    "install-aur-helper".to_owned(),
+                                    vec![helper_name.to_owned()],
+                                )),
+                                VecDeque::new(),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            Effect::ReloadConfig => {
+                let outcome = load_config(services.config_file.as_deref());
+                services.cfg = outcome.config;
+                let mut warnings = state.apply_config(&services.cfg);
+                if let Some(w) = outcome.warning {
+                    warnings.insert(0, w);
+                }
+                tracing::info!(warnings = warnings.len(), "reloaded config");
+                let is_arch = services.backends.arch.is_some();
+                services.backends.aur = if is_arch {
+                    AurBackend::probe_system(services.cfg.general.aur_helper).map(Arc::new)
+                } else {
+                    None
+                };
+                let status = build_source_status(&services.backends, &services.cfg, is_arch);
+                let _ = update(state, Msg::SourceStatusUpdated(status));
+                let notice = if warnings.is_empty() {
+                    "Config reloaded.".to_owned()
+                } else {
+                    format!("Config reloaded ({})", warnings.join(" | "))
+                };
+                let _ = update(state, Msg::StatusNotice(notice));
+            }
+            Effect::CopyToClipboard { label, text } => {
+                let mut out = io::stdout();
+                if let Err(err) = execute!(out, CopyToClipboard::to_clipboard_from(text)) {
+                    let _ = update(
+                        state,
+                        Msg::StatusNotice(format!("Clipboard copy failed for {label}: {err}")),
                     );
                 }
             }
@@ -1382,9 +1068,35 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                         .search
                         .query(&state.catalog, tab, &chip, &ast, SEARCH_TIMEOUT_MS);
                 services.emit_search_outcome(state, generation, &ast, outcome);
+                let aur_fully_loaded =
+                    matches!(state.aur_catalog_state, AurCatalogState::Ready { .. });
+                let flatpak_fully_loaded = matches!(
+                    state.flatpak_catalog_state,
+                    FlatpakCatalogState::Ready { .. }
+                );
+                if services.tui_mode != TuiSourceMode::Official
+                    && !(aur_fully_loaded && chip == ChipFilter::Aur)
+                    && !(flatpak_fully_loaded && chip == ChipFilter::Flatpak)
+                {
+                    let free = ast.free_text.join(" ");
+                    let trimmed = free.trim();
+                    if trimmed.len() >= 2 && services.last_remote_query.as_deref() != Some(trimmed)
+                    {
+                        services.remote_search_debounce =
+                            Some((trimmed.to_owned(), Instant::now() + REMOTE_SEARCH_DEBOUNCE));
+                    } else if trimmed.is_empty() {
+                        services.clear_remote_search_overlay(state);
+                    }
+                }
             }
             Effect::InspectPackage(key) => {
                 services.detail_debounce = Some((key, Instant::now() + DETAIL_DEBOUNCE));
+            }
+            Effect::LoadAurCatalog { force_refresh } => {
+                spawn_aur_catalog_load(services, force_refresh);
+            }
+            Effect::LoadFlatpakCatalog { force_refresh } => {
+                spawn_flatpak_catalog_load(services, force_refresh);
             }
             Effect::RefreshCatalog => {
                 spawn_refresh(services);
@@ -1405,8 +1117,10 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                 launch_plan_execution(state, services, plan, interactive, Some(secret));
             }
             Effect::TermWrite(bytes) => {
-                if let Some(exec) = &services.active_exec {
-                    let _ = exec.ctrl.write_input(&bytes);
+                if let Some(exec) = &services.active_exec
+                    && let Err(err) = exec.ctrl.write_input(&bytes)
+                {
+                    tracing::warn!(error = %err, "PTY write_input failed");
                 }
             }
             Effect::TermResize { cols, rows } => {
@@ -1428,6 +1142,16 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                 }
             }
         }
+    }
+    if services.tui_mode != TuiSourceMode::Official
+        && state
+            .parsed_query
+            .free_text
+            .iter()
+            .all(|s| s.trim().is_empty())
+        && (services.remote_search_debounce.is_some() || services.last_remote_query.is_some())
+    {
+        services.clear_remote_search_overlay(state);
     }
 }
 
@@ -1457,6 +1181,7 @@ fn map_crossterm_event(ev: CrosstermEvent) -> Option<Msg> {
     match ev {
         CrosstermEvent::Key(key) => map_key_event(key).map(Msg::Key),
         CrosstermEvent::Mouse(mouse) => map_mouse_event(mouse).map(Msg::Mouse),
+        CrosstermEvent::Paste(text) => Some(Msg::Paste(text)),
         CrosstermEvent::Resize(cols, rows) => Some(Msg::Resize(cols, rows)),
         _ => None,
     }
@@ -1473,6 +1198,7 @@ fn map_key_event(key: CtKeyEvent) -> Option<KeyEvent> {
         CtKeyCode::Tab => KeyCode::Tab,
         CtKeyCode::BackTab => KeyCode::BackTab,
         CtKeyCode::Backspace => KeyCode::Backspace,
+        CtKeyCode::Insert => KeyCode::Insert,
         CtKeyCode::Delete => KeyCode::Delete,
         CtKeyCode::Up => KeyCode::Up,
         CtKeyCode::Down => KeyCode::Down,
@@ -1507,82 +1233,4 @@ fn map_mouse_event(mouse: CtMouseEvent) -> Option<MouseEvent> {
         column: mouse.column,
         row: mouse.row,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pty_auth_does_not_drop_noninteractive_pm_flags() {
-        let apt = Arc::new(AptBackend::new(rig_backends::AptBackendConfig {
-            apt_get_bin: PathBuf::from("/usr/bin/apt-get"),
-            apt_cache_bin: PathBuf::from("/usr/bin/apt-cache"),
-            apt_mark_bin: None,
-            dpkg_query_bin: PathBuf::from("/usr/bin/dpkg-query"),
-            status_file: PathBuf::from("/var/lib/dpkg/status"),
-            lists_dir: PathBuf::from("/var/lib/apt/lists"),
-            extra_protected: Vec::new(),
-        }));
-        let backends = HostBackends {
-            arch: None,
-            aur: None,
-            apt: Some(Arc::clone(&apt)),
-            dnf: None,
-            aur_scoped: false,
-        };
-        let plan = TxPlan {
-            to_remove: vec![PkgKey::new(
-                BackendId::Apt,
-                "apt",
-                PkgScope::System,
-                "figlet",
-            )],
-            ..TxPlan::default()
-        };
-        let steps = build_steps_for_plan(&backends, apt.as_ref(), &plan, false, true, false)
-            .expect("steps");
-        assert_eq!(steps.len(), 1);
-        assert!(!steps[0].pm_interactive);
-        assert!(steps[0].pty_interactive);
-        assert!(
-            steps[0].cmd.args.iter().any(|a| a == "-y"),
-            "missing -y in {:?}",
-            steps[0].cmd.args
-        );
-    }
-
-    #[test]
-    fn rt13_frame_gate_caps_1000_chunks_over_100ms_to_60fps_with_trailing_flush() {
-        let mut gate = FrameGate::default();
-        let start = Instant::now();
-        let mut dirty = false;
-        let mut draws = 0_usize;
-
-        for step in 0..1_000 {
-            let now = start + Duration::from_micros(step * 100);
-            dirty = true;
-            if gate.should_draw_now(dirty, now) {
-                draws += 1;
-                dirty = false;
-                gate.mark_drawn(now);
-            }
-        }
-        if dirty {
-            let flush_at = start + Duration::from_millis(120);
-            if gate.should_draw_now(dirty, flush_at) {
-                draws += 1;
-                gate.mark_drawn(flush_at);
-            }
-        }
-
-        assert!(
-            draws <= 7,
-            "expected <= 7 draws in 100ms (60fps), got {draws}"
-        );
-        assert!(
-            draws >= 6,
-            "expected trailing flush + ~6 draws, got {draws}"
-        );
-    }
 }

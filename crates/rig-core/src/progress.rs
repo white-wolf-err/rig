@@ -81,6 +81,8 @@ pub enum PkgStep {
     Failed = 5,
 }
 
+const MAX_WARNINGS: usize = 20;
+
 /// Honest progress state where every value reflects observed events only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressState {
@@ -91,6 +93,7 @@ pub struct ProgressState {
     pub speed_history: VecDeque<u64>,
     pub elapsed: Duration,
     pub last_observation: Option<Duration>,
+    pub warnings: Vec<CompactString>,
 }
 
 impl ProgressState {
@@ -125,7 +128,21 @@ impl ProgressState {
             speed_history: VecDeque::with_capacity(60),
             elapsed: Duration::ZERO,
             last_observation: None,
+            warnings: Vec::new(),
         }
+    }
+
+    /// Records a diagnostic warning (e.g. APT `pmconffile:`/`pmerror:`), deduplicating
+    /// consecutive identical messages and retaining at most 20 recent entries.
+    pub fn push_warning(&mut self, msg: impl Into<CompactString>) {
+        let msg = msg.into();
+        if msg.is_empty() || self.warnings.last() == Some(&msg) {
+            return;
+        }
+        if self.warnings.len() >= MAX_WARNINGS {
+            self.warnings.remove(0);
+        }
+        self.warnings.push(msg);
     }
 
     /// Advances only wall-clock elapsed time; never fabricates percentages, speeds, or counts.
@@ -153,14 +170,22 @@ impl ProgressState {
         Some(self.finished_pkgs.min(total) as f64 / total as f64)
     }
 
-    /// Updates a phase signal monotonically without regressing terminal phases or determinate fractions.
+    /// Updates a phase signal monotonically without regressing terminal phases,
+    /// reactivating earlier phases after `Hooks` finishes, or regressing determinate
+    /// fractions/counts/byte totals. Rejected or no-op updates leave `last_observation` unchanged.
     pub fn update_phase_signal(
         &mut self,
         kind: PhaseKind,
         signal: ProgressSignal,
         observed_at: Duration,
     ) {
-        self.record_observation(observed_at);
+        let hooks_done = self
+            .phases
+            .iter()
+            .any(|p| p.kind == PhaseKind::Hooks && p.status == PhaseStatus::Done);
+        if hooks_done {
+            return;
+        }
         let Some(step) = self.phases.iter_mut().find(|p| p.kind == kind) else {
             return;
         };
@@ -168,13 +193,56 @@ impl ProgressState {
             return;
         }
         if let PhaseStatus::Active(prev) = &step.status {
-            match (prev.fraction(), signal.fraction()) {
-                (Some(old_f), Some(new_f)) if new_f < old_f => return,
-                (Some(_), None) => return,
+            if prev == &signal {
+                return;
+            }
+            match (prev, &signal) {
+                (
+                    ProgressSignal::Determinate {
+                        done: old_done,
+                        bytes_done: old_bytes,
+                        ..
+                    },
+                    ProgressSignal::Determinate {
+                        done: new_done,
+                        bytes_done: new_bytes,
+                        ..
+                    },
+                ) => {
+                    let old_f = prev.fraction();
+                    let new_f = signal.fraction();
+                    match (old_f, new_f) {
+                        (Some(of), Some(nf)) if nf < of => return,
+                        (Some(of), Some(nf)) if (nf - of).abs() == 0.0 => {
+                            if *new_done < *old_done {
+                                return;
+                            }
+                            if let (Some(ob), Some(nb)) = (old_bytes, new_bytes)
+                                && nb < ob
+                            {
+                                return;
+                            }
+                        }
+                        (None, None) if *new_done < *old_done => return,
+                        (Some(_), None) => return,
+                        _ => {}
+                    }
+                    if let (Some(ob), Some(nb)) = (old_bytes, new_bytes)
+                        && nb < ob
+                    {
+                        return;
+                    }
+                }
+                (ProgressSignal::Determinate { .. }, ProgressSignal::Indeterminate { .. })
+                    if prev.fraction().is_some() =>
+                {
+                    return;
+                }
                 _ => {}
             }
         }
         step.status = PhaseStatus::Active(signal);
+        self.record_observation(observed_at);
     }
 
     /// Marks a phase done or failed monotonically (terminal phases cannot be overwritten).
@@ -329,6 +397,105 @@ mod tests {
         state.observe_pkg_step(pkg.clone(), PkgStep::Done, Duration::from_secs(4));
         assert_eq!(state.finished_pkgs, 1);
         assert_eq!(state.last_observation, Some(Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn rejects_equal_fraction_and_byte_regressions_without_advancing_last_observation() {
+        let mut state = ProgressState::new(Some(4));
+        state.update_phase_signal(
+            PhaseKind::Download,
+            ProgressSignal::Determinate {
+                done: 2,
+                total: 4,
+                bytes_done: Some(200),
+                bytes_total: Some(400),
+                speed_bps: None,
+                eta_secs: None,
+            },
+            Duration::from_secs(2),
+        );
+        assert_eq!(state.last_observation, Some(Duration::from_secs(2)));
+
+        // Equal fraction (0.5) with smaller `done` must be rejected and leave `last_observation` untouched.
+        state.update_phase_signal(
+            PhaseKind::Download,
+            ProgressSignal::Determinate {
+                done: 1,
+                total: 2,
+                bytes_done: Some(200),
+                bytes_total: Some(400),
+                speed_bps: None,
+                eta_secs: None,
+            },
+            Duration::from_secs(5),
+        );
+        assert_eq!(state.last_observation, Some(Duration::from_secs(2)));
+
+        // Equal fraction (0.5) with smaller `bytes_done` must be rejected too.
+        state.update_phase_signal(
+            PhaseKind::Download,
+            ProgressSignal::Determinate {
+                done: 2,
+                total: 4,
+                bytes_done: Some(150),
+                bytes_total: Some(400),
+                speed_bps: None,
+                eta_secs: None,
+            },
+            Duration::from_secs(6),
+        );
+        assert_eq!(state.last_observation, Some(Duration::from_secs(2)));
+
+        // Identical signal is a no-op and does not advance `last_observation`.
+        state.update_phase_signal(
+            PhaseKind::Download,
+            ProgressSignal::Determinate {
+                done: 2,
+                total: 4,
+                bytes_done: Some(200),
+                bytes_total: Some(400),
+                speed_bps: None,
+                eta_secs: None,
+            },
+            Duration::from_secs(7),
+        );
+        assert_eq!(state.last_observation, Some(Duration::from_secs(2)));
+
+        // Once Hooks is Done, earlier phases cannot be reactivated.
+        state.finish_phase(PhaseKind::Hooks, false, Duration::from_secs(8));
+        state.update_phase_signal(
+            PhaseKind::Install,
+            ProgressSignal::Indeterminate {
+                label: "late".into(),
+            },
+            Duration::from_secs(12),
+        );
+        assert_eq!(state.last_observation, Some(Duration::from_secs(8)));
+        assert_eq!(
+            state
+                .phases
+                .iter()
+                .find(|p| p.kind == PhaseKind::Install)
+                .unwrap()
+                .status,
+            PhaseStatus::Pending
+        );
+    }
+
+    #[test]
+    fn push_warning_deduplicates_consecutive_entries_and_caps_at_20() {
+        let mut state = ProgressState::new(None);
+        state.push_warning("");
+        state.push_warning("pmconffile:/etc/foo.conf");
+        state.push_warning("pmconffile:/etc/foo.conf");
+        assert_eq!(state.warnings.len(), 1);
+
+        for i in 0..25 {
+            state.push_warning(format!("warn-{i}"));
+        }
+        assert_eq!(state.warnings.len(), 20);
+        assert_eq!(state.warnings.first().map(|s| s.as_str()), Some("warn-5"));
+        assert_eq!(state.warnings.last().map(|s| s.as_str()), Some("warn-24"));
     }
 
     proptest! {

@@ -1,0 +1,748 @@
+use super::*;
+
+pub(super) fn spawn_startup_load(services: &mut LoopServices) {
+    if services.tui_mode == TuiSourceMode::Aur {
+        let Some(aur) = services.backends.aur.clone() else {
+            let _ = services
+                .msg_tx
+                .try_send(Msg::BackendsUpdated("aur unavailable".to_owned()));
+            return;
+        };
+        let cancel = CancellationToken::new();
+        services.sync_cancel = Some(cancel.clone());
+        let sync_gen = services
+            .latest_sync_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let distro = services.distro_id.clone();
+        let tx = services.msg_tx.clone();
+        let helper_name = aur.helper_kind().as_str().to_owned();
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Msg::BackendsUpdated(format!(
+                    "aur ({helper_name}) — type / to search"
+                )))
+                .await;
+            let _ = tx.send(Msg::SyncStarted(sync_gen)).await;
+            match aur.sync_snapshot(&QueryContext::new(), &cancel).await {
+                Ok(snap) => {
+                    let mut catalog = Catalog {
+                        distro_id: CompactString::new(distro),
+                        packages: snap.packages,
+                        repo_counts: Vec::new(),
+                    };
+                    catalog.recompute_repo_counts();
+                    let _ = tx
+                        .send(Msg::CatalogLoadedGen {
+                            generation: sync_gen,
+                            catalog: Box::new(Arc::new(catalog)),
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(Msg::StatusNotice(format!("AUR sync failed: {err}")))
+                        .await;
+                }
+            }
+        });
+        return;
+    }
+
+    let Some(primary) = services.primary.clone() else {
+        let _ = services
+            .msg_tx
+            .try_send(Msg::BackendsUpdated("no backend detected".to_owned()));
+        return;
+    };
+    let cancel = CancellationToken::new();
+    services.sync_cancel = Some(cancel.clone());
+    let sync_gen = services
+        .latest_sync_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let latest_sync_gen = Arc::clone(&services.latest_sync_gen);
+    let stamps = services.backends.primary_source_stamps();
+    let arch = services.backends.arch.clone();
+    let aur_opt = if matches!(
+        services.tui_mode,
+        TuiSourceMode::Default | TuiSourceMode::All
+    ) {
+        services.backends.aur.clone()
+    } else {
+        None
+    };
+    let fp_opt = if services.tui_mode == TuiSourceMode::All {
+        services.backends.flatpak.clone()
+    } else {
+        None
+    };
+    let aur_label = services
+        .backends
+        .aur
+        .as_ref()
+        .map(|a| a.helper_kind().as_str().to_owned());
+    let has_flatpak = services.backends.flatpak.is_some();
+    let cache_file = services.cache_file.clone();
+    let distro = services.distro_id.clone();
+    let tx = services.msg_tx.clone();
+
+    tokio::spawn(async move {
+        let det = primary.detect(&cancel).await;
+        if cancel.is_cancelled() || latest_sync_gen.load(Ordering::Acquire) != sync_gen {
+            return;
+        }
+        if det.available {
+            let ver = det.version.unwrap_or_else(|| "available".to_owned());
+            let name = match primary.id() {
+                BackendId::Arch => "pacman",
+                BackendId::Apt => "apt",
+                BackendId::Dnf => "dnf",
+                BackendId::Zypper => "zypper",
+                BackendId::Apk => "apk",
+                BackendId::Flatpak => "flatpak",
+                _ => "backend",
+            };
+            let mut label = format!("{name} ({ver})");
+            if let Some(aur) = aur_label {
+                label.push_str(&format!(" · aur ({aur})"));
+            }
+            if has_flatpak {
+                label.push_str(" · flatpak");
+            }
+            let _ = tx.send(Msg::BackendsUpdated(label)).await;
+        } else {
+            let _ = tx
+                .send(Msg::BackendsUpdated(format!(
+                    "{} unavailable",
+                    primary.id()
+                )))
+                .await;
+            return;
+        }
+
+        let _ = tx.send(Msg::SyncStarted(sync_gen)).await;
+        let base = if let Some(warm) = try_load_warm_catalog(&stamps, cache_file.as_deref()) {
+            warm
+        } else {
+            match sync_and_cache_catalog(
+                primary.as_ref(),
+                stamps,
+                cache_file.as_deref(),
+                &distro,
+                &cancel,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    if !cancel.is_cancelled() && latest_sync_gen.load(Ordering::Acquire) == sync_gen
+                    {
+                        let _ = tx
+                            .send(Msg::StatusNotice(format!("Backend sync failed: {err}")))
+                            .await;
+                    }
+                    return;
+                }
+            }
+        };
+
+        if cancel.is_cancelled() || latest_sync_gen.load(Ordering::Acquire) != sync_gen {
+            return;
+        }
+        let arc_cat = Arc::new(base);
+        let _ = tx
+            .send(Msg::CatalogLoadedGen {
+                generation: sync_gen,
+                catalog: Box::new(Arc::clone(&arc_cat)),
+            })
+            .await;
+
+        if aur_opt.is_some() || fp_opt.is_some() {
+            let ctx = QueryContext::new();
+            let mut merged = (*arc_cat).clone();
+            let mut seen: std::collections::BTreeSet<PkgKey> =
+                merged.packages.iter().map(|p| p.key.clone()).collect();
+            if let Some(f) = &fp_opt
+                && let Ok(snap) = f.sync_snapshot(&ctx, &cancel).await
+            {
+                for pkg in snap.packages {
+                    if seen.insert(pkg.key.clone()) {
+                        merged.packages.push(pkg);
+                    }
+                }
+            }
+            if let Some(a) = &aur_opt
+                && let Ok(snap) = a.sync_snapshot(&ctx, &cancel).await
+            {
+                for pkg in snap.packages {
+                    if seen.insert(pkg.key.clone()) {
+                        merged.packages.push(pkg);
+                    }
+                }
+            }
+            merged.recompute_repo_counts();
+            if !cancel.is_cancelled() && latest_sync_gen.load(Ordering::Acquire) == sync_gen {
+                let _ = tx
+                    .send(Msg::CatalogLoadedGen {
+                        generation: sync_gen,
+                        catalog: Box::new(Arc::new(merged)),
+                    })
+                    .await;
+            }
+        }
+
+        if let Some(arch) = arch {
+            spawn_remote_updates_refresh(arch, arc_cat, tx, cancel, latest_sync_gen, sync_gen);
+        }
+    });
+}
+
+pub(super) fn merge_aur_catalog(base: &Catalog, aur_packages: &[Package]) -> Catalog {
+    let mut installed_aur: std::collections::HashMap<&str, &Package> =
+        std::collections::HashMap::new();
+    let mut packages = Vec::with_capacity(base.packages.len() + aur_packages.len());
+    for pkg in &base.packages {
+        if pkg.key.backend == BackendId::Aur {
+            installed_aur.insert(pkg.key.name.as_str(), pkg);
+        } else {
+            packages.push(pkg.clone());
+        }
+    }
+
+    let mut seen_aur: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(aur_packages.len());
+    for aur_pkg in aur_packages {
+        let name = aur_pkg.key.name.as_str();
+        seen_aur.insert(name);
+        if let Some(inst) = installed_aur.get(name) {
+            let mut merged = (*inst).clone();
+            if merged.desc.is_empty() && !aur_pkg.desc.is_empty() {
+                merged.desc = aur_pkg.desc.clone();
+            }
+            packages.push(merged);
+        } else {
+            packages.push(aur_pkg.clone());
+        }
+    }
+
+    // Keep any locally installed foreign package that no longer appears in the AUR metadata dump.
+    for (name, inst) in installed_aur {
+        if !seen_aur.contains(name) {
+            packages.push((*inst).clone());
+        }
+    }
+
+    let mut catalog = Catalog {
+        distro_id: base.distro_id.clone(),
+        packages,
+        repo_counts: Vec::new(),
+    };
+    catalog.recompute_repo_counts();
+    catalog
+}
+
+pub(super) fn handle_aur_load_event(
+    state: &mut AppState,
+    ev: AurLoadEvent,
+    services: &mut LoopServices,
+) {
+    let current_gen = services.latest_aur_gen.load(Ordering::Acquire);
+    match ev {
+        AurLoadEvent::Loaded {
+            generation,
+            packages,
+            from_stale_cache,
+            offline_reason,
+        } => {
+            if generation != current_gen {
+                return;
+            }
+            services.aur_catalog_loading = false;
+            services.aur_full_packages = Some(Arc::clone(&packages));
+            services.remote_search_debounce = None;
+            if let Some(prev) = services.remote_search_cancel.take() {
+                prev.cancel();
+            }
+            services.last_remote_query = None;
+            services
+                .latest_remote_search_gen
+                .fetch_add(1, Ordering::AcqRel);
+            let base = services
+                .base_catalog
+                .as_deref()
+                .unwrap_or(state.catalog.as_ref());
+            let merged = Arc::new(merge_aur_catalog(base, &packages));
+            services.base_catalog = Some(Arc::clone(&merged));
+            let count = packages.len();
+            process_msg(state, Msg::CatalogLoaded(Box::new(merged)), services);
+            services.sync_search_catalog(state.catalog_id, &state.catalog);
+            process_msg(
+                state,
+                Msg::AurCatalogLoaded {
+                    count,
+                    from_stale_cache,
+                    offline_reason,
+                },
+                services,
+            );
+        }
+        AurLoadEvent::Failed { generation, reason } => {
+            if generation != current_gen {
+                return;
+            }
+            services.aur_catalog_loading = false;
+            process_msg(state, Msg::AurCatalogFailed { reason }, services);
+        }
+    }
+}
+
+pub(super) fn spawn_aur_catalog_load(services: &mut LoopServices, force_refresh: bool) {
+    if !force_refresh && services.aur_catalog_loading {
+        return;
+    }
+    let Some(cache_dir) = services
+        .cache_file
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+    else {
+        let _ = services.aur_done_tx.send(AurLoadEvent::Failed {
+            generation: services.latest_aur_gen.load(Ordering::Acquire),
+            reason: "No cache directory available to store AUR catalog".to_owned(),
+        });
+        return;
+    };
+    if let Some(prev) = services.aur_catalog_cancel.take() {
+        prev.cancel();
+    }
+    let cancel = CancellationToken::new();
+    services.aur_catalog_cancel = Some(cancel.clone());
+    services.aur_catalog_loading = true;
+    let gen_id = services
+        .latest_aur_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let latest_gen = Arc::clone(&services.latest_aur_gen);
+    let msg_tx = services.msg_tx.clone();
+    let done_tx = services.aur_done_tx.clone();
+
+    tokio::spawn(async move {
+        let progress_tx = msg_tx.clone();
+        let progress_gen = Arc::clone(&latest_gen);
+        let res = load_aur_catalog_cached(&cache_dir, force_refresh, &cancel, move |p| {
+            if progress_gen.load(Ordering::Acquire) == gen_id {
+                let _ = progress_tx.try_send(Msg::AurCatalogProgress {
+                    phase: p.phase,
+                    bytes_done: p.bytes_done,
+                    bytes_total: p.bytes_total,
+                });
+            }
+        })
+        .await;
+        if cancel.is_cancelled() || latest_gen.load(Ordering::Acquire) != gen_id {
+            return;
+        }
+        match res {
+            Ok(loaded) => {
+                let _ = done_tx.send(AurLoadEvent::Loaded {
+                    generation: gen_id,
+                    packages: Arc::new(loaded.packages),
+                    from_stale_cache: loaded.from_stale_cache,
+                    offline_reason: loaded.offline_reason,
+                });
+            }
+            Err(reason) => {
+                let _ = done_tx.send(AurLoadEvent::Failed {
+                    generation: gen_id,
+                    reason,
+                });
+            }
+        }
+    });
+}
+
+pub(super) fn merge_flatpak_catalog(base: &Catalog, flatpak_packages: &[Package]) -> Catalog {
+    let mut installed_fp: std::collections::HashMap<PkgKey, &Package> =
+        std::collections::HashMap::new();
+    let mut packages = Vec::with_capacity(base.packages.len() + flatpak_packages.len());
+    for pkg in &base.packages {
+        if pkg.key.backend == BackendId::Flatpak {
+            installed_fp.insert(pkg.key.clone(), pkg);
+        } else {
+            packages.push(pkg.clone());
+        }
+    }
+
+    let mut seen_fp: std::collections::HashSet<PkgKey> =
+        std::collections::HashSet::with_capacity(flatpak_packages.len());
+    for fp_pkg in flatpak_packages {
+        seen_fp.insert(fp_pkg.key.clone());
+        if let Some(inst) = installed_fp.get(&fp_pkg.key) {
+            let mut merged = (*inst).clone();
+            if merged.desc.is_empty() && !fp_pkg.desc.is_empty() {
+                merged.desc = fp_pkg.desc.clone();
+            }
+            packages.push(merged);
+        } else {
+            packages.push(fp_pkg.clone());
+        }
+    }
+
+    // Preserve any locally installed Flatpak app absent from current remote-ls output.
+    for (key, inst) in installed_fp {
+        if !seen_fp.contains(&key) {
+            packages.push((*inst).clone());
+        }
+    }
+
+    let mut catalog = Catalog {
+        distro_id: base.distro_id.clone(),
+        packages,
+        repo_counts: Vec::new(),
+    };
+    catalog.recompute_repo_counts();
+    catalog
+}
+
+pub(super) fn handle_flatpak_load_event(
+    state: &mut AppState,
+    ev: FlatpakLoadEvent,
+    services: &mut LoopServices,
+) {
+    let current_gen = services.latest_flatpak_gen.load(Ordering::Acquire);
+    match ev {
+        FlatpakLoadEvent::Loaded {
+            generation,
+            packages,
+            from_stale_cache,
+            offline_reason,
+        } => {
+            if generation != current_gen {
+                return;
+            }
+            services.flatpak_catalog_loading = false;
+            services.flatpak_full_packages = Some(Arc::clone(&packages));
+            let base = services
+                .base_catalog
+                .as_deref()
+                .unwrap_or(state.catalog.as_ref());
+            let merged = Arc::new(merge_flatpak_catalog(base, &packages));
+            services.base_catalog = Some(Arc::clone(&merged));
+            let count = packages.len();
+            process_msg(state, Msg::CatalogLoaded(Box::new(merged)), services);
+            services.sync_search_catalog(state.catalog_id, &state.catalog);
+            process_msg(
+                state,
+                Msg::FlatpakCatalogLoaded {
+                    count,
+                    from_stale_cache,
+                    offline_reason,
+                },
+                services,
+            );
+        }
+        FlatpakLoadEvent::Failed { generation, reason } => {
+            if generation != current_gen {
+                return;
+            }
+            services.flatpak_catalog_loading = false;
+            process_msg(state, Msg::FlatpakCatalogFailed { reason }, services);
+        }
+    }
+}
+
+pub(super) fn spawn_flatpak_catalog_load(services: &mut LoopServices, force_refresh: bool) {
+    if !force_refresh && services.flatpak_catalog_loading {
+        return;
+    }
+    let Some(flatpak) = services.backends.flatpak.clone() else {
+        let _ = services.flatpak_done_tx.send(FlatpakLoadEvent::Failed {
+            generation: services.latest_flatpak_gen.load(Ordering::Acquire),
+            reason: "Flatpak is not installed on this system".to_owned(),
+        });
+        return;
+    };
+    let Some(cache_dir) = services
+        .cache_file
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+    else {
+        let _ = services.flatpak_done_tx.send(FlatpakLoadEvent::Failed {
+            generation: services.latest_flatpak_gen.load(Ordering::Acquire),
+            reason: "No cache directory available to store Flatpak catalog".to_owned(),
+        });
+        return;
+    };
+    if let Some(prev) = services.flatpak_catalog_cancel.take() {
+        prev.cancel();
+    }
+    let cancel = CancellationToken::new();
+    services.flatpak_catalog_cancel = Some(cancel.clone());
+    services.flatpak_catalog_loading = true;
+    let gen_id = services
+        .latest_flatpak_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let latest_gen = Arc::clone(&services.latest_flatpak_gen);
+    let msg_tx = services.msg_tx.clone();
+    let done_tx = services.flatpak_done_tx.clone();
+
+    tokio::spawn(async move {
+        let progress_tx = msg_tx.clone();
+        let progress_gen = Arc::clone(&latest_gen);
+        let res = load_flatpak_catalog_cached(
+            flatpak.binary_path(),
+            &cache_dir,
+            force_refresh,
+            &cancel,
+            move |p| {
+                if progress_gen.load(Ordering::Acquire) == gen_id {
+                    let _ = progress_tx.try_send(Msg::FlatpakCatalogProgress { phase: p.phase });
+                }
+            },
+        )
+        .await;
+        if cancel.is_cancelled() || latest_gen.load(Ordering::Acquire) != gen_id {
+            return;
+        }
+        match res {
+            Ok(loaded) => {
+                let _ = done_tx.send(FlatpakLoadEvent::Loaded {
+                    generation: gen_id,
+                    packages: Arc::new(loaded.packages),
+                    from_stale_cache: loaded.from_stale_cache,
+                    offline_reason: loaded.offline_reason,
+                });
+            }
+            Err(reason) => {
+                let _ = done_tx.send(FlatpakLoadEvent::Failed {
+                    generation: gen_id,
+                    reason,
+                });
+            }
+        }
+    });
+}
+
+pub(super) fn spawn_remote_search(services: &mut LoopServices, query: String) {
+    if let Some(prev) = services.remote_search_cancel.take() {
+        prev.cancel();
+    }
+    let trimmed = query.trim().to_owned();
+    if trimmed.len() < 2 {
+        return;
+    }
+    let Some(base) = services.base_catalog.clone() else {
+        return;
+    };
+    let aur = services.backends.aur.clone();
+    let flatpak = if services.tui_mode == TuiSourceMode::All {
+        services.backends.flatpak.clone()
+    } else {
+        None
+    };
+    if aur.is_none() && flatpak.is_none() {
+        return;
+    }
+
+    let cancel = CancellationToken::new();
+    services.remote_search_cancel = Some(cancel.clone());
+    services.last_remote_query = Some(trimmed.clone());
+    let req_gen = services
+        .latest_remote_search_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let latest_gen = Arc::clone(&services.latest_remote_search_gen);
+    let tx = services.msg_tx.clone();
+
+    tokio::spawn(async move {
+        let aur_fut = async {
+            match aur {
+                Some(a) => a.search_aur(&trimmed, &cancel).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let fp_fut = async {
+            match flatpak {
+                Some(f) => f.search_flatpak(&trimmed, &cancel).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let (aur_res, fp_res) = tokio::join!(aur_fut, fp_fut);
+        if cancel.is_cancelled() || latest_gen.load(Ordering::Acquire) != req_gen {
+            return;
+        }
+        let aur_hits = match aur_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = tx
+                    .send(Msg::StatusNotice(format!("AUR search: {err}")))
+                    .await;
+                Vec::new()
+            }
+        };
+        let fp_hits = match fp_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = tx
+                    .send(Msg::StatusNotice(format!("Flatpak search: {err}")))
+                    .await;
+                Vec::new()
+            }
+        };
+        let mut merged = (*base).clone();
+        let mut seen: std::collections::BTreeSet<PkgKey> =
+            merged.packages.iter().map(|p| p.key.clone()).collect();
+        for pkg in aur_hits.into_iter().chain(fp_hits) {
+            if seen.insert(pkg.key.clone()) {
+                merged.packages.push(pkg);
+            }
+        }
+        merged.recompute_repo_counts();
+        let _ = tx
+            .send(Msg::CatalogLoaded(Box::new(Arc::new(merged))))
+            .await;
+    });
+}
+
+pub(super) fn spawn_remote_updates_refresh(
+    arch: Arc<rig_backends::ArchBackend>,
+    catalog: Arc<Catalog>,
+    tx: mpsc::Sender<Msg>,
+    cancel: CancellationToken,
+    latest_sync_gen: Arc<AtomicU64>,
+    sync_gen: u64,
+) {
+    tokio::spawn(async move {
+        let ctx = QueryContext::new();
+        if let Ok(updates) = arch.query_remote_updates(&ctx, &cancel).await
+            && !cancel.is_cancelled()
+            && latest_sync_gen.load(Ordering::Acquire) == sync_gen
+        {
+            let mut map: BTreeMap<PkgKey, String> = BTreeMap::new();
+            for (name, ver) in updates {
+                for key in resolve_canonical_update_keys(&catalog, [name.as_str()]) {
+                    map.insert(key, ver.to_string());
+                }
+            }
+            if !cancel.is_cancelled() && latest_sync_gen.load(Ordering::Acquire) == sync_gen {
+                let _ = tx.send(Msg::UpdatesRefreshed(map)).await;
+            }
+        }
+    });
+}
+
+pub(super) fn spawn_refresh(services: &mut LoopServices) {
+    let Some(primary) = services.primary.clone() else {
+        return;
+    };
+    if let Some(prev) = services.sync_cancel.take() {
+        prev.cancel();
+    }
+    let cancel = CancellationToken::new();
+    services.sync_cancel = Some(cancel.clone());
+    let sync_gen = services
+        .latest_sync_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let latest_sync_gen = Arc::clone(&services.latest_sync_gen);
+    let stamps = services.backends.primary_source_stamps();
+    let arch = services.backends.arch.clone();
+    let cache_file = services.cache_file.clone();
+    let distro = services.distro_id.clone();
+    let tx = services.msg_tx.clone();
+
+    tokio::spawn(async move {
+        let _ = tx.send(Msg::SyncStarted(sync_gen)).await;
+        match sync_and_cache_catalog(
+            primary.as_ref(),
+            stamps,
+            cache_file.as_deref(),
+            &distro,
+            &cancel,
+        )
+        .await
+        {
+            Ok(catalog) => {
+                if cancel.is_cancelled() || latest_sync_gen.load(Ordering::Acquire) != sync_gen {
+                    return;
+                }
+                let arc_cat = Arc::new(catalog);
+                let _ = tx
+                    .send(Msg::CatalogLoadedGen {
+                        generation: sync_gen,
+                        catalog: Box::new(Arc::clone(&arc_cat)),
+                    })
+                    .await;
+                if let Some(arch) = arch {
+                    spawn_remote_updates_refresh(
+                        arch,
+                        arc_cat,
+                        tx,
+                        cancel,
+                        latest_sync_gen,
+                        sync_gen,
+                    );
+                }
+            }
+            Err(err) => {
+                if !cancel.is_cancelled() && latest_sync_gen.load(Ordering::Acquire) == sync_gen {
+                    let _ = tx
+                        .send(Msg::StatusNotice(format!("Refresh failed: {err}")))
+                        .await;
+                }
+            }
+        }
+    });
+}
+
+pub(super) fn spawn_inspect(services: &mut LoopServices, key: PkgKey) {
+    if let Some(prev) = services.inspect_cancel.take() {
+        prev.cancel();
+    }
+    let cancel = CancellationToken::new();
+    services.inspect_cancel = Some(cancel.clone());
+    let req_gen = services
+        .latest_inspect_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let latest_inspect_gen = Arc::clone(&services.latest_inspect_gen);
+    let tx = services.msg_tx.clone();
+
+    let target: Option<Arc<dyn Backend>> = if key.backend == BackendId::Aur {
+        services
+            .backends
+            .aur
+            .clone()
+            .map(|a| a as Arc<dyn Backend>)
+            .or_else(|| services.primary.clone())
+    } else if key.backend == BackendId::Flatpak {
+        services
+            .backends
+            .flatpak
+            .clone()
+            .map(|f| f as Arc<dyn Backend>)
+            .or_else(|| services.primary.clone())
+    } else {
+        services.primary.clone()
+    };
+    let Some(backend) = target else {
+        return;
+    };
+
+    tokio::spawn(async move {
+        if let Ok(detail) = backend.inspect(&key, &cancel).await
+            && !cancel.is_cancelled()
+            && latest_inspect_gen.load(Ordering::Acquire) == req_gen
+        {
+            let _ = tx
+                .send(Msg::DetailLoaded {
+                    key,
+                    detail: Box::new(detail),
+                })
+                .await;
+        }
+    });
+}

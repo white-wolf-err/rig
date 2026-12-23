@@ -28,11 +28,58 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
+      - name: Doc tests
+        run: cargo test --doc --workspace
+
+      - name: Release nucleo 100k search latency gate
+        run: cargo test --release -p rig-tui nucleo_100k
+
       - name: Release PTY overhead gate (<= 5%)
         run: cargo test --release -p rig-exec --test overhead
 
       - name: Honesty & safety source gate
-        run: bash scripts/check-no-fake-data.sh
+        run: |
+          python3 - <<'PY'
+          import glob, re, sys, tomllib
+
+          files = sorted(
+              p for p in glob.glob("crates/**/*.rs", recursive=True)
+              if "/tests/" not in p and "/benches/" not in p and "/examples/" not in p
+              and not p.endswith(("_test.rs", "/tests.rs"))
+          )
+          assert files, "no source files found under crates/"
+
+          allowed_sudo = (
+              'env_remove("RIG_SUDO_PASS")',
+              '== "RIG_SUDO_PASS"',
+              '!= "RIG_SUDO_PASS"',
+              'matches!(k.as_str(), "RIG_SUDO_PASS"',
+          )
+          bad = []
+          for path in files:
+              with open(path, encoding="utf-8") as f:
+                  for lineno, line in enumerate(f, 1):
+                      if line.strip() == "#[cfg(test)]":
+                          break
+                      code = line.split("//", 1)[0]
+                      if re.search(r"todo!\(|unimplemented!\(", code):
+                          bad.append(f"todo/unimplemented: {path}:{lineno}:{line.rstrip()}")
+                      if re.search(r"\brand::|thread_rng|fastrand|\brandom\(", code):
+                          bad.append(f"randomness: {path}:{lineno}:{line.rstrip()}")
+                      if "access_unchecked" in code:
+                          bad.append(f"access_unchecked: {path}:{lineno}:{line.rstrip()}")
+                      if "RIG_SUDO_PASS" in code and not any(tok in code for tok in allowed_sudo):
+                          bad.append(f"RIG_SUDO_PASS: {path}:{lineno}:{line.rstrip()}")
+          for path in sorted(glob.glob("crates/*/Cargo.toml")):
+              with open(path, "rb") as f:
+                  default = tomllib.load(f).get("features", {}).get("default", [])
+              if "demo" in default:
+                  bad.append(f"default demo feature: {path}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("Honesty & safety source gate passed.")
+          PY
 
       - name: Build static musl binary
         run: cargo build --release --target x86_64-unknown-linux-musl
@@ -47,7 +94,10 @@ jobs:
             echo "Expected static binary, got dynamic linkage or empty ldd output" >&2
             exit 1
           fi
-          bash scripts/check-no-fake-data.sh "$BIN"
+          if strings "$BIN" | grep -Fq "DEMO DATA"; then
+            echo "FAIL: release binary contains 'DEMO DATA' marker" >&2
+            exit 1
+          fi
 
   msrv:
     runs-on: ubuntu-latest

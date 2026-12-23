@@ -1,0 +1,1602 @@
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::Path;
+
+use rig_backends::{
+    ArchBackend, AurBackend, Backend, BackendError, ExecOpts, FlatpakBackend, QueryContext,
+    SourceStamp,
+};
+use rig_core::{
+    AurHelperMode, BackendId, Catalog, Config, MissingSourceKind, Package, PkgKey, PkgScope,
+    SearchConfig, Tab, TxRequest, parse_query,
+};
+use rig_exec::find_in_path;
+use rig_tui::{ChipFilter, NucleoSearchEngine, SearchEngine};
+use tokio_util::sync::CancellationToken;
+
+use crate::catalog_service::{
+    CliListOpts, CliTxOpts, CliTxOutcome, HostBackends, LockDecision, confirm_cli_plan,
+    evaluate_lock, format_plan_marker_label, load_or_sync_catalog, print_pkg_detail,
+    print_plan_summary, protected_targets_for_plan, resolve_pkg_keys, run_cli_non_arch_tx,
+    run_cli_tx, spawn_and_stream_pty, try_load_warm_catalog, wrap_command_with_privilege,
+};
+use crate::cli::CompletionShell;
+
+/// Returns `true` if `pkg` exists in an enabled Arch sync repository (`pacman -Si`).
+#[must_use]
+pub fn is_pkg_in_pacman_repo(pkg: &str) -> bool {
+    let Some(pacman) = find_in_path("pacman") else {
+        return false;
+    };
+    std::process::Command::new(pacman)
+        .args(["--color", "never", "-Si", "--", pkg])
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Checks prerequisites needed to build `paru`/`yay` from AUR git when absent from sync repos.
+pub fn validate_aur_helper_git_prereqs() -> Result<(), String> {
+    let mut missing = Vec::new();
+    if find_in_path("git").is_none() {
+        missing.push("git");
+    }
+    if find_in_path("makepkg").is_none() {
+        missing.push("base-devel (makepkg)");
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Cannot build AUR helper yet; missing {}. Run: rig install base-devel git",
+            missing.join(" and ")
+        ))
+    }
+}
+
+/// Interactive CLI prompt when an optional source (AUR helper or Flatpak) is missing.
+/// Returns `Ok(true)` if the user chose to install it and installation succeeded.
+pub async fn prompt_missing_source_cli(
+    kind: MissingSourceKind,
+    backends: &HostBackends,
+    cfg: &mut Config,
+    config_file: Option<&Path>,
+    cache_file: Option<&Path>,
+    distro_id: &str,
+    opts: CliTxOpts,
+) -> color_eyre::Result<bool> {
+    let already_ignored = match kind {
+        MissingSourceKind::AurHelper => cfg.general.ignore_missing_aur_helper,
+        MissingSourceKind::Flatpak => cfg.general.ignore_missing_flatpak,
+    };
+    let name = kind.display_name();
+    if already_ignored || !io::stdin().is_terminal() || !io::stdout().is_terminal() || opts.yes {
+        eprintln!("{name} is not installed.");
+        return Ok(false);
+    }
+
+    eprintln!("{name} is not installed on this system.");
+    eprint!("Install it now? [y] Yes / [n] No / [i] Ignore (don't ask again): ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    match line.trim().to_ascii_lowercase().as_str() {
+        "i" | "ignore" => {
+            match kind {
+                MissingSourceKind::AurHelper => cfg.general.ignore_missing_aur_helper = true,
+                MissingSourceKind::Flatpak => cfg.general.ignore_missing_flatpak = true,
+            }
+            if let Some(p) = config_file
+                && let Err(err) = crate::config_io::save_ignore_missing_source(p, kind, true)
+            {
+                eprintln!("warning: could not save ignore preference: {err}");
+            }
+            eprintln!("Okay, rig won't prompt again about {name}.");
+            Ok(false)
+        }
+        "y" | "yes" => match kind {
+            MissingSourceKind::Flatpak => {
+                let outcome = if let Some(arch) = &backends.arch {
+                    run_cli_tx(
+                        arch,
+                        backends.aur.as_deref(),
+                        cache_file,
+                        None,
+                        distro_id,
+                        cfg,
+                        |_| TxRequest {
+                            install: vec![PkgKey::new(
+                                BackendId::Arch,
+                                "",
+                                PkgScope::System,
+                                "flatpak",
+                            )],
+                            remove: Vec::new(),
+                            upgrade: false,
+                        },
+                        CliTxOpts {
+                            dry_run: false,
+                            yes: false,
+                            ..opts
+                        },
+                    )
+                    .await?
+                } else if let Some(apt) = &backends.apt {
+                    run_cli_non_arch_tx(
+                        apt.as_ref(),
+                        Some(apt.as_ref()),
+                        None,
+                        cfg,
+                        TxRequest {
+                            install: vec![PkgKey::new(
+                                BackendId::Apt,
+                                "apt",
+                                PkgScope::System,
+                                "flatpak",
+                            )],
+                            remove: Vec::new(),
+                            upgrade: false,
+                        },
+                        CliTxOpts {
+                            dry_run: false,
+                            yes: false,
+                            ..opts
+                        },
+                    )
+                    .await?
+                } else if let Some(dnf) = &backends.dnf {
+                    run_cli_non_arch_tx(
+                        dnf.as_ref(),
+                        None,
+                        None,
+                        cfg,
+                        TxRequest {
+                            install: vec![PkgKey::new(
+                                BackendId::Dnf,
+                                "dnf",
+                                PkgScope::System,
+                                "flatpak",
+                            )],
+                            remove: Vec::new(),
+                            upgrade: false,
+                        },
+                        CliTxOpts {
+                            dry_run: false,
+                            yes: false,
+                            ..opts
+                        },
+                    )
+                    .await?
+                } else {
+                    eprintln!("error: no supported native package manager to install Flatpak.");
+                    return Ok(false);
+                };
+                Ok(outcome.exit_code == 0)
+            }
+            MissingSourceKind::AurHelper => {
+                let Some(arch) = &backends.arch else {
+                    eprintln!("error: AUR is only available on Arch-based Linux distributions.");
+                    return Ok(false);
+                };
+                eprint!("Which AUR helper do you want? [1] paru (default) / [2] yay: ");
+                let _ = io::stderr().flush();
+                let mut choice = String::new();
+                io::stdin().lock().read_line(&mut choice)?;
+                let (helper_name, mode) = match choice.trim().to_ascii_lowercase().as_str() {
+                    "2" | "yay" => ("yay", AurHelperMode::Yay),
+                    _ => ("paru", AurHelperMode::Paru),
+                };
+                let code = if is_pkg_in_pacman_repo(helper_name) {
+                    run_cli_tx(
+                        arch,
+                        backends.aur.as_deref(),
+                        cache_file,
+                        None,
+                        distro_id,
+                        cfg,
+                        |_| TxRequest {
+                            install: vec![PkgKey::new(
+                                BackendId::Arch,
+                                "",
+                                PkgScope::System,
+                                helper_name,
+                            )],
+                            remove: Vec::new(),
+                            upgrade: false,
+                        },
+                        CliTxOpts {
+                            dry_run: false,
+                            yes: false,
+                            ..opts
+                        },
+                    )
+                    .await?
+                    .exit_code
+                } else {
+                    if let Err(msg) = validate_aur_helper_git_prereqs() {
+                        eprintln!("error: {msg}");
+                        return Ok(false);
+                    }
+                    let script = format!(
+                        "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; \
+                         git clone https://aur.archlinux.org/{helper_name}.git \"$d/{helper_name}\"; \
+                         cd \"$d/{helper_name}\"; makepkg -si"
+                    );
+                    let cmd = rig_backends::CommandSpec {
+                        program: "/bin/sh".to_owned(),
+                        args: vec!["-c".to_owned(), script],
+                        env: Vec::new(),
+                        needs_root: false,
+                    };
+                    execute_unprivileged_cmd(&cmd, cfg, opts.no_color, true, None, "").await?
+                };
+                if code == 0
+                    && let Some(p) = config_file
+                {
+                    let _ = crate::config_io::save_aur_helper_preference(p, mode);
+                    cfg.general.aur_helper = mode;
+                }
+                Ok(code == 0)
+            }
+        },
+        _ => {
+            eprintln!("Skipping installation ({name} remains unavailable).");
+            Ok(false)
+        }
+    }
+}
+
+/// Emits clean, dependency-free shell completion scripts wired to `rig __complete`.
+pub fn print_shell_completion(shell: CompletionShell, is_arch: bool, has_flatpak: bool) {
+    match shell {
+        CompletionShell::Zsh => {
+            let script = render_zsh_completion(is_arch, has_flatpak);
+            print!("{script}");
+        }
+        CompletionShell::Bash => print!("{BASH_COMPLETION}"),
+        CompletionShell::Fish => print!("{FISH_COMPLETION}"),
+    }
+}
+
+fn render_zsh_completion(is_arch: bool, has_flatpak: bool) -> String {
+    let search_desc = match (is_arch, has_flatpak) {
+        (true, _) => "Search packages (--aur, --all)",
+        (false, true) => "Search packages (--all)",
+        (false, false) => "Search packages",
+    };
+    let scope_case = match (is_arch, has_flatpak) {
+        (true, _) => {
+            "      --aur|--all) scope_flags+=(\"${words[i]}\") ;;\n      --backend|--source) if (( i + 1 < CURRENT )); then scope_flags+=(\"${words[i]}\" \"${words[i+1]}\"); (( i++ )); fi ;;\n      --backend=*|--source=*) scope_flags+=(\"${words[i]}\") ;;\n"
+        }
+        (false, true) => {
+            "      --all) scope_flags+=(\"${words[i]}\") ;;\n      --backend|--source) if (( i + 1 < CURRENT )); then scope_flags+=(\"${words[i]}\" \"${words[i+1]}\"); (( i++ )); fi ;;\n      --backend=*|--source=*) scope_flags+=(\"${words[i]}\") ;;\n"
+        }
+        (false, false) => {
+            "      --backend|--source) if (( i + 1 < CURRENT )); then scope_flags+=(\"${words[i]}\" \"${words[i+1]}\"); (( i++ )); fi ;;\n      --backend=*|--source=*) scope_flags+=(\"${words[i]}\") ;;\n"
+        }
+    };
+    let config_desc = if is_arch {
+        "Inspect, check, edit config (and choose AUR helper)"
+    } else {
+        "Inspect, check, edit config.toml"
+    };
+    ZSH_COMPLETION
+        .replace("__SEARCH_DESC__", search_desc)
+        .replace("__CONFIG_DESC__", config_desc)
+        .replace("__SCOPE_CASE__", scope_case)
+}
+
+const ZSH_COMPLETION: &str = r#"#compdef rig
+# Zsh completion for rig (v2). Install to a directory in $fpath, e.g.:
+#   mkdir -p ~/.local/share/zsh/site-functions
+#   rig completions zsh > ~/.local/share/zsh/site-functions/_rig
+
+_rig() {
+  local -a subcommands flags candidates
+  local cur="${words[CURRENT]}"
+  local cmd=""
+  local -a scope_flags=()
+  local i
+  for (( i = 2; i < CURRENT; i++ )); do
+    case "${words[i]}" in
+__SCOPE_CASE__      -*) ;;
+      *)
+        if [[ -z "$cmd" ]]; then
+          cmd="${words[i]}"
+        fi
+        ;;
+    esac
+  done
+
+  if (( CURRENT == 2 )) && [[ "$cur" != -* ]]; then
+    subcommands=(
+      'search:__SEARCH_DESC__'
+      'list:List packages with optional filters'
+      'info:Show package details'
+      'install:Install packages (shows a plan first)'
+      'remove:Remove installed packages'
+      'update:Upgrade installed packages'
+      'clean:Clean package cache or orphan dependencies'
+      'files:List files installed by a package'
+      'owns:Show which package owns a file path'
+      'export:Export installed package names'
+      'history:Show recent rig transactions'
+      'doctor:Diagnose backends, locks, cache, and tools'
+      'config:__CONFIG_DESC__'
+      'completions:Print shell completion script'
+    )
+    _describe -t commands 'rig commands' subcommands
+    return
+  fi
+
+  if [[ "$cur" == -* ]]; then
+    candidates=(${(f)"$(command rig __complete -- ${cmd:+$cmd} "$cur" 2>/dev/null)"})
+    if (( ${#candidates} )); then
+      compadd -Q -a candidates
+    fi
+    return
+  fi
+
+  case "$cmd" in
+    completions)
+      candidates=(zsh bash fish)
+      _describe -t values 'shells' candidates
+      ;;
+    install|remove|info|search|update)
+      candidates=(${(f)"$(command rig __complete -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null)"})
+      if (( ${#candidates} )); then
+        compadd -Q -a candidates
+      fi
+      ;;
+    *)
+      _files
+      ;;
+  esac
+}
+
+compdef _rig rig
+"#;
+
+const BASH_COMPLETION: &str = r#"# Bash completion for rig (v2). Install to:
+#   mkdir -p ~/.local/share/bash-completion/completions
+#   rig completions bash > ~/.local/share/bash-completion/completions/rig
+
+_rig_completions() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local -a args=()
+  local i
+  for ((i = 1; i <= COMP_CWORD; i++)); do
+    args+=("${COMP_WORDS[i]}")
+  done
+  local -a candidates=()
+  mapfile -t candidates < <(command rig __complete -- "${args[@]}" 2>/dev/null)
+  COMPREPLY=("${candidates[@]}")
+}
+
+complete -F _rig_completions rig
+"#;
+
+const FISH_COMPLETION: &str = r#"# Fish completion for rig (v2). Install to:
+#   mkdir -p ~/.config/fish/completions
+#   rig completions fish > ~/.config/fish/completions/rig.fish
+
+function __rig_complete_args
+  set -l tokens (commandline -opc) (commandline -ct)
+  set -e tokens[1]
+  command rig __complete -- $tokens 2>/dev/null
+end
+
+complete -c rig -f -a '(__rig_complete_args)'
+"#;
+
+fn format_source_tag(key: &PkgKey) -> String {
+    match key.backend {
+        BackendId::Aur => format!("aur/{}", key.name),
+        BackendId::Flatpak => {
+            let scope = if key.scope == PkgScope::User {
+                " [user]"
+            } else {
+                ""
+            };
+            if key.repo.is_empty() {
+                format!("flatpak/{}{scope}", key.name)
+            } else {
+                format!("{}/{}{scope}", key.repo, key.name)
+            }
+        }
+        _ => {
+            if key.repo.is_empty() {
+                key.name.to_string()
+            } else {
+                format!("{}/{}", key.repo, key.name)
+            }
+        }
+    }
+}
+
+fn search_catalog_sync(catalog: &Catalog, search_cfg: SearchConfig, query: &str) -> Vec<Package> {
+    let ast = parse_query(query);
+    let mut engine = NucleoSearchEngine::with_config(std::sync::Arc::new(|| {}), search_cfg);
+    engine.set_catalog(catalog);
+    let mut outcome = engine.query(catalog, Tab::Install, &ChipFilter::All, &ast, 50);
+    while outcome.running {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        outcome = engine.tick(catalog, Tab::Install, &ChipFilter::All, &ast, 20);
+    }
+    outcome
+        .indices
+        .into_iter()
+        .take(50)
+        .map(|idx| catalog.packages[idx].clone())
+        .collect()
+}
+
+/// Queries official repos, AUR, and Flatpak concurrently and prints grouped matches.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cli_all_search(
+    primary: Option<&dyn Backend>,
+    aur: Option<&AurBackend>,
+    flatpak: Option<&FlatpakBackend>,
+    stamps: Vec<SourceStamp>,
+    cache_file: Option<&Path>,
+    distro_id: &str,
+    search_cfg: SearchConfig,
+    query: &str,
+) -> color_eyre::Result<()> {
+    let cancel = CancellationToken::new();
+    let native_fut = async {
+        match primary {
+            Some(b) => load_or_sync_catalog(b, stamps, cache_file, distro_id, &cancel)
+                .await
+                .map(|cat| search_catalog_sync(&cat, search_cfg, query)),
+            None => Ok(Vec::new()),
+        }
+    };
+    let aur_fut = async {
+        match aur {
+            Some(a) => a.search_aur(query, &cancel).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let flatpak_fut = async {
+        match flatpak {
+            Some(f) => f.search_flatpak(query, &cancel).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let (native_res, aur_res, flatpak_res) = tokio::join!(native_fut, aur_fut, flatpak_fut);
+
+    let mut total = 0usize;
+    let mut out = io::stdout().lock();
+
+    match native_res {
+        Ok(pkgs) if !pkgs.is_empty() => {
+            let _ = writeln!(out, "=== Official ===");
+            for pkg in &pkgs {
+                let tag = if pkg.installed { " [installed]" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "  {} {}{} — {}",
+                    format_source_tag(&pkg.key),
+                    pkg.version,
+                    tag,
+                    pkg.desc
+                );
+                total += 1;
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "warning: official search failed: {err}");
+        }
+        _ => {}
+    }
+
+    match aur_res {
+        Ok(pkgs) if !pkgs.is_empty() => {
+            let _ = writeln!(out, "=== AUR ===");
+            for pkg in pkgs.iter().take(40) {
+                let tag = if pkg.installed { " [installed]" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "  {} {}{} — {}",
+                    format_source_tag(&pkg.key),
+                    pkg.version,
+                    tag,
+                    pkg.desc
+                );
+                total += 1;
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "warning: AUR search failed: {err}");
+        }
+        _ => {}
+    }
+
+    match flatpak_res {
+        Ok(pkgs) if !pkgs.is_empty() => {
+            let _ = writeln!(out, "=== Flatpak ===");
+            for pkg in pkgs.iter().take(40) {
+                let _ = writeln!(
+                    out,
+                    "  {} {} — {}",
+                    format_source_tag(&pkg.key),
+                    pkg.version,
+                    pkg.desc
+                );
+                total += 1;
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "warning: Flatpak search failed: {err}");
+        }
+        _ => {}
+    }
+
+    let _ = writeln!(out, "({total} matches across enabled sources)");
+    Ok(())
+}
+
+pub async fn run_cli_aur_list(aur: &AurBackend) -> color_eyre::Result<()> {
+    let cancel = CancellationToken::new();
+    let snap = aur.sync_snapshot(&QueryContext::new(), &cancel).await?;
+    let mut out = io::stdout().lock();
+    for pkg in &snap.packages {
+        let _ = writeln!(out, "aur/{} {}", pkg.key.name, pkg.version);
+    }
+    let _ = writeln!(
+        out,
+        "({} installed AUR/foreign packages)",
+        snap.packages.len()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cli_all_list(
+    primary: Option<&dyn Backend>,
+    aur: Option<&AurBackend>,
+    flatpak: Option<&FlatpakBackend>,
+    stamps: Vec<SourceStamp>,
+    cache_file: Option<&Path>,
+    distro_id: &str,
+    opts: CliListOpts,
+) -> color_eyre::Result<()> {
+    let cancel = CancellationToken::new();
+    let ctx = QueryContext::new();
+    let mut out = io::stdout().lock();
+    let mut count = 0usize;
+
+    if let Some(b) = primary {
+        let catalog = load_or_sync_catalog(b, stamps, cache_file, distro_id, &cancel).await?;
+        for pkg in &catalog.packages {
+            if opts.installed && !pkg.installed {
+                continue;
+            }
+            if opts.updates && !pkg.has_update {
+                continue;
+            }
+            if opts.orphans && !pkg.orphan {
+                continue;
+            }
+            if opts.explicit && !(pkg.installed && pkg.explicit) {
+                continue;
+            }
+            if opts.foreign && !pkg.foreign {
+                continue;
+            }
+            if writeln!(out, "{}/{} {}", pkg.key.repo, pkg.key.name, pkg.version).is_err() {
+                return Ok(());
+            }
+            count += 1;
+        }
+    }
+
+    if let Some(a) = aur
+        && !opts.orphans
+        && !opts.updates
+        && let Ok(snap) = a.sync_snapshot(&ctx, &cancel).await
+    {
+        for pkg in &snap.packages {
+            if opts.explicit && !pkg.explicit {
+                continue;
+            }
+            if writeln!(out, "aur/{} {}", pkg.key.name, pkg.version).is_err() {
+                return Ok(());
+            }
+            count += 1;
+        }
+    }
+
+    if let Some(f) = flatpak
+        && !opts.orphans
+        && !opts.updates
+        && !opts.foreign
+        && let Ok(snap) = f.sync_snapshot(&ctx, &cancel).await
+    {
+        for pkg in &snap.packages {
+            let scope = if pkg.key.scope == PkgScope::User {
+                " [user]"
+            } else {
+                ""
+            };
+            if writeln!(
+                out,
+                "flatpak:{}/{} {}{scope}",
+                pkg.key.repo, pkg.key.name, pkg.version
+            )
+            .is_err()
+            {
+                return Ok(());
+            }
+            count += 1;
+        }
+    }
+
+    let _ = writeln!(out, "({count} packages)");
+    Ok(())
+}
+
+pub async fn run_cli_info_aur(aur: &AurBackend, package: &str) -> color_eyre::Result<()> {
+    let cancel = CancellationToken::new();
+    let name = package.strip_prefix("aur/").unwrap_or(package);
+    let key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, name);
+    let detail = aur.inspect(&key, &cancel).await?;
+    print_pkg_detail(&key, detail);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cli_info_all(
+    primary: Option<&dyn Backend>,
+    aur: Option<&AurBackend>,
+    flatpak: Option<&FlatpakBackend>,
+    stamps: Vec<SourceStamp>,
+    cache_file: Option<&Path>,
+    distro_id: &str,
+    package: &str,
+) -> color_eyre::Result<()> {
+    let cancel = CancellationToken::new();
+    if let Some(name) = package.strip_prefix("aur/") {
+        let helper = aur.ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper found in $PATH"))?;
+        return run_cli_info_aur(helper, name).await;
+    }
+    if let Some(rest) = package.strip_prefix("flatpak/") {
+        let fp = flatpak.ok_or_else(|| color_eyre::eyre::eyre!("flatpak is not installed"))?;
+        let key = PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, rest);
+        let detail = fp.inspect(&key, &cancel).await?;
+        print_pkg_detail(&key, detail);
+        return Ok(());
+    }
+
+    let mut found_any = false;
+    if let Some(b) = primary {
+        let catalog = load_or_sync_catalog(b, stamps, cache_file, distro_id, &cancel).await?;
+        if let Some(pkg) = catalog
+            .packages
+            .iter()
+            .find(|p| p.key.name == package || format!("{}/{}", p.key.repo, p.key.name) == package)
+            && let Ok(detail) = b.inspect(&pkg.key, &cancel).await
+        {
+            println!("=== Official ===");
+            print_pkg_detail(&pkg.key, detail);
+            found_any = true;
+        }
+    }
+    if let Some(a) = aur {
+        let key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, package);
+        if let Ok(detail) = a.inspect(&key, &cancel).await {
+            if found_any {
+                println!();
+            }
+            println!("=== AUR ===");
+            print_pkg_detail(&key, detail);
+            found_any = true;
+        }
+    }
+    if let Some(f) = flatpak {
+        let key = PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, package);
+        if let Ok(detail) = f.inspect(&key, &cancel).await {
+            if found_any {
+                println!();
+            }
+            println!("=== Flatpak ===");
+            print_pkg_detail(&key, detail);
+            found_any = true;
+        }
+    }
+    if !found_any {
+        return Err(color_eyre::eyre::eyre!(
+            "Package '{package}' was not found in official repos, AUR, or Flatpak."
+        ));
+    }
+    Ok(())
+}
+
+/// Installs AUR packages directly (`rig install --aur <pkgs>`), validating existence first
+/// and giving helpful official-repo or AUR suggestions when a name isn't in the AUR.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cli_install_aur(
+    arch: Option<&ArchBackend>,
+    aur: &AurBackend,
+    cache_file: Option<&Path>,
+    state_dir: Option<&Path>,
+    cfg: &Config,
+    packages: &[String],
+    opts: CliTxOpts,
+) -> color_eyre::Result<CliTxOutcome> {
+    let cancel = CancellationToken::new();
+    match evaluate_lock(&aur.check_locks()) {
+        LockDecision::Clear => {}
+        LockDecision::Warn(msg) => eprintln!("warning: {msg}"),
+        LockDecision::Block(lock_err) if !opts.dry_run => {
+            eprintln!("error: {lock_err}");
+            return Ok(CliTxOutcome::skipped(1));
+        }
+        LockDecision::Block(_) => {}
+    }
+
+    let mut warm_catalog = arch.and_then(|a| try_load_warm_catalog(&a.source_stamps(), cache_file));
+    let mut keys = Vec::with_capacity(packages.len());
+    for raw in packages {
+        let name = raw.strip_prefix("aur/").unwrap_or(raw.as_str());
+        let key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, name);
+        match aur.inspect(&key, &cancel).await {
+            Ok(_) => keys.push(key),
+            Err(BackendError::Cancelled) => return Err(color_eyre::eyre::eyre!("cancelled")),
+            Err(err) => {
+                // Only refresh the official catalog on the error path so stale cache stamps
+                // after an external pacman run still detect official-repo packages cleanly.
+                if warm_catalog.is_none()
+                    && let Some(a) = arch
+                {
+                    warm_catalog = load_or_sync_catalog(
+                        a,
+                        a.source_stamps(),
+                        cache_file,
+                        &crate::paths::detect_distro_id(),
+                        &cancel,
+                    )
+                    .await
+                    .ok()
+                    .map(|c| (*c).clone());
+                }
+                if let Some(cat) = &warm_catalog
+                    && let Some(official) = cat
+                        .packages
+                        .iter()
+                        .find(|p| p.key.backend != BackendId::Aur && p.key.name == name)
+                {
+                    eprintln!(
+                        "error: '{name}' is not in the AUR — it is in the official repo ({}/{}).",
+                        official.key.repo, official.key.name
+                    );
+                    eprintln!("Try: rig install {name}");
+                    return Ok(CliTxOutcome::skipped(1));
+                }
+                let msg = err.to_string();
+                if msg.to_ascii_lowercase().contains("not found") {
+                    eprintln!("error: '{name}' was not found in the AUR.");
+                } else {
+                    eprintln!("error: could not find '{name}' in the AUR: {msg}");
+                }
+                if let Ok(hits) = aur.search_aur(name, &cancel).await
+                    && !hits.is_empty()
+                {
+                    eprintln!("Did you mean:");
+                    for h in hits.iter().take(6) {
+                        eprintln!("  aur/{} {} — {}", h.key.name, h.version, h.desc);
+                    }
+                }
+                return Ok(CliTxOutcome::skipped(1));
+            }
+        }
+    }
+
+    let req = TxRequest {
+        install: keys,
+        remove: Vec::new(),
+        upgrade: false,
+    };
+    let plan = aur.plan_tx(&req, &cancel).await?;
+    print_plan_summary(&plan, opts.dry_run, opts.no_color);
+    if !plan.conflicts.is_empty() {
+        for c in &plan.conflicts {
+            eprintln!("conflict: {c}");
+        }
+        return Ok(CliTxOutcome::skipped(1));
+    }
+    if opts.dry_run {
+        return Ok(CliTxOutcome::skipped(0));
+    }
+    if !confirm_cli_plan(&[], opts.yes, opts.no_color)? {
+        tracing::info!(plan = %format_plan_marker_label(&plan), "CLI AUR install cancelled at confirmation prompt");
+        return Ok(CliTxOutcome::skipped(1));
+    }
+
+    let interactive = !opts.yes && io::stdin().is_terminal();
+    let cmd = aur.build_tx_command(
+        &plan,
+        &ExecOpts {
+            interactive,
+            no_color: opts.no_color,
+        },
+    );
+    let label = format_plan_marker_label(&plan);
+    let code = execute_unprivileged_cmd(&cmd, cfg, opts.no_color, true, state_dir, &label).await?;
+    Ok(CliTxOutcome::ran(code))
+}
+
+/// Queries official repos, AUR, and Flatpak together (`rig install --all <pkgs>`),
+/// disambiguating cleanly when multiple sources match.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cli_install_all(
+    backends: &HostBackends,
+    stamps: Vec<SourceStamp>,
+    cache_file: Option<&Path>,
+    state_dir: Option<&Path>,
+    distro_id: &str,
+    cfg: &Config,
+    packages: &[String],
+    opts: CliTxOpts,
+) -> color_eyre::Result<CliTxOutcome> {
+    let cancel = CancellationToken::new();
+    let primary = backends.primary_backend();
+    let catalog = match &primary {
+        Some(b) => {
+            Some(load_or_sync_catalog(b.as_ref(), stamps, cache_file, distro_id, &cancel).await?)
+        }
+        None => None,
+    };
+
+    let mut native_targets = Vec::new();
+    let mut aur_targets = Vec::new();
+    let mut flatpak_targets = Vec::new();
+
+    for raw in packages {
+        if let Some(name) = raw.strip_prefix("aur/") {
+            aur_targets.push(PkgKey::new(BackendId::Aur, "aur", PkgScope::System, name));
+            continue;
+        }
+        if let Some(app_id) = raw.strip_prefix("flatpak/") {
+            flatpak_targets.push(PkgKey::new(
+                BackendId::Flatpak,
+                "flatpak",
+                PkgScope::System,
+                app_id,
+            ));
+            continue;
+        }
+        if let Some((repo, name)) = raw.split_once('/') {
+            if let Some(cat) = &catalog
+                && let Some(pkg) = cat
+                    .packages
+                    .iter()
+                    .find(|p| p.key.repo.eq_ignore_ascii_case(repo) && p.key.name == name)
+            {
+                native_targets.push(pkg.key.clone());
+                continue;
+            }
+            if let Some(fp) = &backends.flatpak
+                && let Ok(remotes) = fp.list_remotes(&cancel).await
+                && let Some((_, scope)) = remotes.iter().find(|(r, _)| r.eq_ignore_ascii_case(repo))
+            {
+                flatpak_targets.push(PkgKey::new(BackendId::Flatpak, repo, *scope, name));
+                continue;
+            }
+            native_targets.push(PkgKey::new(
+                primary.as_ref().map_or(BackendId::Arch, |b| b.id()),
+                repo,
+                PkgScope::System,
+                name,
+            ));
+            continue;
+        }
+
+        // Bare query: search official catalog, AUR, and Flatpak concurrently.
+        let mut candidates: Vec<Package> = Vec::new();
+        if let Some(cat) = &catalog {
+            let exact: Vec<Package> = cat
+                .packages
+                .iter()
+                .filter(|p| p.key.name.eq_ignore_ascii_case(raw))
+                .cloned()
+                .collect();
+            if !exact.is_empty() {
+                candidates.extend(exact);
+            }
+        }
+        let aur_fut = async {
+            match &backends.aur {
+                Some(a) => a.search_aur(raw, &cancel).await.unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let fp_fut = async {
+            match &backends.flatpak {
+                Some(f) => f.search_flatpak(raw, &cancel).await.unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let (aur_matches, fp_matches) = tokio::join!(aur_fut, fp_fut);
+        let aur_exact: Vec<Package> = aur_matches
+            .iter()
+            .filter(|p| p.key.name.eq_ignore_ascii_case(raw))
+            .cloned()
+            .collect();
+        if !aur_exact.is_empty() {
+            candidates.extend(aur_exact);
+        }
+        let fp_exact: Vec<Package> = fp_matches
+            .iter()
+            .filter(|p| p.key.name.eq_ignore_ascii_case(raw))
+            .cloned()
+            .collect();
+        if !fp_exact.is_empty() {
+            candidates.extend(fp_exact);
+        }
+
+        if candidates.is_empty() {
+            // Fall back to top fuzzy/search matches so the user can pick instead of getting a dead end.
+            if let Some(cat) = &catalog {
+                candidates.extend(
+                    search_catalog_sync(cat, SearchConfig::default(), raw)
+                        .into_iter()
+                        .take(5),
+                );
+            }
+            candidates.extend(aur_matches.into_iter().take(5));
+            candidates.extend(fp_matches.into_iter().take(5));
+        }
+
+        if candidates.is_empty() {
+            eprintln!(
+                "error: no package matching '{raw}' found in official repos, AUR, or Flatpak."
+            );
+            return Ok(CliTxOutcome::skipped(1));
+        }
+
+        let picked = if candidates.len() == 1 {
+            vec![candidates[0].key.clone()]
+        } else {
+            prompt_pick_candidates(raw, &candidates)?
+        };
+        if picked.is_empty() {
+            println!("Cancelled.");
+            return Ok(CliTxOutcome::skipped(1));
+        }
+        for key in picked {
+            match key.backend {
+                BackendId::Aur => aur_targets.push(key),
+                BackendId::Flatpak => flatpak_targets.push(key),
+                _ => native_targets.push(key),
+            }
+        }
+    }
+
+    let mut exit_code = 0;
+    let mut executed = false;
+    if !native_targets.is_empty() {
+        let outcome = execute_native_install(
+            backends,
+            cache_file,
+            state_dir,
+            distro_id,
+            cfg,
+            native_targets,
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+        if exit_code != 0 {
+            return Ok(CliTxOutcome {
+                exit_code,
+                executed,
+            });
+        }
+    }
+    if !aur_targets.is_empty() {
+        let helper = backends
+            .aur
+            .as_deref()
+            .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found in $PATH"))?;
+        let names: Vec<String> = aur_targets.iter().map(|k| k.name.to_string()).collect();
+        let outcome = run_cli_install_aur(
+            backends.arch.as_deref(),
+            helper,
+            cache_file,
+            state_dir,
+            cfg,
+            &names,
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+        if exit_code != 0 {
+            return Ok(CliTxOutcome {
+                exit_code,
+                executed,
+            });
+        }
+    }
+    if !flatpak_targets.is_empty() {
+        let fp = backends
+            .flatpak
+            .as_deref()
+            .ok_or_else(|| color_eyre::eyre::eyre!("flatpak is not installed"))?;
+        let outcome = run_cli_flatpak_tx(
+            fp,
+            state_dir,
+            cfg,
+            TxRequest {
+                install: flatpak_targets,
+                remove: Vec::new(),
+                upgrade: false,
+            },
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+    }
+    Ok(CliTxOutcome {
+        exit_code,
+        executed,
+    })
+}
+
+fn prompt_pick_candidates(query: &str, candidates: &[Package]) -> color_eyre::Result<Vec<PkgKey>> {
+    println!("Multiple matches for '{query}':");
+    for (idx, pkg) in candidates.iter().enumerate() {
+        let tag = if pkg.installed { " [installed]" } else { "" };
+        println!(
+            "  [{}] {} {}{} — {}",
+            idx + 1,
+            format_source_tag(&pkg.key),
+            pkg.version,
+            tag,
+            pkg.desc
+        );
+    }
+    if !io::stdin().is_terminal() {
+        eprintln!(
+            "error: '{query}' is ambiguous in non-interactive mode; specify an explicit target (e.g. repo/name, aur/name, or flatpak/app-id)."
+        );
+        return Ok(Vec::new());
+    }
+    eprint!("Select package number(s) (e.g. 1 or 1 3, Enter to cancel): ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("q") {
+        return Ok(Vec::new());
+    }
+    let mut chosen = Vec::new();
+    for tok in trimmed.split([',', ' ']).filter(|s| !s.is_empty()) {
+        let num: usize = tok
+            .parse()
+            .map_err(|_| color_eyre::eyre::eyre!("Invalid selection '{tok}'"))?;
+        let pkg = candidates
+            .get(num.saturating_sub(1))
+            .filter(|_| num >= 1)
+            .ok_or_else(|| color_eyre::eyre::eyre!("Selection {num} out of range"))?;
+        chosen.push(pkg.key.clone());
+    }
+    Ok(chosen)
+}
+
+async fn execute_native_install(
+    backends: &HostBackends,
+    cache_file: Option<&Path>,
+    state_dir: Option<&Path>,
+    distro_id: &str,
+    cfg: &Config,
+    keys: Vec<PkgKey>,
+    opts: CliTxOpts,
+) -> color_eyre::Result<CliTxOutcome> {
+    if let Some(arch) = &backends.arch {
+        run_cli_tx(
+            arch,
+            backends.aur.as_deref(),
+            cache_file,
+            state_dir,
+            distro_id,
+            cfg,
+            |_| TxRequest {
+                install: keys,
+                remove: Vec::new(),
+                upgrade: false,
+            },
+            opts,
+        )
+        .await
+    } else if let Some(apt) = &backends.apt {
+        run_cli_non_arch_tx(
+            apt.as_ref(),
+            Some(apt.as_ref()),
+            state_dir,
+            cfg,
+            TxRequest {
+                install: keys,
+                remove: Vec::new(),
+                upgrade: false,
+            },
+            opts,
+        )
+        .await
+    } else if let Some(dnf) = &backends.dnf {
+        run_cli_non_arch_tx(
+            dnf.as_ref(),
+            None,
+            state_dir,
+            cfg,
+            TxRequest {
+                install: keys,
+                remove: Vec::new(),
+                upgrade: false,
+            },
+            opts,
+        )
+        .await
+    } else {
+        Err(color_eyre::eyre::eyre!(
+            "No native package manager available"
+        ))
+    }
+}
+
+pub async fn run_cli_flatpak_tx(
+    fp: &FlatpakBackend,
+    state_dir: Option<&Path>,
+    cfg: &Config,
+    req: TxRequest,
+    opts: CliTxOpts,
+) -> color_eyre::Result<CliTxOutcome> {
+    let cancel = CancellationToken::new();
+    let plan = fp.plan_tx(&req, &cancel).await?;
+    if plan.to_install.is_empty()
+        && plan.to_upgrade.is_empty()
+        && plan.to_remove.is_empty()
+        && plan.conflicts.is_empty()
+        && !req.upgrade
+    {
+        println!("Nothing to apply.");
+        return Ok(CliTxOutcome::skipped(0));
+    }
+    print_plan_summary(&plan, opts.dry_run, opts.no_color);
+    if !plan.conflicts.is_empty() {
+        for c in &plan.conflicts {
+            eprintln!("conflict: {c}");
+        }
+        return Ok(CliTxOutcome::skipped(1));
+    }
+    if opts.dry_run {
+        return Ok(CliTxOutcome::skipped(0));
+    }
+    if !confirm_cli_plan(&[], opts.yes, opts.no_color)? {
+        tracing::info!(plan = %format_plan_marker_label(&plan), "CLI flatpak tx cancelled at confirmation prompt");
+        return Ok(CliTxOutcome::skipped(1));
+    }
+    let exec_opts = ExecOpts {
+        interactive: false,
+        no_color: opts.no_color,
+    };
+    let cmds = fp.build_tx_commands(&plan, &exec_opts);
+    let label = format_plan_marker_label(&plan);
+    let mut exit_code = 0;
+    for cmd in cmds {
+        exit_code =
+            execute_unprivileged_cmd(&cmd, cfg, opts.no_color, true, state_dir, &label).await?;
+        if exit_code != 0 {
+            break;
+        }
+    }
+    Ok(CliTxOutcome::ran(exit_code))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cli_remove_aur(
+    arch: &ArchBackend,
+    aur: &AurBackend,
+    cache_file: Option<&Path>,
+    state_dir: Option<&Path>,
+    distro_id: &str,
+    cfg: &Config,
+    packages: &[String],
+    opts: CliTxOpts,
+) -> color_eyre::Result<CliTxOutcome> {
+    let cancel = CancellationToken::new();
+    let catalog =
+        load_or_sync_catalog(arch, arch.source_stamps(), cache_file, distro_id, &cancel).await?;
+    let keys: Vec<PkgKey> = packages
+        .iter()
+        .map(|raw| {
+            let name = raw.strip_prefix("aur/").unwrap_or(raw.as_str());
+            PkgKey::new(BackendId::Aur, "aur", PkgScope::System, name)
+        })
+        .collect();
+    let plan = aur
+        .plan_tx(
+            &TxRequest {
+                install: Vec::new(),
+                remove: keys,
+                upgrade: false,
+            },
+            &cancel,
+        )
+        .await?;
+    print_plan_summary(&plan, opts.dry_run, opts.no_color);
+    if opts.dry_run {
+        return Ok(CliTxOutcome::skipped(0));
+    }
+    let protected = protected_targets_for_plan(arch, &catalog, &plan);
+    if !confirm_cli_plan(&protected, opts.yes, opts.no_color)? {
+        tracing::info!(plan = %format_plan_marker_label(&plan), "CLI AUR remove cancelled at confirmation prompt");
+        return Ok(CliTxOutcome::skipped(1));
+    }
+    let cmd = aur.build_tx_command(
+        &plan,
+        &ExecOpts {
+            interactive: !opts.yes && io::stdin().is_terminal(),
+            no_color: opts.no_color,
+        },
+    );
+    let label = format_plan_marker_label(&plan);
+    let code = execute_unprivileged_cmd(&cmd, cfg, opts.no_color, true, state_dir, &label).await?;
+    Ok(CliTxOutcome::ran(code))
+}
+
+pub async fn run_cli_update_aur(
+    aur: &AurBackend,
+    state_dir: Option<&Path>,
+    cfg: &Config,
+    opts: CliTxOpts,
+) -> color_eyre::Result<CliTxOutcome> {
+    let cancel = CancellationToken::new();
+    let plan = aur
+        .plan_tx(
+            &TxRequest {
+                install: Vec::new(),
+                remove: Vec::new(),
+                upgrade: true,
+            },
+            &cancel,
+        )
+        .await?;
+    print_plan_summary(&plan, opts.dry_run, opts.no_color);
+    if opts.dry_run {
+        return Ok(CliTxOutcome::skipped(0));
+    }
+    if !confirm_cli_plan(&[], opts.yes, opts.no_color)? {
+        tracing::info!(plan = %format_plan_marker_label(&plan), "CLI AUR update cancelled at confirmation prompt");
+        return Ok(CliTxOutcome::skipped(1));
+    }
+    let cmd = aur.build_tx_command(
+        &plan,
+        &ExecOpts {
+            interactive: !opts.yes && io::stdin().is_terminal(),
+            no_color: opts.no_color,
+        },
+    );
+    let label = format_plan_marker_label(&plan);
+    let code = execute_unprivileged_cmd(&cmd, cfg, opts.no_color, true, state_dir, &label).await?;
+    Ok(CliTxOutcome::ran(code))
+}
+
+pub async fn run_cli_update_all(
+    backends: &HostBackends,
+    cache_file: Option<&Path>,
+    state_dir: Option<&Path>,
+    distro_id: &str,
+    cfg: &Config,
+    opts: CliTxOpts,
+) -> color_eyre::Result<CliTxOutcome> {
+    let mut exit_code = 0;
+    let mut executed = false;
+    if let Some(arch) = &backends.arch {
+        let outcome = run_cli_tx(
+            arch,
+            backends.aur.as_deref(),
+            cache_file,
+            state_dir,
+            distro_id,
+            cfg,
+            |_| TxRequest {
+                install: Vec::new(),
+                remove: Vec::new(),
+                upgrade: true,
+            },
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+    } else if let Some(apt) = &backends.apt {
+        let outcome = run_cli_non_arch_tx(
+            apt.as_ref(),
+            Some(apt.as_ref()),
+            state_dir,
+            cfg,
+            TxRequest {
+                install: Vec::new(),
+                remove: Vec::new(),
+                upgrade: true,
+            },
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+    } else if let Some(dnf) = &backends.dnf {
+        let outcome = run_cli_non_arch_tx(
+            dnf.as_ref(),
+            None,
+            state_dir,
+            cfg,
+            TxRequest {
+                install: Vec::new(),
+                remove: Vec::new(),
+                upgrade: true,
+            },
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+    }
+    if exit_code != 0 {
+        return Ok(CliTxOutcome {
+            exit_code,
+            executed,
+        });
+    }
+    if let Some(aur) = &backends.aur {
+        let outcome = run_cli_update_aur(aur, state_dir, cfg, opts).await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+        if exit_code != 0 {
+            return Ok(CliTxOutcome {
+                exit_code,
+                executed,
+            });
+        }
+    }
+    if let Some(fp) = &backends.flatpak {
+        let outcome = run_cli_flatpak_tx(
+            fp,
+            state_dir,
+            cfg,
+            TxRequest {
+                install: Vec::new(),
+                remove: Vec::new(),
+                upgrade: true,
+            },
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+    }
+    Ok(CliTxOutcome {
+        exit_code,
+        executed,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cli_remove_all(
+    backends: &HostBackends,
+    stamps: Vec<SourceStamp>,
+    cache_file: Option<&Path>,
+    state_dir: Option<&Path>,
+    distro_id: &str,
+    cfg: &Config,
+    packages: &[String],
+    opts: CliTxOpts,
+) -> color_eyre::Result<CliTxOutcome> {
+    let cancel = CancellationToken::new();
+    let primary = backends.primary_backend();
+    let catalog = match &primary {
+        Some(b) => {
+            Some(load_or_sync_catalog(b.as_ref(), stamps, cache_file, distro_id, &cancel).await?)
+        }
+        None => None,
+    };
+    let fp_installed = match &backends.flatpak {
+        Some(f) => f
+            .sync_snapshot(&QueryContext::new(), &cancel)
+            .await
+            .map(|s| s.packages)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    let mut native_rm = Vec::new();
+    let mut fp_rm = Vec::new();
+    for raw in packages {
+        if let Some(app_id) = raw.strip_prefix("flatpak/") {
+            if let Some(pkg) = fp_installed.iter().find(|p| p.key.name == app_id) {
+                fp_rm.push(pkg.key.clone());
+            } else {
+                fp_rm.push(PkgKey::new(
+                    BackendId::Flatpak,
+                    "flatpak",
+                    PkgScope::System,
+                    app_id,
+                ));
+            }
+            continue;
+        }
+        if let Some(name) = raw.strip_prefix("aur/") {
+            native_rm.push(PkgKey::new(
+                BackendId::Arch,
+                "local",
+                PkgScope::System,
+                name,
+            ));
+            continue;
+        }
+        if let Some(cat) = &catalog
+            && cat
+                .packages
+                .iter()
+                .any(|p| p.installed && p.key.name == raw.as_str())
+        {
+            native_rm.extend(resolve_pkg_keys(
+                cat,
+                std::slice::from_ref(raw),
+                true,
+                primary.as_ref().map_or(BackendId::Arch, |b| b.id()),
+            ));
+            continue;
+        }
+        if let Some(pkg) = fp_installed.iter().find(|p| p.key.name == raw.as_str()) {
+            fp_rm.push(pkg.key.clone());
+            continue;
+        }
+        native_rm.push(PkgKey::new(
+            primary.as_ref().map_or(BackendId::Arch, |b| b.id()),
+            "",
+            PkgScope::System,
+            raw.as_str(),
+        ));
+    }
+
+    let mut exit_code = 0;
+    let mut executed = false;
+    if !native_rm.is_empty() {
+        let outcome = if let Some(arch) = &backends.arch {
+            run_cli_tx(
+                arch,
+                backends.aur.as_deref(),
+                cache_file,
+                state_dir,
+                distro_id,
+                cfg,
+                |_| TxRequest {
+                    install: Vec::new(),
+                    remove: native_rm,
+                    upgrade: false,
+                },
+                opts,
+            )
+            .await?
+        } else if let Some(apt) = &backends.apt {
+            run_cli_non_arch_tx(
+                apt.as_ref(),
+                Some(apt.as_ref()),
+                state_dir,
+                cfg,
+                TxRequest {
+                    install: Vec::new(),
+                    remove: native_rm,
+                    upgrade: false,
+                },
+                opts,
+            )
+            .await?
+        } else if let Some(dnf) = &backends.dnf {
+            run_cli_non_arch_tx(
+                dnf.as_ref(),
+                None,
+                state_dir,
+                cfg,
+                TxRequest {
+                    install: Vec::new(),
+                    remove: native_rm,
+                    upgrade: false,
+                },
+                opts,
+            )
+            .await?
+        } else {
+            CliTxOutcome::skipped(0)
+        };
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+        if exit_code != 0 {
+            return Ok(CliTxOutcome {
+                exit_code,
+                executed,
+            });
+        }
+    }
+    if !fp_rm.is_empty()
+        && let Some(fp) = &backends.flatpak
+    {
+        let outcome = run_cli_flatpak_tx(
+            fp,
+            state_dir,
+            cfg,
+            TxRequest {
+                install: Vec::new(),
+                remove: fp_rm,
+                upgrade: false,
+            },
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+    }
+    Ok(CliTxOutcome {
+        exit_code,
+        executed,
+    })
+}
+
+async fn execute_unprivileged_cmd(
+    cmd: &rig_backends::CommandSpec,
+    cfg: &Config,
+    no_color: bool,
+    interactive_pty: bool,
+    state_dir: Option<&Path>,
+    marker_label: &str,
+) -> color_eyre::Result<i32> {
+    let term_size = crossterm::terminal::size().unwrap_or((100, 30));
+    let (pty_spec, _) = wrap_command_with_privilege(
+        cmd,
+        cfg,
+        None,
+        cfg.general.scrollback_rows,
+        no_color,
+        term_size,
+    )
+    .map_err(|e| color_eyre::eyre::eyre!(e))?;
+    if !marker_label.is_empty() {
+        crate::ops::write_active_run_marker(state_dir, marker_label);
+    }
+    let code = spawn_and_stream_pty(pty_spec, interactive_pty, None).await;
+    if !marker_label.is_empty() {
+        crate::ops::clear_active_run_marker(state_dir);
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zsh_completion_hides_aur_and_exec_off_arch() {
+        let deb = render_zsh_completion(false, false);
+        assert!(!deb.to_ascii_lowercase().contains("aur"));
+        assert!(!deb.contains("--all"));
+        assert!(!deb.contains("exec:"));
+
+        let deb_fp = render_zsh_completion(false, true);
+        assert!(!deb_fp.to_ascii_lowercase().contains("aur"));
+        assert!(deb_fp.contains("--all)"));
+        assert!(!deb_fp.contains("exec:"));
+
+        let arch = render_zsh_completion(true, true);
+        assert!(arch.contains("--aur|--all)"));
+        assert!(arch.contains("(--aur, --all)"));
+        assert!(!arch.contains("exec:"));
+    }
+}

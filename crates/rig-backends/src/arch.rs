@@ -140,6 +140,26 @@ impl ArchBackend {
                 Err(_) => {}
             }
         }
+        // Without `expac`, `pacman -Si` provides real descriptions, download sizes, and
+        // installed sizes for all sync packages in a single local call (cached in rkyv).
+        let si_args = vec![
+            "--color".to_string(),
+            "never".to_string(),
+            "-Si".to_string(),
+        ];
+        match self
+            .run_cached(ctx, &self.cfg.pacman_bin, &si_args, &[0], cancel)
+            .await
+        {
+            Ok(out) => {
+                let parsed = parse_pacman_si_output(&out.stdout);
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+            Err(_) => {}
+        }
         let args = vec![
             "--color".to_string(),
             "never".to_string(),
@@ -155,7 +175,14 @@ impl ArchBackend {
         &self,
         ctx: &QueryContext,
         cancel: &CancellationToken,
-    ) -> Result<(Vec<(String, String)>, HashMap<String, ByteSize>), BackendError> {
+    ) -> Result<
+        (
+            Vec<(String, String)>,
+            HashMap<String, ByteSize>,
+            HashMap<String, CompactString>,
+        ),
+        BackendError,
+    > {
         let q_fut = async {
             let args = vec!["--color".to_string(), "never".to_string(), "-Q".to_string()];
             let out = self
@@ -174,20 +201,33 @@ impl ArchBackend {
             Ok(parse_name_version_lines(&out.stdout))
         };
 
-        let size_fut = async {
-            let Some(expac) = &self.cfg.expac_bin else {
-                return Ok::<HashMap<String, ByteSize>, BackendError>(HashMap::new());
-            };
-            let args = vec!["-Q".to_string(), "%n\t%m".to_string()];
-            match self.run_cached(ctx, expac, &args, &[0], cancel).await {
-                Ok(out) => Ok(parse_expac_installed_sizes(&out.stdout)),
+        let meta_fut = async {
+            if let Some(expac) = &self.cfg.expac_bin {
+                let args = vec!["-Q".to_string(), "%n\t%m\t%d".to_string()];
+                match self.run_cached(ctx, expac, &args, &[0], cancel).await {
+                    Ok(out) => return Ok(parse_expac_installed_meta(&out.stdout)),
+                    Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+                    Err(_) => {}
+                }
+            }
+            let args = vec![
+                "--color".to_string(),
+                "never".to_string(),
+                "-Qi".to_string(),
+            ];
+            match self
+                .run_cached(ctx, &self.cfg.pacman_bin, &args, &[0, 1], cancel)
+                .await
+            {
+                Ok(out) if out.exit_code == 0 => Ok(parse_pacman_qi_metadata(&out.stdout)),
                 Err(BackendError::Cancelled) => Err(BackendError::Cancelled),
-                Err(_) => Ok(HashMap::new()),
+                _ => Ok((HashMap::new(), HashMap::new())),
             }
         };
 
-        let (installed_res, sizes_res) = tokio::join!(q_fut, size_fut);
-        Ok((installed_res?, sizes_res?))
+        let (installed_res, meta_res) = tokio::join!(q_fut, meta_fut);
+        let (sizes, descs) = meta_res?;
+        Ok((installed_res?, sizes, descs))
     }
 
     async fn query_name_set(
@@ -237,6 +277,27 @@ impl ArchBackend {
             )));
         }
         Ok(parse_updates_lines(&out.stdout))
+    }
+
+    async fn resolve_repos_for_plan(
+        &self,
+        ctx: &QueryContext,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<String>, Vec<Package>, HashMap<String, String>), BackendError> {
+        let (repo_order_res, sync_res, installed_res) = tokio::join!(
+            self.query_repo_order(ctx, cancel),
+            self.query_sync_packages(ctx, cancel),
+            self.query_installed_versions(ctx, cancel),
+        );
+        let repo_order = match repo_order_res {
+            Ok(order) => order,
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+            Err(_) => Vec::new(),
+        };
+        let sync_packages = sync_res?;
+        let (installed_versions, _, _) = installed_res?;
+        let installed_map = installed_versions.into_iter().collect();
+        Ok((repo_order, sync_packages, installed_map))
     }
 
     /// Runs `checkupdates --nocolor` safely without touching `/var/lib/pacman/sync`,
@@ -327,7 +388,7 @@ impl Backend for ArchBackend {
             Err(_) => Vec::new(),
         };
         let sync_packages = sync_res?;
-        let (installed_versions, installed_sizes) = installed_res?;
+        let (installed_versions, installed_sizes, installed_descs) = installed_res?;
         let explicit = explicit_res?;
         let foreign = foreign_res?;
         let orphans = orphan_res?;
@@ -338,6 +399,7 @@ impl Backend for ArchBackend {
             sync_packages,
             &installed_versions,
             &installed_sizes,
+            &installed_descs,
             &explicit,
             &foreign,
             &orphans,
@@ -360,6 +422,7 @@ impl Backend for ArchBackend {
                 "--color".to_string(),
                 "never".to_string(),
                 "-Qi".to_string(),
+                "--".to_string(),
                 key.name.to_string(),
             ]
         } else {
@@ -367,6 +430,7 @@ impl Backend for ArchBackend {
                 "--color".to_string(),
                 "never".to_string(),
                 "-Si".to_string(),
+                "--".to_string(),
                 format!("{}/{}", key.repo, key.name),
             ]
         };
@@ -380,6 +444,7 @@ impl Backend for ArchBackend {
                     "--color".to_string(),
                     "never".to_string(),
                     "-Qi".to_string(),
+                    "--".to_string(),
                     key.name.to_string(),
                 ];
                 run_capture(&self.cfg.pacman_bin, &fallback, &[0], cancel).await?
@@ -404,17 +469,48 @@ impl Backend for ArchBackend {
         }
         let mut download_bytes: u64 = 0;
         let mut saw_download_size = false;
+        let ctx = QueryContext::new();
 
         if req.upgrade {
-            let ctx = QueryContext::new();
             let updates = self.query_updates_map(&ctx, cancel).await?;
-            for name in updates.keys() {
-                plan.to_upgrade.push(PkgKey::new(
-                    BackendId::Arch,
-                    "sync",
-                    PkgScope::System,
-                    name.as_str(),
-                ));
+            if !updates.is_empty() {
+                let lookup = match self.resolve_repos_for_plan(&ctx, cancel).await {
+                    Ok(data) => Some(data),
+                    Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+                    Err(_) => None,
+                };
+                if let Some((repo_order, sync_packages, installed_map)) = &lookup {
+                    let repo_rank: HashMap<&str, usize> = repo_order
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, r)| (r.as_str(), idx))
+                        .collect();
+                    let by_name = build_sync_repo_index(&repo_rank, sync_packages);
+                    for name in updates.keys() {
+                        let repo = resolve_installed_repo(
+                            name.as_str(),
+                            installed_map.get(name.as_str()).map(String::as_str),
+                            false,
+                            &by_name,
+                        )
+                        .unwrap_or("sync");
+                        plan.to_upgrade.push(PkgKey::new(
+                            BackendId::Arch,
+                            repo,
+                            PkgScope::System,
+                            name.as_str(),
+                        ));
+                    }
+                } else {
+                    for name in updates.keys() {
+                        plan.to_upgrade.push(PkgKey::new(
+                            BackendId::Arch,
+                            "sync",
+                            PkgScope::System,
+                            name.as_str(),
+                        ));
+                    }
+                }
             }
         }
 
@@ -424,8 +520,10 @@ impl Backend for ArchBackend {
                 "--color".to_string(),
                 "never".to_string(),
                 "-Sp".to_string(),
+                "--needed".to_string(),
                 "--print-format".to_string(),
                 "%r %n %v %s".to_string(),
+                "--".to_string(),
             ];
             for key in &req.install {
                 if key.repo.is_empty() || key.repo == "local" || key.repo == "sync" {
@@ -464,12 +562,19 @@ impl Backend for ArchBackend {
 
         let mut remove_candidates: Vec<Package> = Vec::new();
         if !req.remove.is_empty() {
+            let req_remove_repos: HashMap<&str, &str> = req
+                .remove
+                .iter()
+                .filter(|k| !k.repo.is_empty() && k.repo != "sync")
+                .map(|k| (k.name.as_str(), k.repo.as_str()))
+                .collect();
             let mut args = vec![
                 "--color".to_string(),
                 "never".to_string(),
                 "-Rp".to_string(),
                 "--print-format".to_string(),
                 "%n %v %s".to_string(),
+                "--".to_string(),
             ];
             for key in &req.remove {
                 args.push(key.name.to_string());
@@ -497,13 +602,56 @@ impl Backend for ArchBackend {
                     });
                 }
             } else {
-                for line in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    let mut parts = line.split_whitespace();
-                    let Some(name) = parts.next() else {
-                        continue;
+                let rows: Vec<(String, Option<CompactString>)> = out
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .filter_map(|line| {
+                        let mut parts = line.split_whitespace();
+                        let name = parts.next()?.to_owned();
+                        let ver = parts.next().map(CompactString::new);
+                        Some((name, ver))
+                    })
+                    .collect();
+                let needs_lookup = rows
+                    .iter()
+                    .any(|(name, _)| !req_remove_repos.contains_key(name.as_str()));
+                let lookup = if needs_lookup {
+                    match self.resolve_repos_for_plan(&ctx, cancel).await {
+                        Ok(data) => Some(data),
+                        Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                let repo_rank: HashMap<&str, usize> = lookup
+                    .as_ref()
+                    .map(|(order, _, _)| {
+                        order
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, r)| (r.as_str(), idx))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let by_name = lookup
+                    .as_ref()
+                    .map(|(_, sync_pkgs, _)| build_sync_repo_index(&repo_rank, sync_pkgs))
+                    .unwrap_or_default();
+
+                for (name, ver) in rows {
+                    let repo = if let Some(&known) = req_remove_repos.get(name.as_str()) {
+                        known
+                    } else {
+                        let inst_ver = lookup
+                            .as_ref()
+                            .and_then(|(_, _, inst)| inst.get(&name).map(String::as_str))
+                            .or(ver.as_deref());
+                        resolve_installed_repo(&name, inst_ver, false, &by_name).unwrap_or("local")
                     };
-                    let ver = parts.next().map(CompactString::new);
-                    let key = PkgKey::new(BackendId::Arch, "local", PkgScope::System, name);
+                    let key = PkgKey::new(BackendId::Arch, repo, PkgScope::System, name.as_str());
                     plan.to_remove.push(key.clone());
                     remove_candidates.push(Package {
                         key,
@@ -561,17 +709,22 @@ impl Backend for ArchBackend {
         };
         if !plan.to_upgrade.is_empty() {
             args.push("-Syu".to_string());
-            for key in install_args {
-                args.push(format_install_target(key));
+            if !install_args.is_empty() {
+                args.push("--".to_string());
+                for key in install_args {
+                    args.push(format_install_target(key));
+                }
             }
         } else if !plan.to_install.is_empty() || !plan.explicit_targets.is_empty() {
             args.push("-S".to_string());
             args.push("--needed".to_string());
+            args.push("--".to_string());
             for key in install_args {
                 args.push(format_install_target(key));
             }
         } else if !plan.to_remove.is_empty() {
             args.push("-R".to_string());
+            args.push("--".to_string());
             for key in &plan.to_remove {
                 args.push(key.name.to_string());
             }
@@ -593,11 +746,16 @@ impl Backend for ArchBackend {
     }
 
     fn check_locks(&self) -> LockStatus {
-        rig_exec::check_pacman_lock(&self.cfg.lock_path)
+        let path = if self.cfg.lock_path == Path::new("/var/lib/pacman/db.lck") {
+            PacmanConfInfo::probe_system().db_lock_path()
+        } else {
+            self.cfg.lock_path.clone()
+        };
+        rig_exec::check_pacman_lock(&path)
     }
 
     fn protected_packages(&self, installed: &[Package]) -> BTreeSet<PkgKey> {
-        let mut protected_names: BTreeSet<&str> = [
+        let mut protected_names: BTreeSet<String> = [
             "pacman",
             "glibc",
             "systemd",
@@ -611,9 +769,15 @@ impl Backend for ArchBackend {
             "linux-cachyos-lts",
         ]
         .into_iter()
+        .map(ToOwned::to_owned)
         .collect();
         for extra in &self.cfg.extra_protected {
-            protected_names.insert(extra.as_str());
+            protected_names.insert(extra.clone());
+        }
+        if self.cfg.pacman_conf_bin.is_some() {
+            for hold in PacmanConfInfo::probe_system().hold_pkgs {
+                protected_names.insert(hold);
+            }
         }
 
         let kernel_rel = crate::util::running_kernel_release();
@@ -663,6 +827,8 @@ fn format_install_target(key: &PkgKey) -> String {
 #[derive(Debug, Default)]
 pub struct PacmanProgressExtractor {
     current_pkg: Option<PkgKey>,
+    max_step_seen: Option<u64>,
+    seen_single_pkgs: BTreeSet<CompactString>,
 }
 
 impl ProgressExtractor for PacmanProgressExtractor {
@@ -674,7 +840,7 @@ impl ProgressExtractor for PacmanProgressExtractor {
 
         let observed_at = state.elapsed;
 
-        // UNVERIFIED: `:: Synchronizing package databases...` (no `-Syu` fixture recorded yet).
+        // Verified against Arch Linux container `pacman -Syu` capture (`:: Synchronizing package databases...`).
         if trimmed.starts_with(":: Synchronizing package databases") {
             set_phase_active(state, PhaseKind::Sync, "Syncing databases");
             return;
@@ -744,8 +910,14 @@ impl ProgressExtractor for PacmanProgressExtractor {
             return;
         }
 
-        // UNVERIFIED: multi-package `( 1/12) installing foo` / `upgrading bar` / `removing baz`.
+        // Verified against Arch Linux container 14-package `-Syu` capture (`( 1/14) upgrading ...`).
         if let Some((done, total, pkg_name)) = parse_pacman_package_step_line(trimmed) {
+            // Skip rows already processed on previous VT snapshot rescans so earlier rows never
+            // prematurely mark the current in-progress package as Done.
+            if self.max_step_seen.is_some_and(|prev| done <= prev) {
+                return;
+            }
+            self.max_step_seen = Some(done);
             if matches!(
                 state
                     .phases
@@ -776,7 +948,12 @@ impl ProgressExtractor for PacmanProgressExtractor {
 
         // Verified against `tests/fixtures/pacman/{install,remove}-figlet.bytes`:
         // single-package lines omit `(n/m)` and print `installing figlet...` / `removing figlet...`.
-        if let Some(pkg_name) = parse_pacman_single_package_step_line(trimmed) {
+        if self.max_step_seen.is_none()
+            && let Some(pkg_name) = parse_pacman_single_package_step_line(trimmed)
+        {
+            if !self.seen_single_pkgs.insert(CompactString::new(pkg_name)) {
+                return;
+            }
             if matches!(
                 state
                     .phases
@@ -980,17 +1157,243 @@ fn parse_name_version_lines(stdout: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn parse_expac_installed_sizes(stdout: &str) -> HashMap<String, ByteSize> {
-    let mut map = HashMap::new();
-    for line in stdout.lines() {
-        let Some((name, size_s)) = line.split_once('\t') else {
+/// Parses `pacman --color never -Si` output into [`Package`] records including real
+/// descriptions, download sizes, and installed sizes (used when `expac` is not installed).
+#[must_use]
+pub fn parse_pacman_si_output(stdout: &str) -> Vec<Package> {
+    let mut pkgs = Vec::new();
+    let mut repo = String::new();
+    let mut name = String::new();
+    let mut ver = String::new();
+    let mut desc = String::new();
+    let mut download_size: Option<ByteSize> = None;
+    let mut installed_size: Option<ByteSize> = None;
+    let mut in_desc = false;
+
+    let flush = |pkgs: &mut Vec<Package>,
+                 repo: &mut String,
+                 name: &mut String,
+                 ver: &mut String,
+                 desc: &mut String,
+                 download_size: &mut Option<ByteSize>,
+                 installed_size: &mut Option<ByteSize>,
+                 in_desc: &mut bool| {
+        if !repo.is_empty() && !name.is_empty() && !ver.is_empty() {
+            let trimmed_desc = desc.trim();
+            let clean_desc = if trimmed_desc == "None" {
+                ""
+            } else {
+                trimmed_desc
+            };
+            pkgs.push(Package {
+                key: PkgKey::new(
+                    BackendId::Arch,
+                    repo.as_str(),
+                    PkgScope::System,
+                    name.as_str(),
+                ),
+                version: CompactString::new(ver.as_str()),
+                installed_version: None,
+                desc: CompactString::new(clean_desc),
+                installed_size: *installed_size,
+                download_size: *download_size,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            });
+        }
+        repo.clear();
+        name.clear();
+        ver.clear();
+        desc.clear();
+        *download_size = None;
+        *installed_size = None;
+        *in_desc = false;
+    };
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            flush(
+                &mut pkgs,
+                &mut repo,
+                &mut name,
+                &mut ver,
+                &mut desc,
+                &mut download_size,
+                &mut installed_size,
+                &mut in_desc,
+            );
+            continue;
+        }
+        if line.starts_with(' ') {
+            if in_desc {
+                let cont = line.trim();
+                if !cont.is_empty() {
+                    if !desc.is_empty() {
+                        desc.push(' ');
+                    }
+                    desc.push_str(cont);
+                }
+            }
+            continue;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            in_desc = false;
             continue;
         };
-        if let Ok(bytes) = size_s.trim().parse::<u64>() {
-            map.insert(name.to_string(), ByteSize(bytes));
+        let val = val.trim();
+        in_desc = false;
+        match key.trim() {
+            "Repository" => {
+                repo.clear();
+                repo.push_str(val);
+            }
+            "Name" => {
+                name.clear();
+                name.push_str(val);
+            }
+            "Version" => {
+                ver.clear();
+                ver.push_str(val);
+            }
+            "Description" => {
+                desc.clear();
+                desc.push_str(val);
+                in_desc = true;
+            }
+            "Download Size" => download_size = parse_bytes(val).ok(),
+            "Installed Size" => installed_size = parse_bytes(val).ok(),
+            _ => {}
         }
     }
-    map
+    flush(
+        &mut pkgs,
+        &mut repo,
+        &mut name,
+        &mut ver,
+        &mut desc,
+        &mut download_size,
+        &mut installed_size,
+        &mut in_desc,
+    );
+    pkgs
+}
+
+/// Parses `pacman --color never -Qi` output into installed-size and description maps.
+#[must_use]
+pub fn parse_pacman_qi_metadata(
+    stdout: &str,
+) -> (HashMap<String, ByteSize>, HashMap<String, CompactString>) {
+    let mut sizes = HashMap::new();
+    let mut descs = HashMap::new();
+    let mut name = String::new();
+    let mut desc = String::new();
+    let mut installed_size: Option<ByteSize> = None;
+    let mut in_desc = false;
+
+    let flush = |sizes: &mut HashMap<String, ByteSize>,
+                 descs: &mut HashMap<String, CompactString>,
+                 name: &mut String,
+                 desc: &mut String,
+                 installed_size: &mut Option<ByteSize>,
+                 in_desc: &mut bool| {
+        if !name.is_empty() {
+            if let Some(sz) = *installed_size {
+                sizes.insert(name.clone(), sz);
+            }
+            let trimmed = desc.trim();
+            if !trimmed.is_empty() && trimmed != "None" {
+                descs.insert(name.clone(), CompactString::new(trimmed));
+            }
+        }
+        name.clear();
+        desc.clear();
+        *installed_size = None;
+        *in_desc = false;
+    };
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            flush(
+                &mut sizes,
+                &mut descs,
+                &mut name,
+                &mut desc,
+                &mut installed_size,
+                &mut in_desc,
+            );
+            continue;
+        }
+        if line.starts_with(' ') {
+            if in_desc {
+                let cont = line.trim();
+                if !cont.is_empty() {
+                    if !desc.is_empty() {
+                        desc.push(' ');
+                    }
+                    desc.push_str(cont);
+                }
+            }
+            continue;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            in_desc = false;
+            continue;
+        };
+        let val = val.trim();
+        in_desc = false;
+        match key.trim() {
+            "Name" => {
+                name.clear();
+                name.push_str(val);
+            }
+            "Description" => {
+                desc.clear();
+                desc.push_str(val);
+                in_desc = true;
+            }
+            "Installed Size" => installed_size = parse_bytes(val).ok(),
+            _ => {}
+        }
+    }
+    flush(
+        &mut sizes,
+        &mut descs,
+        &mut name,
+        &mut desc,
+        &mut installed_size,
+        &mut in_desc,
+    );
+    (sizes, descs)
+}
+
+fn parse_expac_installed_meta(
+    stdout: &str,
+) -> (HashMap<String, ByteSize>, HashMap<String, CompactString>) {
+    let mut sizes = HashMap::new();
+    let mut descs = HashMap::new();
+    for line in stdout.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        if let Some(size_s) = fields.next()
+            && let Ok(bytes) = size_s.trim().parse::<u64>()
+        {
+            sizes.insert(name.to_string(), ByteSize(bytes));
+        }
+        if let Some(desc) = fields.next() {
+            let trimmed = desc.trim();
+            if !trimmed.is_empty() {
+                descs.insert(name.to_string(), CompactString::new(trimmed));
+            }
+        }
+    }
+    (sizes, descs)
 }
 
 fn parse_first_column_set(stdout: &str) -> BTreeSet<String> {
@@ -1020,12 +1423,59 @@ fn parse_updates_lines(stdout: &str) -> BTreeMap<String, CompactString> {
     updates
 }
 
+fn build_sync_repo_index<'a>(
+    repo_rank: &HashMap<&str, usize>,
+    sync_packages: &'a [Package],
+) -> HashMap<&'a str, Vec<(usize, &'a str, &'a str)>> {
+    let mut by_name: HashMap<&'a str, Vec<(usize, &'a str, &'a str)>> = HashMap::new();
+    for pkg in sync_packages {
+        let rank = repo_rank
+            .get(pkg.key.repo.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        by_name.entry(pkg.key.name.as_str()).or_default().push((
+            rank,
+            pkg.key.repo.as_str(),
+            pkg.version.as_str(),
+        ));
+    }
+    by_name
+}
+
+fn resolve_installed_repo<'a>(
+    name: &str,
+    inst_ver: Option<&str>,
+    is_foreign: bool,
+    by_name: &HashMap<&'a str, Vec<(usize, &'a str, &'a str)>>,
+) -> Option<&'a str> {
+    if is_foreign {
+        return None;
+    }
+    by_name.get(name).and_then(|candidates| {
+        // Prefer exact version match in highest-priority repo, then highest-priority repo overall.
+        if let Some(ver) = inst_ver {
+            candidates
+                .iter()
+                .filter(|(_, _, candidate_ver)| *candidate_ver == ver)
+                .min_by_key(|(rank, _, _)| *rank)
+                .or_else(|| candidates.iter().min_by_key(|(rank, _, _)| *rank))
+                .map(|(_, repo, _)| *repo)
+        } else {
+            candidates
+                .iter()
+                .min_by_key(|(rank, _, _)| *rank)
+                .map(|(_, repo, _)| *repo)
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_reconciled_packages(
     repo_order: &[String],
     mut sync_packages: Vec<Package>,
     installed_versions: &[(String, String)],
     installed_sizes: &HashMap<String, ByteSize>,
+    installed_descs: &HashMap<String, CompactString>,
     explicit: &BTreeSet<String>,
     foreign: &BTreeSet<String>,
     orphans: &BTreeSet<String>,
@@ -1037,43 +1487,21 @@ fn build_reconciled_packages(
         .map(|(idx, r)| (r.as_str(), idx))
         .collect();
 
-    let mut by_name: HashMap<&str, Vec<(usize, &str, &str)>> = HashMap::new();
-    for pkg in &sync_packages {
-        let rank = repo_rank
-            .get(pkg.key.repo.as_str())
-            .copied()
-            .unwrap_or(usize::MAX);
-        by_name.entry(pkg.key.name.as_str()).or_default().push((
-            rank,
-            pkg.key.repo.as_str(),
-            pkg.version.as_str(),
-        ));
-    }
+    let by_name = build_sync_repo_index(&repo_rank, &sync_packages);
 
     let mut local_only = Vec::new();
     let mut installed_entries = Vec::with_capacity(installed_versions.len());
     for (name, inst_ver) in installed_versions {
         let is_foreign = foreign.contains(name);
-        let matched_repo = if is_foreign {
-            None
-        } else {
-            by_name.get(name.as_str()).and_then(|candidates| {
-                // Prefer exact version match in highest-priority repo, then highest-priority repo overall.
-                candidates
-                    .iter()
-                    .filter(|(_, _, ver)| *ver == inst_ver.as_str())
-                    .min_by_key(|(rank, _, _)| *rank)
-                    .or_else(|| candidates.iter().min_by_key(|(rank, _, _)| *rank))
-                    .map(|(_, repo, _)| *repo)
-            })
-        };
+        let matched_repo =
+            resolve_installed_repo(name.as_str(), Some(inst_ver.as_str()), is_foreign, &by_name);
 
         let repo_name = matched_repo.unwrap_or_else(|| {
             local_only.push(Package {
                 key: PkgKey::new(BackendId::Arch, "local", PkgScope::System, name.as_str()),
                 version: CompactString::new(inst_ver),
                 installed_version: Some(CompactString::new(inst_ver)),
-                desc: CompactString::default(),
+                desc: installed_descs.get(name).cloned().unwrap_or_default(),
                 installed_size: installed_sizes.get(name).copied(),
                 download_size: None,
                 installed: true,
@@ -1104,6 +1532,11 @@ fn build_reconciled_packages(
     reconcile_installed(&mut catalog, &installed_entries);
 
     for pkg in &mut catalog.packages {
+        if pkg.desc.is_empty()
+            && let Some(desc) = installed_descs.get(pkg.key.name.as_str())
+        {
+            pkg.desc = desc.clone();
+        }
         if pkg.installed && updates.contains_key(pkg.key.name.as_str()) {
             pkg.has_update = true;
         }
@@ -1150,6 +1583,7 @@ pub fn parse_pacman_info_detail(stdout: &str) -> PkgDetail {
         }
     }
 
+    detail.description = non_empty_field(&fields, "Description");
     detail.maintainer =
         non_empty_field(&fields, "Packager").or_else(|| non_empty_field(&fields, "Maintainer"));
     detail.license = non_empty_field(&fields, "Licenses");
@@ -1213,7 +1647,68 @@ fn split_pacman_optional_deps(val: Option<&String>) -> Vec<CompactString> {
         .collect()
 }
 
-/// Collects source file stamps for `/var/lib/pacman/sync/*.db` and `/var/lib/pacman/local`.
+/// Parsed host settings from `pacman-conf` (`B-01`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PacmanConfInfo {
+    pub db_path: Option<PathBuf>,
+    pub cache_dirs: Vec<PathBuf>,
+    pub ignore_pkgs: Vec<String>,
+    pub hold_pkgs: Vec<String>,
+    pub download_user: Option<String>,
+}
+
+impl PacmanConfInfo {
+    /// Queries `pacman-conf` for `DBPath`, `CacheDir`, `IgnorePkg`, `HoldPkg`, and `DownloadUser`.
+    #[must_use]
+    pub fn probe_system() -> Self {
+        let Some(bin) = find_in_path("pacman-conf") else {
+            return Self::default();
+        };
+        let query = |key: &str| -> Vec<String> {
+            let Ok(out) = std::process::Command::new(&bin)
+                .arg(key)
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .output()
+            else {
+                return Vec::new();
+            };
+            if !out.status.success() {
+                return Vec::new();
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+        let db_path = query("DBPath").into_iter().next().map(PathBuf::from);
+        let cache_dirs = query("CacheDir").into_iter().map(PathBuf::from).collect();
+        let ignore_pkgs = query("IgnorePkg");
+        let hold_pkgs = query("HoldPkg");
+        let download_user = query("DownloadUser").into_iter().next();
+        Self {
+            db_path,
+            cache_dirs,
+            ignore_pkgs,
+            hold_pkgs,
+            download_user,
+        }
+    }
+
+    #[must_use]
+    pub fn db_lock_path(&self) -> PathBuf {
+        self.db_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/var/lib/pacman"))
+            .join("db.lck")
+    }
+}
+
+/// Collects source file stamps for `/var/lib/pacman/sync/*.db`, `/var/lib/pacman/local`,
+/// an aggregated fingerprint of `/var/lib/pacman/local/*/desc` (so `pacman -D --asexplicit`
+/// / `--asdeps` invalidates the cache without storing 1,500+ entries), and `/etc/pacman.conf`.
 #[must_use]
 pub fn default_sync_source_stamps(sync_dir: &Path, local_dir: &Path) -> Vec<SourceStamp> {
     let mut stamps = Vec::new();
@@ -1229,6 +1724,35 @@ pub fn default_sync_source_stamps(sync_dir: &Path, local_dir: &Path) -> Vec<Sour
     }
     if let Some(local_stamp) = stat_source_stamp(local_dir) {
         stamps.push(local_stamp);
+    }
+    if let Ok(entries) = fs::read_dir(local_dir) {
+        let mut count = 0u64;
+        let mut max_secs = 0i64;
+        let mut max_nanos = 0u32;
+        let mut size_mix = 0u64;
+        for entry in entries.flatten() {
+            let desc = entry.path().join("desc");
+            if let Some(s) = stat_source_stamp(&desc) {
+                count = count.saturating_add(1);
+                if (s.mtime_secs, s.mtime_nanos) > (max_secs, max_nanos) {
+                    max_secs = s.mtime_secs;
+                    max_nanos = s.mtime_nanos;
+                }
+                size_mix = size_mix.wrapping_add(s.size_bytes.rotate_left((count % 31) as u32));
+            }
+        }
+        if count > 0 {
+            stamps.push(SourceStamp {
+                path: format!("{}/__desc_aggregate__", local_dir.display()),
+                size_bytes: count,
+                mtime_secs: max_secs,
+                mtime_nanos: max_nanos,
+                inode: size_mix,
+            });
+        }
+    }
+    if let Some(conf) = stat_source_stamp(Path::new("/etc/pacman.conf")) {
+        stamps.push(conf);
     }
     stamps.sort_by(|a, b| a.path.cmp(&b.path));
     stamps
@@ -1267,6 +1791,10 @@ mod tests {
                 .expect("Repository line in VT-rendered fixture");
             let rendered = lines[start_idx..].join("\n");
             let detail = parse_pacman_info_detail(&rendered);
+            assert_eq!(
+                detail.description.as_deref(),
+                Some("The GNU Bourne Again shell")
+            );
             assert_eq!(detail.license.as_deref(), Some("GPL-3.0-or-later"));
             assert!(detail.depends.iter().any(|d| d == "readline"));
             assert!(detail.depends.iter().any(|d| d == "glibc"));
@@ -1687,6 +2215,177 @@ echo "extra"
         assert!(yay.foreign && yay.explicit && yay.installed);
     }
 
+    #[test]
+    fn pacman_progress_extractor_is_idempotent_across_repeated_vt_rescans() {
+        let snapshot = [
+            "(1/3) installing a...",
+            "(2/3) installing b...",
+            "(3/3) installing c...",
+        ];
+        let mut ext = PacmanProgressExtractor::default();
+        let mut state = ProgressState::new(None);
+        for _ in 0..4 {
+            for line in snapshot {
+                ext.observe_line(line, &mut state);
+            }
+        }
+        let a = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, "a");
+        let b = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, "b");
+        let c = PkgKey::new(BackendId::Arch, "sync", PkgScope::System, "c");
+        assert_eq!(state.pkgs.get(&a), Some(&PkgStep::Done));
+        assert_eq!(state.pkgs.get(&b), Some(&PkgStep::Done));
+        assert_eq!(
+            state.pkgs.get(&c),
+            Some(&PkgStep::Unpacking),
+            "in-progress package c must not be marked Done on repeated VT rescan"
+        );
+        assert_eq!(state.finished_pkgs, 2);
+        assert_eq!(state.total_pkgs, Some(3));
+
+        ext.observe_line(":: Running post-transaction hooks...", &mut state);
+        assert_eq!(state.pkgs.get(&c), Some(&PkgStep::Done));
+        assert_eq!(state.finished_pkgs, 3);
+    }
+
+    #[tokio::test]
+    async fn plan_tx_resolves_canonical_repos_and_passes_needed_and_double_dash() {
+        let dir = TempDir::new().expect("tempdir");
+        let log_file = dir.path().join("pacman.log");
+        let pacman_shim = write_executable(
+            dir.path(),
+            "pacman",
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  *"-Qu"*)
+    echo "bash 5.2-1 -> 5.3-1"
+    exit 0
+    ;;
+  *"-Sl"*)
+    echo "core bash 5.3-1"
+    echo "extra figlet 2.2.5-1"
+    echo "extra libdep 1.0-1"
+    exit 0
+    ;;
+  *"-Q"*)
+    echo "bash 5.2-1"
+    echo "figlet 2.2.5-1"
+    echo "libdep 1.0-1"
+    exit 0
+    ;;
+  *"-Sp"*)
+    echo "extra figlet 2.2.5-1 12345"
+    exit 0
+    ;;
+  *"-Rp"*)
+    echo "figlet 2.2.5-1 12345"
+    echo "libdep 1.0-1 6789"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+                log = log_file.display()
+            ),
+        );
+        let conf_shim = write_executable(
+            dir.path(),
+            "pacman-conf",
+            "#!/bin/sh\necho core\necho extra\n",
+        );
+        let backend = ArchBackend::new(ArchBackendConfig {
+            pacman_bin: pacman_shim,
+            expac_bin: None,
+            checkupdates_bin: None,
+            pacman_conf_bin: Some(conf_shim),
+            sync_dir: dir.path().to_path_buf(),
+            local_dir: dir.path().to_path_buf(),
+            lock_path: dir.path().join("db.lck"),
+            os_release_path: dir.path().join("os-release"),
+            extra_protected: vec![],
+        });
+        let cancel = CancellationToken::new();
+
+        let upg = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![],
+                    remove: vec![],
+                    upgrade: true,
+                },
+                &cancel,
+            )
+            .await
+            .expect("upgrade plan");
+        assert_eq!(upg.to_upgrade.len(), 1);
+        assert_eq!(upg.to_upgrade[0].repo, "core");
+        assert_eq!(upg.to_upgrade[0].name, "bash");
+
+        let inst = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![PkgKey::new(
+                        BackendId::Arch,
+                        "extra",
+                        PkgScope::System,
+                        "figlet",
+                    )],
+                    remove: vec![],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .expect("install plan");
+        assert_eq!(inst.to_install.len(), 1);
+        assert_eq!(inst.to_install[0].repo, "extra");
+
+        let rm = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![],
+                    remove: vec![PkgKey::new(
+                        BackendId::Arch,
+                        "extra",
+                        PkgScope::System,
+                        "figlet",
+                    )],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .expect("remove plan");
+        assert_eq!(rm.to_remove.len(), 2);
+        assert_eq!(rm.to_remove[0].repo, "extra");
+        assert_eq!(rm.to_remove[1].repo, "extra");
+        assert_eq!(rm.to_remove[1].name, "libdep");
+
+        let log = fs::read_to_string(&log_file).expect("read pacman log");
+        assert!(
+            log.lines()
+                .any(|l| l.contains("-Sp --needed --print-format %r %n %v %s -- extra/figlet")),
+            "expected -Sp --needed -- in log:\n{log}"
+        );
+        assert!(
+            log.lines()
+                .any(|l| l.contains("-Rp --print-format %n %v %s -- figlet")),
+            "expected -Rp -- in log:\n{log}"
+        );
+
+        let rm_cmd = backend.build_tx_command(&rm, &ExecOpts::default());
+        assert_eq!(
+            rm_cmd.args,
+            vec!["--noconfirm", "-R", "--", "figlet", "libdep"]
+        );
+        let inst_cmd = backend.build_tx_command(&inst, &ExecOpts::default());
+        assert_eq!(
+            inst_cmd.args,
+            vec!["--noconfirm", "-S", "--needed", "--", "extra/figlet"]
+        );
+    }
+
     #[tokio::test]
     async fn real_cachyos_host_readonly_probe_when_pacman_present() {
         let cfg = ArchBackendConfig::probe_system();
@@ -1736,5 +2435,54 @@ echo "extra"
             .expect("dry-run plan_tx");
         assert!(!plan.to_install.is_empty());
         assert!(plan.download_size.is_some());
+    }
+
+    #[test]
+    fn parses_pacman_si_and_qi_descriptions_and_sizes() {
+        let si_sample = "\
+Repository      : cachyos-extra-v3
+Name            : 6tunnel
+Version         : 0.14-1.1
+Description     : Tunnels IPv6 connections for IPv4-only
+                  applications
+Download Size   : 12.47 KiB
+Installed Size  : 31.72 KiB
+
+Repository      : extra
+Name            : 6tunnel
+Version         : 0.14-1
+Description     : Tunnels IPv6 connections for IPv4-only applications
+Download Size   : 12.15 KiB
+Installed Size  : 31.72 KiB
+";
+        let pkgs = parse_pacman_si_output(si_sample);
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].key.repo.as_str(), "cachyos-extra-v3");
+        assert_eq!(pkgs[0].key.name.as_str(), "6tunnel");
+        assert_eq!(
+            pkgs[0].desc.as_str(),
+            "Tunnels IPv6 connections for IPv4-only applications"
+        );
+        assert!(pkgs[0].download_size.is_some());
+        assert!(pkgs[0].installed_size.is_some());
+        assert_eq!(pkgs[1].key.repo.as_str(), "extra");
+        assert_eq!(pkgs[1].desc, pkgs[0].desc);
+
+        let qi_sample = "\
+Name            : my-aur-tool
+Version         : 1.0-1
+Description     : Local foreign helper
+                  utility
+Installed Size  : 2.00 MiB
+";
+        let (sizes, descs) = parse_pacman_qi_metadata(qi_sample);
+        assert_eq!(
+            sizes.get("my-aur-tool").map(|b| b.as_u64()),
+            Some(2 * 1024 * 1024)
+        );
+        assert_eq!(
+            descs.get("my-aur-tool").map(|d| d.as_str()),
+            Some("Local foreign helper utility")
+        );
     }
 }

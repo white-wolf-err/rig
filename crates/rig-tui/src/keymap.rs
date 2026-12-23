@@ -44,8 +44,13 @@ pub enum Action {
     ToggleReducedMotion,
     PrimaryAction,
     ToggleMark,
+    ClearMarks,
     SystemUpgrade,
     RefreshCatalog,
+    ReloadConfig,
+    OpenAurHelperPicker,
+    CopyPackageName,
+    CopyInstallCommand,
     CycleRemoveFilter,
     BackOut,
     Quit,
@@ -79,8 +84,13 @@ impl Action {
             "toggle_reduced_motion" => Some(Self::ToggleReducedMotion),
             "primary_action" => Some(Self::PrimaryAction),
             "toggle_mark" => Some(Self::ToggleMark),
+            "clear_marks" | "clear_selection" | "deselect_all" => Some(Self::ClearMarks),
             "system_upgrade" => Some(Self::SystemUpgrade),
             "refresh_catalog" => Some(Self::RefreshCatalog),
+            "reload_config" => Some(Self::ReloadConfig),
+            "aur_helper" | "open_aur_helper_picker" => Some(Self::OpenAurHelperPicker),
+            "copy_name" | "copy_package_name" => Some(Self::CopyPackageName),
+            "copy_install" | "copy_install_command" => Some(Self::CopyInstallCommand),
             "cycle_remove_filter" => Some(Self::CycleRemoveFilter),
             "back_out" => Some(Self::BackOut),
             "quit" => Some(Self::Quit),
@@ -102,9 +112,12 @@ impl Action {
             | Self::GoTop
             | Self::GoBottom
             | Self::ToggleMark
+            | Self::ClearMarks
             | Self::PrimaryAction
             | Self::SystemUpgrade
             | Self::RefreshCatalog
+            | Self::CopyPackageName
+            | Self::CopyInstallCommand
             | Self::CycleRemoveFilter => KeyContext::List,
             Self::BackOut => KeyContext::Overlay,
             Self::NextTab
@@ -115,6 +128,8 @@ impl Action {
             | Self::ToggleHelp
             | Self::CycleTheme
             | Self::ToggleReducedMotion
+            | Self::ReloadConfig
+            | Self::OpenAurHelperPicker
             | Self::Quit => KeyContext::Global,
         }
     }
@@ -246,6 +261,14 @@ pub const KEYBINDINGS: &[KeyBinding] = &[
     },
     KeyBinding {
         context: KeyContext::List,
+        keys_label: "c",
+        short_label: "Clear",
+        description: "Clear all selected packages",
+        show_in_footer: false,
+        action: Action::ClearMarks,
+    },
+    KeyBinding {
+        context: KeyContext::List,
         keys_label: "Enter",
         short_label: "Act",
         description: "Plan & execute marked / selected",
@@ -256,7 +279,7 @@ pub const KEYBINDINGS: &[KeyBinding] = &[
         context: KeyContext::List,
         keys_label: "u",
         short_label: "Upgrade",
-        description: "Plan full system upgrade (-Syu)",
+        description: "Plan full system upgrade",
         show_in_footer: false,
         action: Action::SystemUpgrade,
     },
@@ -267,6 +290,38 @@ pub const KEYBINDINGS: &[KeyBinding] = &[
         description: "Refresh package catalog",
         show_in_footer: false,
         action: Action::RefreshCatalog,
+    },
+    KeyBinding {
+        context: KeyContext::List,
+        keys_label: "y",
+        short_label: "Copy",
+        description: "Copy selected package name",
+        show_in_footer: false,
+        action: Action::CopyPackageName,
+    },
+    KeyBinding {
+        context: KeyContext::List,
+        keys_label: "Y",
+        short_label: "CopyCmd",
+        description: "Copy install command",
+        show_in_footer: false,
+        action: Action::CopyInstallCommand,
+    },
+    KeyBinding {
+        context: KeyContext::Global,
+        keys_label: "A",
+        short_label: "AUR",
+        description: "Choose AUR helper (paru/yay, Arch)",
+        show_in_footer: false,
+        action: Action::OpenAurHelperPicker,
+    },
+    KeyBinding {
+        context: KeyContext::Global,
+        keys_label: "R",
+        short_label: "Reload",
+        description: "Reload config & theme",
+        show_in_footer: false,
+        action: Action::ReloadConfig,
     },
     KeyBinding {
         context: KeyContext::List,
@@ -403,9 +458,14 @@ pub fn lookup_action(in_search: bool, has_modal: bool, key: &KeyEvent) -> Option
         (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Action::ToggleReducedMotion),
         (KeyCode::Char('?'), _) => Some(Action::ToggleHelp),
         (KeyCode::Char(' '), KeyModifiers::NONE) => Some(Action::ToggleMark),
+        (KeyCode::Char('c'), KeyModifiers::NONE) => Some(Action::ClearMarks),
         (KeyCode::Enter, KeyModifiers::NONE) => Some(Action::PrimaryAction),
         (KeyCode::Char('u'), KeyModifiers::NONE) => Some(Action::SystemUpgrade),
         (KeyCode::Char('r'), KeyModifiers::NONE) => Some(Action::RefreshCatalog),
+        (KeyCode::Char('R'), _) => Some(Action::ReloadConfig),
+        (KeyCode::Char('A'), _) => Some(Action::OpenAurHelperPicker),
+        (KeyCode::Char('y'), KeyModifiers::NONE) => Some(Action::CopyPackageName),
+        (KeyCode::Char('Y'), _) => Some(Action::CopyInstallCommand),
         (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Action::CycleRemoveFilter),
         (KeyCode::Char('q'), KeyModifiers::NONE) => Some(Action::Quit),
         _ => None,
@@ -496,6 +556,7 @@ pub fn parse_key_spec(raw: &str) -> Result<KeyEvent, String> {
         "backtab" => KeyCode::BackTab,
         "space" | "spc" => KeyCode::Char(' '),
         "backspace" | "bs" => KeyCode::Backspace,
+        "insert" | "ins" => KeyCode::Insert,
         "delete" | "del" => KeyCode::Delete,
         "up" => KeyCode::Up,
         "down" => KeyCode::Down,
@@ -524,6 +585,8 @@ pub fn parse_key_spec(raw: &str) -> Result<KeyEvent, String> {
             }
             if mods.ctrl {
                 KeyCode::Char(ch.to_ascii_lowercase())
+            } else if mods.shift && !mods.alt {
+                KeyCode::Char(ch.to_ascii_uppercase())
             } else {
                 KeyCode::Char(ch)
             }
@@ -553,6 +616,7 @@ pub fn format_key_event(key: &KeyEvent) -> String {
         KeyCode::Tab => out.push_str("Tab"),
         KeyCode::BackTab => out.push_str("Shift+Tab"),
         KeyCode::Backspace => out.push_str("Backspace"),
+        KeyCode::Insert => out.push_str("Ins"),
         KeyCode::Delete => out.push_str("Del"),
         KeyCode::Up => out.push('↑'),
         KeyCode::Down => out.push('↓'),
@@ -605,6 +669,8 @@ impl Keymap {
     /// Returns human-readable warnings for invalid actions, invalid keys, or conflicts.
     pub fn apply_key_overrides(&mut self, map: &BTreeMap<String, String>) -> Vec<String> {
         let mut warnings = Vec::new();
+        let mut parsed: Vec<(String, Action, KeyEvent, String)> = Vec::new();
+
         for (raw_action, raw_key) in map {
             let Some(action) = Action::from_config_name(raw_action) else {
                 warnings.push(format!("Unknown keybinding action '{raw_action}' ignored."));
@@ -619,29 +685,59 @@ impl Keymap {
                     continue;
                 }
             };
-            // Warn if another overridden action in the same or global context claims this key.
+            parsed.push((raw_action.clone(), action, key, raw_key.clone()));
+        }
+
+        // Apply all valid overrides first so intentional swaps don't trigger false default-shadow warnings.
+        for (_, action, key, _) in &parsed {
+            if let Some(entry) = self.overrides.iter_mut().find(|(a, _)| *a == *action) {
+                entry.1 = *key;
+            } else {
+                self.overrides.push((*action, *key));
+            }
+            let label = format_key_event(key);
+            if let Some(binding) = self.bindings.iter_mut().find(|b| b.action == *action) {
+                binding.keys_label = label;
+            }
+        }
+
+        // Warn on conflicts against both other overrides and remaining active default bindings.
+        let mut reported_override_pairs: Vec<(Action, Action)> = Vec::new();
+        for (raw_action, action, key, raw_key) in &parsed {
             let action_ctx = action.context();
             for &(other_act, other_key) in &self.overrides {
-                if other_act != action
-                    && key_matches_override(&other_key, &key)
+                if other_act != *action
+                    && key_matches_override(&other_key, key)
+                    && !reported_override_pairs.contains(&(*action, other_act))
+                    && !reported_override_pairs.contains(&(other_act, *action))
                     && (other_act.context() == action_ctx
                         || other_act.context() == KeyContext::Global
                         || action_ctx == KeyContext::Global)
                 {
+                    reported_override_pairs.push((*action, other_act));
                     warnings.push(format!(
                         "Key '{raw_key}' for '{raw_action}' conflicts with overridden action {:?}.",
                         other_act
                     ));
                 }
             }
-            if let Some(entry) = self.overrides.iter_mut().find(|(a, _)| *a == action) {
-                entry.1 = key;
-            } else {
-                self.overrides.push((action, key));
-            }
-            let label = format_key_event(&key);
-            if let Some(binding) = self.bindings.iter_mut().find(|b| b.action == action) {
-                binding.keys_label = label;
+
+            let mut reported_defaults: Vec<Action> = Vec::new();
+            for (in_search, has_modal) in [(false, false), (true, false), (false, true)] {
+                if let Some(default_act) = lookup_action(in_search, has_modal, key)
+                    && default_act != *action
+                    && !self.has_override(default_act)
+                    && !reported_defaults.contains(&default_act)
+                    && (default_act.context() == action_ctx
+                        || default_act.context() == KeyContext::Global
+                        || action_ctx == KeyContext::Global)
+                {
+                    reported_defaults.push(default_act);
+                    warnings.push(format!(
+                        "Key '{raw_key}' for '{raw_action}' conflicts with active default action {:?}.",
+                        default_act
+                    ));
+                }
             }
         }
         warnings
@@ -824,5 +920,21 @@ mod tests {
                 .iter()
                 .any(|b| b.action == Action::ScrollDetailUp)
         );
+    }
+
+    #[test]
+    fn key_overrides_allow_swap_and_detect_search_context_default_conflicts() {
+        let mut swap = BTreeMap::new();
+        swap.insert("move_down".to_owned(), "k".to_owned());
+        swap.insert("move_up".to_owned(), "j".to_owned());
+        let mut km = Keymap::default();
+        assert!(km.apply_key_overrides(&swap).is_empty());
+
+        let mut conflict = BTreeMap::new();
+        conflict.insert("toggle_help".to_owned(), "Enter".to_owned());
+        let mut km2 = Keymap::default();
+        let warnings = km2.apply_key_overrides(&conflict);
+        assert!(warnings.iter().any(|w| w.contains("PrimaryAction")));
+        assert!(warnings.iter().any(|w| w.contains("BackOut")));
     }
 }

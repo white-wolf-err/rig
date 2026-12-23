@@ -56,8 +56,7 @@ impl DnfBackendConfig {
 
 /// Fedora / RHEL `dnf5` & `dnf4` backend (`M5`).
 ///
-/// Verified against Fedora 45 `dnf5` (`5.4.10.0`) rootless `podman` fixtures under
-/// `tests/fixtures/dnf5/`. `dnf4` CLI branches remain marked UNVERIFIED pending live capture.
+/// Verified against Fedora 45 `dnf5` (`5.4.10.0`) and Rocky Linux 9.9 `dnf4` (`4.14.0`).
 #[derive(Debug, Clone)]
 pub struct DnfBackend {
     cfg: DnfBackendConfig,
@@ -157,7 +156,7 @@ impl Backend for DnfBackend {
                 "%{name}\t%{evr}\t%{repoid}\t%{downloadsize}\t%{installsize}\t%{summary}\n"
                     .to_owned(),
             ],
-            // UNVERIFIED: dnf4 repoquery `--qf` tags and output format have no recorded fixture yet.
+            // Verified on Rocky Linux 9.9 dnf4 4.14.0 (tab-separated output matches dnf5).
             DnfFlavor::Dnf4 => vec![
                 "repoquery".to_owned(),
                 "--color=never".to_owned(),
@@ -168,8 +167,8 @@ impl Backend for DnfBackend {
             ],
         };
         let upd_args = match self.cfg.flavor {
-            DnfFlavor::Dnf5 => vec!["check-update".to_owned(), "--color=never".to_owned()],
-            // UNVERIFIED: dnf4 `check-update` output format has no recorded fixture yet.
+            DnfFlavor::Dnf5 => vec!["check-upgrade".to_owned(), "--json".to_owned()],
+            // Verified on Rocky Linux 9.9 dnf4 4.14.0.
             DnfFlavor::Dnf4 => vec!["check-update".to_owned(), "--color=never".to_owned()],
         };
 
@@ -181,39 +180,20 @@ impl Backend for DnfBackend {
         );
 
         let installed_map = parse_rpm_qa(&rpm_res?.stdout);
-        let updates = parse_dnf_check_update(&upd_res?.stdout);
+        let upd_stdout = upd_res?.stdout;
+        let updates = match self.cfg.flavor {
+            DnfFlavor::Dnf5 => parse_dnf_check_update_json(&upd_stdout)
+                .unwrap_or_else(|_| parse_dnf_check_update(&upd_stdout)),
+            DnfFlavor::Dnf4 => parse_dnf_check_update(&upd_stdout),
+        };
         let mut packages = parse_dnf_repoquery(&rq_res?.stdout);
-
-        let mut seen: HashSet<String> = HashSet::with_capacity(packages.len());
-        for pkg in &mut packages {
-            seen.insert(pkg.key.name.to_string());
-            if let Some(inst) = installed_map.get(pkg.key.name.as_str()) {
-                pkg.installed = true;
-                pkg.installed_version = Some(inst.version.clone());
-                pkg.has_update = updates.contains_key(pkg.key.name.as_str());
-                if inst.size.is_some() {
-                    pkg.installed_size = inst.size;
-                }
-            }
-        }
-
-        for (name, inst) in installed_map {
-            if !seen.contains(&name) {
-                packages.push(Package {
-                    key: PkgKey::new(BackendId::Dnf, "local", PkgScope::System, name.as_str()),
-                    version: inst.version.clone(),
-                    installed_version: Some(inst.version),
-                    desc: inst.summary,
-                    installed_size: inst.size,
-                    download_size: None,
-                    installed: true,
-                    explicit: false,
-                    orphan: false,
-                    foreign: true,
-                    has_update: updates.contains_key(&name),
-                });
-            }
-        }
+        let running_kernel = running_kernel_release();
+        merge_rpm_installed(
+            &mut packages,
+            installed_map,
+            &updates,
+            running_kernel.as_deref(),
+        );
 
         Ok(BackendSnapshot {
             id: BackendId::Dnf,
@@ -230,12 +210,14 @@ impl Backend for DnfBackend {
             DnfFlavor::Dnf5 => vec![
                 "info".to_owned(),
                 "--color=never".to_owned(),
+                "--".to_owned(),
                 key.name.to_string(),
             ],
-            // UNVERIFIED: dnf4 `info` output format has no recorded fixture yet.
+            // Verified on Rocky Linux 9.9 dnf4 4.14.0 (`Key : Value` format matches dnf5).
             DnfFlavor::Dnf4 => vec![
                 "info".to_owned(),
                 "--color=never".to_owned(),
+                "--".to_owned(),
                 key.name.to_string(),
             ],
         };
@@ -267,26 +249,19 @@ impl Backend for DnfBackend {
             return Ok(TxPlan::default());
         };
 
-        match self.cfg.flavor {
-            DnfFlavor::Dnf5 => {
-                // Matches verified Fedora 45 fixture invocation (`dnf5 remove --assumeno rpm`).
-                args.push(subcmd.to_owned());
-                args.push("--assumeno".to_owned());
-                args.push("--color=never".to_owned());
-            }
-            DnfFlavor::Dnf4 => {
-                // UNVERIFIED: dnf4 `--assumeno` solver output has no recorded fixture yet.
-                args.push("--assumeno".to_owned());
-                args.push("--color=never".to_owned());
-                args.push(subcmd.to_owned());
-            }
-        }
+        // Matches verified Fedora 45 fixture invocation (`dnf5 remove --assumeno rpm`).
+        // Subcommand first, options next, then `--` before positional package names.
+        // Verified on Rocky Linux 9.9 dnf4 4.14.0 (`dnf install --assumeno --color=never -- jq`).
+        args.push(subcmd.to_owned());
+        args.push("--assumeno".to_owned());
+        args.push("--color=never".to_owned());
         if !req.upgrade {
             let targets = if !req.install.is_empty() {
                 &req.install
             } else {
                 &req.remove
             };
+            args.push("--".to_owned());
             for key in targets {
                 args.push(key.name.to_string());
             }
@@ -295,6 +270,8 @@ impl Backend for DnfBackend {
         // `--assumeno` aborts cleanly with exit code 1 after running the native RPM solver.
         let out = run_capture(&self.cfg.dnf_bin, &args, &[0, 1], cancel).await?;
         let mut plan = parse_dnf_assumeno_plan(&out.stdout);
+        // `dnf5` writes repository status, size totals, and solver conflicts to stderr when piped.
+        parse_dnf_size_lines(&out.stderr, &mut plan);
         collect_dnf_conflicts(&out.stderr, &mut plan.conflicts);
         plan.explicit_targets.extend(req.install.iter().cloned());
         Ok(plan)
@@ -302,42 +279,42 @@ impl Backend for DnfBackend {
 
     fn build_tx_command(&self, plan: &TxPlan, opts: &ExecOpts) -> CommandSpec {
         let mut args = Vec::new();
-        match self.cfg.flavor {
-            DnfFlavor::Dnf5 => {
-                if !opts.interactive {
-                    args.push("-y".to_owned());
-                }
-                if opts.no_color {
-                    args.push("--color=never".to_owned());
-                }
-            }
-            DnfFlavor::Dnf4 => {
-                // UNVERIFIED: dnf4 transaction CLI flags have no recorded fixture yet.
-                if !opts.interactive {
-                    args.push("-y".to_owned());
-                }
-                if opts.no_color {
-                    args.push("--color=never".to_owned());
-                }
-            }
-        }
-
         let targets = if !plan.explicit_targets.is_empty() {
             &plan.explicit_targets
         } else {
             &plan.to_install
         };
 
-        if !plan.to_upgrade.is_empty() && targets.is_empty() {
-            args.push("upgrade".to_owned());
-        } else if !targets.is_empty() {
-            args.push("install".to_owned());
-            for key in targets {
-                args.push(key.name.to_string());
-            }
-        } else if !plan.to_remove.is_empty() {
-            args.push("remove".to_owned());
-            for key in &plan.to_remove {
+        let (subcmd, pkg_targets): (&str, &[PkgKey]) =
+            if !plan.to_upgrade.is_empty() && targets.is_empty() {
+                ("upgrade", &[])
+            } else if !targets.is_empty() {
+                ("install", targets)
+            } else if !plan.to_remove.is_empty() {
+                ("remove", &plan.to_remove)
+            } else {
+                return CommandSpec {
+                    program: self.cfg.dnf_bin.to_string_lossy().into_owned(),
+                    args,
+                    env: vec![
+                        ("LC_ALL".to_owned(), "C".to_owned()),
+                        ("LANG".to_owned(), "C".to_owned()),
+                    ],
+                    needs_root: true,
+                };
+            };
+
+        // Verified on Rocky Linux 9.9 dnf4 4.14.0 CLI flags.
+        args.push(subcmd.to_owned());
+        if !opts.interactive {
+            args.push("-y".to_owned());
+        }
+        if opts.no_color {
+            args.push("--color=never".to_owned());
+        }
+        if !pkg_targets.is_empty() {
+            args.push("--".to_owned());
+            for key in pkg_targets {
                 args.push(key.name.to_string());
             }
         }
@@ -438,14 +415,15 @@ impl ProgressExtractor for DnfProgressExtractor {
     }
 }
 
+#[derive(Debug, Clone)]
 struct RpmInstalledRow {
     version: CompactString,
     size: Option<ByteSize>,
     summary: CompactString,
 }
 
-fn parse_rpm_qa(stdout: &str) -> BTreeMap<String, RpmInstalledRow> {
-    let mut map = BTreeMap::new();
+fn parse_rpm_qa(stdout: &str) -> BTreeMap<String, Vec<RpmInstalledRow>> {
+    let mut map: BTreeMap<String, Vec<RpmInstalledRow>> = BTreeMap::new();
     for line in stdout.lines() {
         let mut fields = line.splitn(4, '\t');
         let (Some(name), Some(evr), Some(size_s), Some(summary)) =
@@ -453,16 +431,105 @@ fn parse_rpm_qa(stdout: &str) -> BTreeMap<String, RpmInstalledRow> {
         else {
             continue;
         };
-        map.insert(
-            name.to_owned(),
-            RpmInstalledRow {
+        map.entry(name.to_owned())
+            .or_default()
+            .push(RpmInstalledRow {
                 version: CompactString::new(evr),
                 size: size_s.trim().parse::<u64>().ok().map(ByteSize),
                 summary: CompactString::new(summary.trim()),
-            },
-        );
+            });
     }
     map
+}
+
+fn select_installed_row<'a>(
+    name: &str,
+    rows: &'a [RpmInstalledRow],
+    repo_version: Option<&str>,
+    has_repo_with_running_ver: bool,
+    kernel_release: Option<&str>,
+) -> Option<&'a RpmInstalledRow> {
+    let running_row = kernel_release.and_then(|rel| {
+        rows.iter()
+            .find(|r| is_running_kernel_package(name, Some(r.version.as_str()), Some(rel)))
+    });
+    if let Some(running) = running_row
+        && !has_repo_with_running_ver
+    {
+        return Some(running);
+    }
+    if let Some(rv) = repo_version
+        && let Some(exact) = rows.iter().find(|r| r.version.as_str() == rv)
+    {
+        return Some(exact);
+    }
+    running_row.or_else(|| rows.last())
+}
+
+fn merge_rpm_installed(
+    packages: &mut Vec<Package>,
+    installed_map: BTreeMap<String, Vec<RpmInstalledRow>>,
+    updates: &BTreeMap<String, CompactString>,
+    kernel_release: Option<&str>,
+) {
+    let mut repo_has_running_ver: HashSet<String> = HashSet::new();
+    if let Some(rel) = kernel_release {
+        for pkg in packages.iter() {
+            if let Some(rows) = installed_map.get(pkg.key.name.as_str())
+                && rows.iter().any(|r| {
+                    r.version == pkg.version
+                        && is_running_kernel_package(
+                            pkg.key.name.as_str(),
+                            Some(r.version.as_str()),
+                            Some(rel),
+                        )
+                })
+            {
+                repo_has_running_ver.insert(pkg.key.name.to_string());
+            }
+        }
+    }
+
+    let mut seen: HashSet<String> = HashSet::with_capacity(packages.len());
+    for pkg in packages.iter_mut() {
+        seen.insert(pkg.key.name.to_string());
+        if let Some(rows) = installed_map.get(pkg.key.name.as_str())
+            && let Some(inst) = select_installed_row(
+                pkg.key.name.as_str(),
+                rows,
+                Some(pkg.version.as_str()),
+                repo_has_running_ver.contains(pkg.key.name.as_str()),
+                kernel_release,
+            )
+        {
+            pkg.installed = true;
+            pkg.installed_version = Some(inst.version.clone());
+            pkg.has_update = updates.contains_key(pkg.key.name.as_str());
+            if inst.size.is_some() {
+                pkg.installed_size = inst.size;
+            }
+        }
+    }
+
+    for (name, rows) in installed_map {
+        if !seen.contains(&name)
+            && let Some(inst) = select_installed_row(&name, &rows, None, false, kernel_release)
+        {
+            packages.push(Package {
+                key: PkgKey::new(BackendId::Dnf, "local", PkgScope::System, name.as_str()),
+                version: inst.version.clone(),
+                installed_version: Some(inst.version.clone()),
+                desc: inst.summary.clone(),
+                installed_size: inst.size,
+                download_size: None,
+                installed: true,
+                explicit: false,
+                orphan: false,
+                foreign: true,
+                has_update: updates.contains_key(&name),
+            });
+        }
+    }
 }
 
 #[must_use]
@@ -505,17 +572,29 @@ pub fn parse_dnf_repoquery(stdout: &str) -> Vec<Package> {
 #[must_use]
 pub fn parse_dnf_check_update(stdout: &str) -> BTreeMap<String, CompactString> {
     let mut updates = BTreeMap::new();
+    let mut in_repo_header = false;
     for line in stdout.lines().map(str::trim) {
-        if line.is_empty()
-            || line.starts_with("Last metadata")
-            || line.starts_with("Obsoleting")
-            || line.starts_with("Security:")
-        {
+        if line.starts_with("Obsoleting") {
+            break;
+        }
+        if line.starts_with("Updating and loading repositories:") {
+            in_repo_header = true;
+            continue;
+        }
+        if line.starts_with("Repositories loaded.") {
+            in_repo_header = false;
+            continue;
+        }
+        if line.is_empty() {
+            in_repo_header = false;
+            continue;
+        }
+        if in_repo_header || line.starts_with("Last metadata") || line.starts_with("Security:") {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let (Some(pkg_arch), Some(new_ver), Some(_repo)) =
-            (parts.next(), parts.next(), parts.next())
+        let (Some(pkg_arch), Some(new_ver), Some(_repo), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
@@ -640,9 +719,7 @@ pub fn parse_dnf_assumeno_plan(stdout: &str) -> TxPlan {
     for raw in stdout.lines() {
         let line = raw.trim();
         if line.is_empty() {
-            if section == "conflict" {
-                section = "";
-            }
+            section = "";
             continue;
         }
         if line.starts_with("Failed to resolve the transaction:") {
@@ -659,30 +736,28 @@ pub fn parse_dnf_assumeno_plan(stdout: &str) -> TxPlan {
             }
             continue;
         }
-        if line.starts_with("Installing:") {
-            section = "install";
-            continue;
-        }
-        if line.starts_with("Upgrading:") {
-            section = "upgrade";
-            continue;
-        }
-        if line.starts_with("Removing:") {
-            section = "remove";
-            continue;
+        match line {
+            "Installing:" | "Installing dependencies:" | "Installing weak dependencies:" => {
+                section = "install";
+                continue;
+            }
+            "Upgrading:" | "Reinstalling:" | "Downgrading:" => {
+                section = "upgrade";
+                continue;
+            }
+            "Removing:" | "Removing dependent packages:" | "Removing unused dependencies:" => {
+                section = "remove";
+                continue;
+            }
+            _ => {}
         }
         if line.starts_with("Transaction Summary")
             || line.starts_with("Total ")
+            || line.starts_with("After this operation,")
             || line.starts_with("Operation aborted")
         {
             section = "";
-            if let Some(sz) = line
-                .strip_prefix("Total download size:")
-                .or_else(|| line.strip_prefix("Total size of inbound packages is"))
-                && let Ok(bytes) = parse_bytes(sz.trim().trim_end_matches('.'))
-            {
-                plan.download_size = Some(bytes);
-            }
+            parse_dnf_size_line(line, &mut plan);
             continue;
         }
 
@@ -709,6 +784,56 @@ pub fn parse_dnf_assumeno_plan(stdout: &str) -> TxPlan {
         }
     }
     plan
+}
+
+fn parse_dnf_size_line(line: &str, plan: &mut TxPlan) {
+    if let Some(sz) = line.strip_prefix("Total download size:") {
+        if let Ok(bytes) = parse_bytes(sz.trim().trim_end_matches('.')) {
+            plan.download_size = Some(bytes);
+        }
+    } else if let Some(rest) = line.strip_prefix("Total size of inbound packages is") {
+        // Prefer the actual `Need to download <sz>.` value when present (accounts for cached RPMs).
+        if let Some((_, need_rest)) = rest.split_once("Need to download ") {
+            let need_tok = need_rest
+                .trim()
+                .split(". ")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('.');
+            if let Ok(bytes) = parse_bytes(need_tok) {
+                plan.download_size = Some(bytes);
+                return;
+            }
+        }
+        let size_tok = rest
+            .trim()
+            .split(". ")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.');
+        if let Ok(bytes) = parse_bytes(size_tok) {
+            plan.download_size = Some(bytes);
+        }
+    } else if let Some(rest) = line.strip_prefix("After this operation,") {
+        if let Some((sz, _)) = rest.split_once(" extra will be used") {
+            if let Ok(bytes) = parse_bytes(sz.trim()) {
+                plan.installed_size_delta = i64::try_from(bytes.as_u64()).ok();
+            }
+        } else if let Some((sz, _)) = rest.split_once(" will be freed")
+            && let Ok(bytes) = parse_bytes(sz.trim())
+            && let Ok(pos) = i64::try_from(bytes.as_u64())
+        {
+            plan.installed_size_delta = Some(-pos);
+        }
+    }
+}
+
+fn parse_dnf_size_lines(text: &str, plan: &mut TxPlan) {
+    for raw in text.lines() {
+        parse_dnf_size_line(raw.trim(), plan);
+    }
 }
 
 fn collect_dnf_conflicts(stderr: &str, conflicts: &mut Vec<String>) {
@@ -741,11 +866,43 @@ fn collect_dnf_conflicts(stderr: &str, conflicts: &mut Vec<String>) {
     }
 }
 
+/// Parses `dnf5 check-upgrade --json` output into `name -> evr` (`B-07`).
+/// Handles both `{}` (no upgrades) and section-keyed arrays (e.g. `{"upgrades":[...]}`).
+pub fn parse_dnf_check_update_json(
+    raw: &str,
+) -> Result<BTreeMap<String, CompactString>, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())?;
+    let mut map = BTreeMap::new();
+    let Some(obj) = val.as_object() else {
+        return Ok(map);
+    };
+    for entries in obj.values() {
+        let Some(arr) = entries.as_array() else {
+            continue;
+        };
+        for item in arr {
+            if let (Some(name), Some(evr)) = (
+                item.get("name").and_then(serde_json::Value::as_str),
+                item.get("evr").and_then(serde_json::Value::as_str),
+            ) && !name.is_empty()
+                && !evr.is_empty()
+            {
+                map.insert(name.to_owned(), CompactString::new(evr));
+            }
+        }
+    }
+    Ok(map)
+}
+
 #[must_use]
 pub fn default_dnf_source_stamps() -> Vec<SourceStamp> {
     let candidates = [
         "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+        "/usr/lib/sysimage/rpm/rpmdb.sqlite-wal",
+        "/usr/lib/sysimage/rpm/rpmdb.sqlite-shm",
         "/var/lib/rpm/rpmdb.sqlite",
+        "/var/lib/rpm/rpmdb.sqlite-wal",
+        "/var/lib/rpm/rpmdb.sqlite-shm",
         "/var/lib/rpm/Packages",
         "/var/cache/libdnf5",
         "/var/cache/dnf",
@@ -895,6 +1052,17 @@ Transaction Summary:
                 assert_eq!(s, &screens[0], "dnf5 VT rendering differed by chunk size");
             }
             assert!(screens[0].contains(expected));
+            if *expected == "Complete!" && screens[0].contains("Total size of inbound packages is")
+            {
+                let parsed_plan = parse_dnf_assumeno_plan(&screens[0]);
+                assert_eq!(parsed_plan.to_install.len(), 1);
+                assert_eq!(parsed_plan.to_install[0].name.as_str(), "figlet");
+                assert_eq!(parsed_plan.download_size, Some(ByteSize(139 * 1024)));
+            } else if *expected == "Complete!" && screens[0].contains("Removing:") {
+                let parsed_plan = parse_dnf_assumeno_plan(&screens[0]);
+                assert_eq!(parsed_plan.to_remove.len(), 1);
+                assert_eq!(parsed_plan.to_remove[0].name.as_str(), "figlet");
+            }
         }
     }
 
@@ -967,6 +1135,10 @@ case "$1" in
     echo "figlet	2.2.5	fedora	512	1024	ASCII banners"
     exit 0
     ;;
+  check-upgrade)
+    echo '{"upgrades":[{"name":"figlet","arch":"x86_64","evr":"2.2.6-1.fc45","repository":"updates"}]}'
+    exit 100
+    ;;
   check-update)
     echo "figlet.x86_64 2.2.6-1.fc45 updates"
     exit 100
@@ -1025,6 +1197,219 @@ exit 1
             .await
             .expect("mixed plan");
         assert!(!mixed.conflicts.is_empty());
+    }
+
+    #[test]
+    fn dnf5_sections_blank_reset_download_size_and_command_separator() {
+        let preview = "\
+Installing:
+ figlet     x86_64   0:2.2.5-40.fc45   fedora     668.7 KiB
+Installing dependencies:
+ dep-a      x86_64   1.0-1.fc45        fedora     100 KiB
+Installing weak dependencies:
+ weak-a     noarch   1.0-1.fc45        fedora      50 KiB
+Upgrading:
+ curl       x86_64   8.11-1.fc45       updates      1 MiB
+Reinstalling:
+ sed        x86_64   4.9-1.fc45        @fedora    500 KiB
+Downgrading:
+ vim        x86_64   9.0-1.fc45        fedora       2 MiB
+Removing:
+ oldpkg     x86_64   1.0-1.fc45        @fedora    200 KiB
+Removing dependent packages:
+ systemd    x86_64   256-1.fc45        @fedora     20 MiB
+Removing unused dependencies:
+ libunused  x86_64   1.0-1.fc45        @fedora     80 KiB
+
+should-not-parse x86_64 1.0 fedora 1 KiB
+Transaction Summary:
+ Installing:         1 package
+ Removing:           3 packages
+
+Total size of inbound packages is 1.5 MiB. Need to download 512 KiB.
+";
+        let plan = parse_dnf_assumeno_plan(preview);
+        let inst_names: Vec<&str> = plan.to_install.iter().map(|k| k.name.as_str()).collect();
+        let upg_names: Vec<&str> = plan.to_upgrade.iter().map(|k| k.name.as_str()).collect();
+        let rm_names: Vec<&str> = plan.to_remove.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(inst_names, vec!["figlet", "dep-a", "weak-a"]);
+        assert_eq!(upg_names, vec!["curl", "sed", "vim"]);
+        assert_eq!(rm_names, vec!["oldpkg", "systemd", "libunused"]);
+        assert_eq!(plan.download_size, Some(parse_bytes("512 KiB").unwrap()));
+
+        let fallback_plan = parse_dnf_assumeno_plan("Total size of inbound packages is 1.5 MiB.\n");
+        assert_eq!(
+            fallback_plan.download_size,
+            Some(parse_bytes("1.5 MiB").unwrap())
+        );
+
+        let backend = DnfBackend::new(DnfBackendConfig {
+            dnf_bin: PathBuf::from("/usr/bin/dnf5"),
+            rpm_bin: PathBuf::from("/usr/bin/rpm"),
+            flavor: DnfFlavor::Dnf5,
+            extra_protected: Vec::new(),
+        });
+        let inst_cmd = backend.build_tx_command(
+            &TxPlan {
+                explicit_targets: vec![PkgKey::new(
+                    BackendId::Dnf,
+                    "fedora",
+                    PkgScope::System,
+                    "figlet",
+                )],
+                ..TxPlan::default()
+            },
+            &ExecOpts {
+                interactive: false,
+                no_color: true,
+            },
+        );
+        assert_eq!(
+            inst_cmd.args,
+            vec!["install", "-y", "--color=never", "--", "figlet"]
+        );
+        let upg_cmd = backend.build_tx_command(
+            &TxPlan {
+                to_upgrade: vec![PkgKey::new(
+                    BackendId::Dnf,
+                    "updates",
+                    PkgScope::System,
+                    "curl",
+                )],
+                ..TxPlan::default()
+            },
+            &ExecOpts {
+                interactive: false,
+                no_color: true,
+            },
+        );
+        assert_eq!(upg_cmd.args, vec!["upgrade", "-y", "--color=never"]);
+        let rm_cmd = backend.build_tx_command(
+            &TxPlan {
+                to_remove: vec![PkgKey::new(
+                    BackendId::Dnf,
+                    "fedora",
+                    PkgScope::System,
+                    "figlet",
+                )],
+                ..TxPlan::default()
+            },
+            &ExecOpts {
+                interactive: true,
+                no_color: false,
+            },
+        );
+        assert_eq!(rm_cmd.args, vec!["remove", "--", "figlet"]);
+    }
+
+    #[test]
+    fn dnf5_piped_stderr_size_lines_populate_download_and_net_delta() {
+        let install_stdout = "\
+Package Arch   Version         Repository      Size
+Installing:
+ figlet x86_64 0:2.2.5-40.fc45 fedora     668.7 KiB
+
+Transaction Summary:
+ Installing:         1 package
+";
+        let install_stderr = "\
+Updating and loading repositories:
+Repositories loaded.
+Total size of inbound packages is 200 KiB. Need to download 139 KiB.
+After this operation, 669 KiB extra will be used (install 669 KiB, remove 0 B).
+Operation aborted by the user.
+";
+        let mut plan = parse_dnf_assumeno_plan(install_stdout);
+        parse_dnf_size_lines(install_stderr, &mut plan);
+        assert_eq!(plan.to_install.len(), 1);
+        assert_eq!(plan.download_size, Some(ByteSize(139 * 1024)));
+        assert_eq!(plan.installed_size_delta, Some(669 * 1024));
+
+        let mut rm_plan = TxPlan::default();
+        parse_dnf_size_lines(
+            "After this operation, 669 KiB will be freed (install 0 B, remove 669 KiB).\n",
+            &mut rm_plan,
+        );
+        assert_eq!(rm_plan.installed_size_delta, Some(-(669 * 1024)));
+    }
+
+    #[test]
+    fn parse_rpm_qa_retains_running_kernel_evr_when_multiple_versions_installed() {
+        let rpm_out = "\
+kernel-core\t6.12.5-200.fc41\t70000000\tThe Linux kernel
+kernel-core\t6.12.6-200.fc41\t70500000\tThe Linux kernel
+";
+        let installed = parse_rpm_qa(rpm_out);
+        assert_eq!(installed["kernel-core"].len(), 2);
+
+        let mut packages = parse_dnf_repoquery(
+            "kernel-core\t6.12.6-200.fc41\tupdates\t15000000\t70500000\tThe Linux kernel\n",
+        );
+        merge_rpm_installed(
+            &mut packages,
+            installed.clone(),
+            &BTreeMap::new(),
+            Some("6.12.5-200.fc41.x86_64"),
+        );
+        assert_eq!(packages.len(), 1);
+        assert!(packages[0].installed);
+        assert_eq!(
+            packages[0].installed_version.as_deref(),
+            Some("6.12.5-200.fc41")
+        );
+        assert!(is_running_kernel_package(
+            packages[0].key.name.as_str(),
+            packages[0].installed_version.as_deref(),
+            Some("6.12.5-200.fc41.x86_64"),
+        ));
+
+        // When repoquery has both EVRs, each matches its exact EVR so the running one stays protected.
+        let mut two_repo = parse_dnf_repoquery(
+            "kernel-core\t6.12.5-200.fc41\tfedora\t14000000\t70000000\tThe Linux kernel\n\
+kernel-core\t6.12.6-200.fc41\tupdates\t15000000\t70500000\tThe Linux kernel\n",
+        );
+        merge_rpm_installed(
+            &mut two_repo,
+            installed,
+            &BTreeMap::new(),
+            Some("6.12.5-200.fc41.x86_64"),
+        );
+        assert_eq!(
+            two_repo[0].installed_version.as_deref(),
+            Some("6.12.5-200.fc41")
+        );
+        assert_eq!(
+            two_repo[1].installed_version.as_deref(),
+            Some("6.12.6-200.fc41")
+        );
+    }
+
+    #[test]
+    fn parse_dnf_check_update_skips_repo_headers_and_stops_at_obsoleting() {
+        let out = "\
+Updating and loading repositories:
+ Fedora 45 - x86_64                    100% |   5.0 KiB/s |  12.5 KiB |  00m00s
+Last metadata expiration check: 0:00:11 ago on 2026-12-20 09:36:17.
+Repositories loaded.
+
+figlet.x86_64     2.2.6-1.fc45     updates
+curl.x86_64       8.11.0-1.fc45    updates
+
+Obsoleting Packages
+old-pkg.x86_64    1.0-1.fc45       updates
+";
+        let updates = parse_dnf_check_update(out);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            updates.get("figlet").map(CompactString::as_str),
+            Some("2.2.6-1.fc45")
+        );
+        assert_eq!(
+            updates.get("curl").map(CompactString::as_str),
+            Some("8.11.0-1.fc45")
+        );
+        assert!(!updates.contains_key("old-pkg"));
+        assert!(!updates.contains_key("Updating"));
     }
 
     trait KeyName {

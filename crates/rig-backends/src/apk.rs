@@ -1,0 +1,520 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use compact_str::CompactString;
+use rig_core::{
+    BackendId, LockStatus, Package, PhaseKind, PhaseStatus, PkgDetail, PkgKey, PkgScope,
+    ProgressSignal, ProgressState, TxPlan, TxRequest, parse_bytes,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::backend::{
+    Backend, BackendCaps, BackendDetection, BackendError, BackendSnapshot, CommandSpec, ExecOpts,
+    ProgressExtractor, QueryContext,
+};
+use crate::cache::SourceStamp;
+use crate::util::{
+    find_in_path, is_running_kernel_package, run_capture, running_kernel_release, stat_source_stamp,
+};
+
+#[derive(Debug, Clone)]
+pub struct ApkBackendConfig {
+    pub apk_bin: PathBuf,
+    pub lock_path: PathBuf,
+    pub extra_protected: Vec<String>,
+}
+
+impl ApkBackendConfig {
+    #[must_use]
+    pub fn probe_system() -> Option<Self> {
+        let apk_bin = find_in_path("apk")?;
+        Some(Self {
+            apk_bin,
+            lock_path: PathBuf::from("/lib/apk/db/lock"),
+            extra_protected: Vec::new(),
+        })
+    }
+}
+
+/// Alpine Linux `apk-tools` backend (`B-09`).
+/// Verified against Alpine 3.25.1 (`apk-tools 3.0.12-r0`) container output.
+#[derive(Debug, Clone)]
+pub struct ApkBackend {
+    cfg: ApkBackendConfig,
+}
+
+impl ApkBackend {
+    #[must_use]
+    pub fn new(cfg: ApkBackendConfig) -> Self {
+        Self { cfg }
+    }
+
+    #[must_use]
+    pub fn probe_system() -> Option<Self> {
+        ApkBackendConfig::probe_system().map(Self::new)
+    }
+
+    #[must_use]
+    pub fn source_stamps(&self) -> Vec<SourceStamp> {
+        default_apk_source_stamps()
+    }
+
+    async fn run_cached(
+        &self,
+        ctx: &QueryContext,
+        args: &[String],
+        allowed: &[i32],
+        cancel: &CancellationToken,
+    ) -> Result<crate::backend::CachedCommandOutput, BackendError> {
+        let mut key = Vec::with_capacity(1 + args.len());
+        key.push(self.cfg.apk_bin.to_string_lossy().into_owned());
+        key.extend(args.iter().cloned());
+        let p = self.cfg.apk_bin.clone();
+        let a = args.to_vec();
+        let codes = allowed.to_vec();
+        let c = cancel.clone();
+        ctx.get_or_run(key, || async move { run_capture(&p, &a, &codes, &c).await })
+            .await
+    }
+}
+
+#[async_trait]
+impl Backend for ApkBackend {
+    fn id(&self) -> BackendId {
+        BackendId::Apk
+    }
+
+    fn capabilities(&self) -> BackendCaps {
+        BackendCaps {
+            has_status_fd: false,
+            supports_aur: false,
+            supports_dry_run_solver: true,
+        }
+    }
+
+    async fn detect(&self, cancel: &CancellationToken) -> BackendDetection {
+        let args = vec!["--version".to_owned()];
+        match run_capture(&self.cfg.apk_bin, &args, &[0], cancel).await {
+            Ok(out) => BackendDetection {
+                id: BackendId::Apk,
+                available: true,
+                version: out
+                    .stdout
+                    .lines()
+                    .next()
+                    .map(|l| l.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+            },
+            Err(_) => BackendDetection {
+                id: BackendId::Apk,
+                available: false,
+                version: None,
+            },
+        }
+    }
+
+    async fn sync_snapshot(
+        &self,
+        ctx: &QueryContext,
+        cancel: &CancellationToken,
+    ) -> Result<BackendSnapshot, BackendError> {
+        let avail_args = vec!["list".to_owned(), "--available".to_owned()];
+        let inst_args = vec!["list".to_owned(), "--installed".to_owned()];
+        let upg_args = vec!["list".to_owned(), "--upgradable".to_owned()];
+
+        let (avail_res, inst_res, upg_res) = tokio::join!(
+            self.run_cached(ctx, &avail_args, &[0], cancel),
+            self.run_cached(ctx, &inst_args, &[0], cancel),
+            self.run_cached(ctx, &upg_args, &[0], cancel),
+        );
+
+        let installed = parse_apk_list_output(&inst_res?.stdout);
+        let upgradable = parse_apk_upgradable_output(&upg_res?.stdout);
+        let available = parse_apk_list_output(&avail_res?.stdout);
+
+        let mut map: BTreeMap<String, Package> = BTreeMap::new();
+        for (name, ver) in available {
+            let key = PkgKey::new(BackendId::Apk, "apk", PkgScope::System, name.as_str());
+            map.insert(
+                name,
+                Package {
+                    key,
+                    version: CompactString::new(&ver),
+                    installed_version: None,
+                    desc: CompactString::new(""),
+                    installed_size: None,
+                    download_size: None,
+                    installed: false,
+                    explicit: false,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                },
+            );
+        }
+        for (name, ver) in installed {
+            let entry = map.entry(name.clone()).or_insert_with(|| Package {
+                key: PkgKey::new(BackendId::Apk, "apk", PkgScope::System, name.as_str()),
+                version: CompactString::new(&ver),
+                installed_version: Some(CompactString::new(&ver)),
+                desc: CompactString::new(""),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            });
+            entry.installed = true;
+            entry.installed_version = Some(CompactString::new(&ver));
+            if let Some(new_ver) = upgradable.get(&name) {
+                entry.version = new_ver.clone();
+                entry.has_update = true;
+            } else {
+                entry.version = CompactString::new(&ver);
+            }
+        }
+
+        let mut packages: Vec<Package> = map.into_values().collect();
+        packages.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+        Ok(BackendSnapshot {
+            id: BackendId::Apk,
+            packages,
+        })
+    }
+
+    async fn inspect(
+        &self,
+        key: &PkgKey,
+        cancel: &CancellationToken,
+    ) -> Result<PkgDetail, BackendError> {
+        let args = vec![
+            "info".to_owned(),
+            "-s".to_owned(),
+            "-d".to_owned(),
+            "-w".to_owned(),
+            key.name.to_string(),
+        ];
+        let out = run_capture(&self.cfg.apk_bin, &args, &[0], cancel).await?;
+        Ok(parse_apk_info_output(&out.stdout))
+    }
+
+    async fn plan_tx(
+        &self,
+        req: &TxRequest,
+        cancel: &CancellationToken,
+    ) -> Result<TxPlan, BackendError> {
+        if (req.upgrade || !req.install.is_empty()) && !req.remove.is_empty() {
+            let mut plan = TxPlan::default();
+            plan.conflicts.push(
+                "Mixed install/upgrade and remove in one apk transaction is not supported; run separately.".to_owned(),
+            );
+            return Ok(plan);
+        }
+
+        let mut args = Vec::new();
+        let is_remove = !req.remove.is_empty();
+        if req.upgrade {
+            args.push("upgrade".to_owned());
+            args.push("--simulate".to_owned());
+        } else if !req.install.is_empty() {
+            args.push("add".to_owned());
+            args.push("--simulate".to_owned());
+            for k in &req.install {
+                args.push(k.name.to_string());
+            }
+        } else if is_remove {
+            args.push("del".to_owned());
+            args.push("--simulate".to_owned());
+            for k in &req.remove {
+                args.push(k.name.to_string());
+            }
+        } else {
+            return Ok(TxPlan::default());
+        }
+
+        let out = run_capture(&self.cfg.apk_bin, &args, &[0, 1], cancel).await?;
+        let mut plan = parse_apk_simulate_output(&out.stdout, &out.stderr);
+        if out.exit_code != 0 && plan.conflicts.is_empty() {
+            let msg = out.stderr.trim();
+            if !msg.is_empty() {
+                plan.conflicts.push(msg.to_owned());
+            }
+        }
+        plan.explicit_targets.extend(req.install.iter().cloned());
+        Ok(plan)
+    }
+
+    fn build_tx_command(&self, plan: &TxPlan, opts: &ExecOpts) -> CommandSpec {
+        let mut args = Vec::new();
+        let targets = if !plan.explicit_targets.is_empty() {
+            &plan.explicit_targets
+        } else {
+            &plan.to_install
+        };
+        if !plan.to_upgrade.is_empty() && targets.is_empty() {
+            args.push("upgrade".to_owned());
+            if opts.no_color {
+                args.push("--no-progress".to_owned());
+            }
+        } else if !targets.is_empty() {
+            args.push("add".to_owned());
+            if opts.no_color {
+                args.push("--no-progress".to_owned());
+            }
+            for k in targets {
+                args.push(k.name.to_string());
+            }
+        } else if !plan.to_remove.is_empty() {
+            args.push("del".to_owned());
+            if opts.no_color {
+                args.push("--no-progress".to_owned());
+            }
+            for k in &plan.to_remove {
+                args.push(k.name.to_string());
+            }
+        }
+        CommandSpec {
+            program: self.cfg.apk_bin.to_string_lossy().into_owned(),
+            args,
+            env: vec![
+                ("LC_ALL".to_owned(), "C".to_owned()),
+                ("LANG".to_owned(), "C".to_owned()),
+            ],
+            needs_root: true,
+        }
+    }
+
+    fn check_locks(&self) -> LockStatus {
+        rig_exec::check_fcntl_lock(&self.cfg.lock_path)
+    }
+
+    fn protected_packages(&self, installed: &[Package]) -> BTreeSet<PkgKey> {
+        let mut protected_names: BTreeSet<&str> = [
+            "alpine-base",
+            "alpine-baselayout",
+            "apk-tools",
+            "busybox",
+            "musl",
+            "linux-lts",
+            "linux-virt",
+            "linux-edge",
+        ]
+        .into_iter()
+        .collect();
+        for extra in &self.cfg.extra_protected {
+            protected_names.insert(extra.as_str());
+        }
+        let kernel_rel = running_kernel_release();
+        installed
+            .iter()
+            .filter(|pkg| {
+                pkg.installed
+                    && (protected_names.contains(pkg.key.name.as_str())
+                        || is_running_kernel_package(
+                            pkg.key.name.as_str(),
+                            pkg.installed_version.as_deref(),
+                            kernel_rel.as_deref(),
+                        ))
+            })
+            .map(|pkg| pkg.key.clone())
+            .collect()
+    }
+
+    fn make_progress_extractor(&self) -> Box<dyn ProgressExtractor> {
+        Box::new(ApkProgressExtractor)
+    }
+}
+
+/// Splits an `apk` package token like `apk-tools-3.0.12-r0` into `("apk-tools", "3.0.12-r0")`.
+#[must_use]
+pub fn split_apk_name_version(token: &str) -> Option<(String, String)> {
+    let mut parts = token.rsplitn(3, '-');
+    let rev = parts.next()?;
+    let ver = parts.next()?;
+    let name = parts.next()?;
+    if name.is_empty() || !ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((name.to_owned(), format!("{ver}-{rev}")))
+}
+
+#[must_use]
+pub fn parse_apk_list_output(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let Some(first) = line.split_whitespace().next() else {
+            continue;
+        };
+        if let Some(pair) = split_apk_name_version(first) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn parse_apk_upgradable_output(raw: &str) -> BTreeMap<String, CompactString> {
+    let mut map = BTreeMap::new();
+    for (name, ver) in parse_apk_list_output(raw) {
+        map.insert(name, CompactString::new(ver));
+    }
+    map
+}
+
+#[must_use]
+pub fn parse_apk_info_output(raw: &str) -> PkgDetail {
+    let mut detail = PkgDetail::default();
+    let mut section = "";
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            section = "";
+            continue;
+        }
+        if line.ends_with("description:") {
+            section = "desc";
+            continue;
+        }
+        if line.ends_with("webpage:") {
+            section = "url";
+            continue;
+        }
+        if line.ends_with("installed size:") {
+            section = "size";
+            continue;
+        }
+        match section {
+            "url" => detail.url = Some(CompactString::new(line)),
+            "size" => {
+                if let Ok(sz) = parse_bytes(line) {
+                    detail.installed_size = Some(sz);
+                }
+            }
+            _ => {}
+        }
+    }
+    detail
+}
+
+#[must_use]
+pub fn parse_apk_simulate_output(stdout: &str, stderr: &str) -> TxPlan {
+    let mut plan = TxPlan::default();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        // Example: `(1/1) Installing figlet (2.2.5-r3)` or `(1/1) Purging figlet (2.2.5-r3)`
+        if let Some(rest) = line.strip_prefix('(')
+            && let Some((_, after)) = rest.split_once(") ")
+        {
+            let mut words = after.split_whitespace();
+            let action = words.next().unwrap_or("");
+            let pkg = words.next().unwrap_or("");
+            if !pkg.is_empty() {
+                let key = PkgKey::new(BackendId::Apk, "apk", PkgScope::System, pkg);
+                match action {
+                    "Installing" => plan.to_install.push(key),
+                    "Upgrading" => plan.to_upgrade.push(key),
+                    "Purging" => plan.to_remove.push(key),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut in_error = false;
+    for raw in stdout.lines().chain(stderr.lines()) {
+        let line = raw.trim();
+        if line.is_empty() {
+            in_error = false;
+            continue;
+        }
+        if line.starts_with("ERROR:") {
+            in_error = true;
+            if !plan.conflicts.iter().any(|c| c == line) {
+                plan.conflicts.push(line.to_owned());
+            }
+        } else if in_error {
+            if let Some(last) = plan.conflicts.last_mut() {
+                last.push(' ');
+                last.push_str(line);
+            }
+        } else if line.starts_with("World updated, but the following packages are not removed") {
+            plan.warnings.push(line.to_owned());
+        }
+    }
+    plan
+}
+
+#[must_use]
+pub fn default_apk_source_stamps() -> Vec<SourceStamp> {
+    let mut stamps = Vec::new();
+    for p in [
+        "/lib/apk/db/installed",
+        "/etc/apk/world",
+        "/etc/apk/repositories",
+    ] {
+        if let Some(s) = stat_source_stamp(Path::new(p)) {
+            stamps.push(s);
+        }
+    }
+    stamps
+}
+
+#[derive(Debug, Default)]
+pub struct ApkProgressExtractor;
+
+impl ProgressExtractor for ApkProgressExtractor {
+    fn observe_line(&mut self, line: &str, state: &mut ProgressState) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let observed_at = state.elapsed;
+        if trimmed.contains("Installing ") || trimmed.contains("Upgrading ") {
+            if let Some(step) = state
+                .phases
+                .iter_mut()
+                .find(|p| p.kind == PhaseKind::Install)
+                && !matches!(step.status, PhaseStatus::Done | PhaseStatus::Failed)
+            {
+                step.status = PhaseStatus::Active(ProgressSignal::Indeterminate {
+                    label: CompactString::new(trimmed),
+                });
+            }
+            state.last_observation = Some(observed_at);
+        } else if trimmed.starts_with("OK:") {
+            state.last_observation = Some(observed_at);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_alpine_325_outputs() {
+        assert_eq!(
+            split_apk_name_version("apk-tools-3.0.12-r0"),
+            Some(("apk-tools".to_owned(), "3.0.12-r0".to_owned()))
+        );
+        let upg = parse_apk_upgradable_output(
+            "apk-tools-3.0.13-r0 x86_64 {apk-tools} (GPL-2.0-only) [upgradable from: apk-tools-3.0.12-r0]\n",
+        );
+        assert_eq!(upg.get("apk-tools").map(|s| s.as_str()), Some("3.0.13-r0"));
+
+        let info = parse_apk_info_output(
+            "figlet-2.2.5-r3 description:\nProgram for making large letters out of ordinary text\n\nfiglet-2.2.5-r3 webpage:\nhttp://www.figlet.org/\n\nfiglet-2.2.5-r3 installed size:\n633 KiB\n",
+        );
+        assert_eq!(info.url.as_deref(), Some("http://www.figlet.org/"));
+        assert_eq!(info.installed_size, Some(rig_core::ByteSize(633 * 1024)));
+
+        let plan = parse_apk_simulate_output(
+            "(1/1) Installing figlet (2.2.5-r3)\nOK: 8878 KiB in 17 packages\n",
+            "",
+        );
+        assert_eq!(plan.to_install.len(), 1);
+        assert_eq!(plan.to_install[0].name, "figlet");
+    }
+}

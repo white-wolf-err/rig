@@ -52,7 +52,7 @@ impl Tab {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeId {
     TokyoNight,
@@ -65,6 +65,16 @@ pub enum ThemeId {
     Terminal,
     #[serde(untagged)]
     Custom(String),
+}
+
+impl<'de> Deserialize<'de> for ThemeId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse(&raw))
+    }
 }
 
 impl ThemeId {
@@ -143,6 +153,52 @@ pub enum AurHelperMode {
     None,
 }
 
+impl AurHelperMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Paru, Self::Yay, Self::None];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Paru => "paru",
+            Self::Yay => "yay",
+            Self::None => "none",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "paru" => Some(Self::Paru),
+            "yay" => Some(Self::Yay),
+            "none" | "off" | "disabled" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// Optional external package sources that rig can report as missing and offer to install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MissingSourceKind {
+    AurHelper,
+    Flatpak,
+}
+
+impl MissingSourceKind {
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::AurHelper => "AUR helper (paru/yay)",
+            Self::Flatpak => "Flatpak",
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExecMode {
@@ -178,6 +234,12 @@ pub struct GeneralConfig {
     pub sudo_askpass_mode: AskpassMode,
     pub aur_helper: AurHelperMode,
     pub aur_eager_preload: bool,
+    pub ignore_missing_aur_helper: bool,
+    pub ignore_missing_flatpak: bool,
+    #[serde(default = "default_true")]
+    pub terminal_progress: bool,
+    #[serde(default = "default_true")]
+    pub terminal_osc52: bool,
     pub remove_flags: Vec<String>,
     pub default_exec_mode: ExecMode,
     pub scrollback_rows: usize,
@@ -196,6 +258,10 @@ impl Default for GeneralConfig {
             sudo_askpass_mode: AskpassMode::Pty,
             aur_helper: AurHelperMode::Auto,
             aur_eager_preload: false,
+            ignore_missing_aur_helper: false,
+            ignore_missing_flatpak: false,
+            terminal_progress: true,
+            terminal_osc52: true,
             remove_flags: Vec::new(),
             default_exec_mode: ExecMode::NonInteractive,
             scrollback_rows: 5_000,
@@ -217,5 +283,28 @@ pub struct Config {
 impl Config {
     pub fn clamp_invariants(&mut self) {
         self.general.scrollback_rows = self.general.scrollback_rows.clamp(1_000, 50_000);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::de::value::{Error as DeValueError, StrDeserializer};
+
+    use super::*;
+
+    #[test]
+    fn theme_id_deserializes_aliases_and_case_variants_via_parse() {
+        let parse_de = |s: &str| {
+            ThemeId::deserialize(StrDeserializer::<DeValueError>::new(s))
+                .expect("theme deserialize")
+        };
+        assert_eq!(parse_de("Tokyo-Night"), ThemeId::TokyoNight);
+        assert_eq!(parse_de("tokyonight"), ThemeId::TokyoNight);
+        assert_eq!(parse_de("ansi"), ThemeId::Terminal);
+        assert_eq!(parse_de("terminal"), ThemeId::Terminal);
+        assert_eq!(
+            parse_de("my-custom"),
+            ThemeId::Custom("my-custom".to_owned())
+        );
     }
 }

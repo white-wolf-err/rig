@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use rig_core::config::ExecMode;
+use rig_core::config::{AurHelperMode, ExecMode, MissingSourceKind};
 use rig_core::{
     AppliedChange, ByteSize, Catalog, Config, Package, PkgDetail, PkgKey, ProgressState, QueryAst,
     RepoSummary, SearchConfig, Tab, TermSnapshot, TxPlan, TxRequest,
@@ -171,20 +171,26 @@ impl PasswordBuffer {
         if self.cursor == 0 {
             return;
         }
-        let prefix: Vec<char> = self.buf.chars().take(self.cursor).collect();
-        let mut new_cursor = prefix.len();
-        while new_cursor > 0 && prefix[new_cursor - 1].is_whitespace() {
-            new_cursor -= 1;
-        }
-        while new_cursor > 0 && !prefix[new_cursor - 1].is_whitespace() {
-            new_cursor -= 1;
-        }
-        let start_b = self.byte_index_for_char(new_cursor);
         let end_b = self.byte_index_for_char(self.cursor);
+        let prefix = &self.buf[..end_b];
+        let mut new_end_b = end_b;
+        let mut saw_non_ws = false;
+        for (idx, ch) in prefix.char_indices().rev() {
+            if ch.is_whitespace() {
+                if saw_non_ws {
+                    break;
+                }
+                new_end_b = idx;
+            } else {
+                saw_non_ws = true;
+                new_end_b = idx;
+            }
+        }
+        let new_cursor = self.buf[..new_end_b].chars().count();
         let mut next = Zeroizing::new(String::with_capacity(
             self.buf.capacity().max(INITIAL_SECRET_CAP),
         ));
-        next.push_str(&self.buf[..start_b]);
+        next.push_str(&self.buf[..new_end_b]);
         next.push_str(&self.buf[end_b..]);
         self.replace_contents(next, new_cursor);
     }
@@ -368,6 +374,102 @@ impl fmt::Debug for PasswordModalState {
     }
 }
 
+/// Real availability state for optional sources (`AUR` helper on Arch, `Flatpak` on Linux).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceStatus {
+    /// `true` once populated by runtime probing (keeps layout-only unit/snapshot tests clean).
+    pub populated: bool,
+    pub is_arch: bool,
+    pub has_paru: bool,
+    pub has_yay: bool,
+    pub aur_mode: AurHelperMode,
+    pub active_aur_helper: Option<CompactString>,
+    pub has_flatpak: bool,
+    pub ignore_missing_aur_helper: bool,
+    pub ignore_missing_flatpak: bool,
+}
+
+impl SourceStatus {
+    #[must_use]
+    pub fn aur_missing(&self) -> bool {
+        self.populated
+            && self.is_arch
+            && self.aur_mode != AurHelperMode::None
+            && self.active_aur_helper.is_none()
+    }
+
+    #[must_use]
+    pub fn flatpak_missing(&self) -> bool {
+        self.populated && !self.has_flatpak
+    }
+
+    #[must_use]
+    pub fn unignored_missing(&self) -> Vec<MissingSourceKind> {
+        let mut out = Vec::new();
+        if self.aur_missing() && !self.ignore_missing_aur_helper {
+            out.push(MissingSourceKind::AurHelper);
+        }
+        if self.flatpak_missing() && !self.ignore_missing_flatpak {
+            out.push(MissingSourceKind::Flatpak);
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn aur_badge(&self) -> Option<(CompactString, bool)> {
+        if !self.populated || !self.is_arch {
+            return None;
+        }
+        if let Some(h) = &self.active_aur_helper {
+            return Some((CompactString::new(format!("aur:{h}")), false));
+        }
+        if self.aur_mode == AurHelperMode::None {
+            return Some((CompactString::const_new("aur:off"), false));
+        }
+        Some((CompactString::const_new("aur:missing"), true))
+    }
+
+    #[must_use]
+    pub fn flatpak_badge(&self) -> Option<(CompactString, bool)> {
+        if !self.populated {
+            return None;
+        }
+        if self.has_flatpak {
+            Some((CompactString::const_new("flatpak"), false))
+        } else {
+            Some((CompactString::const_new("flatpak:missing"), true))
+        }
+    }
+}
+
+/// Interactive prompt shown when an optional source (AUR helper or Flatpak) is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingSourceModalState {
+    pub kind: MissingSourceKind,
+    /// `0` = `paru`, `1` = `yay` (used only when `kind == MissingSourceKind::AurHelper`).
+    pub selected_helper: u8,
+    /// Whether the selected AUR helper package exists in an enabled sync repo (never guessed).
+    pub aur_in_repo: bool,
+    pub remaining: Vec<MissingSourceKind>,
+}
+
+impl MissingSourceModalState {
+    #[must_use]
+    pub fn chosen_aur_mode(&self) -> AurHelperMode {
+        if self.selected_helper == 0 {
+            AurHelperMode::Paru
+        } else {
+            AurHelperMode::Yay
+        }
+    }
+}
+
+/// Interactive AUR helper chooser (`auto`, `paru`, `yay`, `none`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AurHelperPickerState {
+    pub selected: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
@@ -375,6 +477,8 @@ pub enum ModalState {
     Confirm(Box<ConfirmModalState>),
     Password(Box<PasswordModalState>),
     Exec(Box<ExecModalState>),
+    MissingSource(MissingSourceModalState),
+    AurHelperPicker(AurHelperPickerState),
 }
 
 /// Precomputed real counts derived from the loaded `Catalog` (recomputed only on data change).
@@ -428,6 +532,7 @@ pub enum ChipFilter {
     Foreign,
     Repo(CompactString),
     Aur,
+    Flatpak,
 }
 
 impl ChipFilter {
@@ -443,9 +548,54 @@ impl ChipFilter {
             Self::Foreign => CompactString::const_new("Foreign"),
             Self::Repo(repo) => repo.clone(),
             Self::Aur => CompactString::const_new("AUR"),
+            Self::Flatpak => CompactString::const_new("Flatpak"),
         }
     }
 }
+
+/// Lazy loading state for the full AUR package list (~130k entries from `aur.archlinux.org`).
+/// Stays `Idle` until the user navigates into the `AUR` chip on the Install tab (or `rig --aur`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AurCatalogState {
+    #[default]
+    Idle,
+    Loading {
+        phase: String,
+        bytes_done: Option<u64>,
+        bytes_total: Option<u64>,
+    },
+    Ready {
+        count: usize,
+        from_stale_cache: bool,
+        offline_reason: Option<String>,
+    },
+    Failed {
+        reason: String,
+        has_installed_aur: bool,
+    },
+}
+
+/// Lazy loading state for the full Flatpak application catalog (`flatpak remote-ls`).
+/// Stays `Idle` until the user navigates into the `Flatpak` chip on the Install tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FlatpakCatalogState {
+    #[default]
+    Idle,
+    Loading {
+        phase: String,
+    },
+    Ready {
+        count: usize,
+        from_stale_cache: bool,
+        offline_reason: Option<String>,
+    },
+    Failed {
+        reason: String,
+        has_installed_flatpak: bool,
+    },
+}
+
+pub const MAX_DETAIL_CACHE_ENTRIES: usize = 512;
 
 /// Single source of truth for the TEA UI state.
 #[derive(Debug, Clone)]
@@ -456,6 +606,10 @@ pub struct AppState {
     pub distro_label: CompactString,
     pub backends_label: CompactString,
     pub has_aur_helper: bool,
+    pub aur_catalog_state: AurCatalogState,
+    pub has_flatpak: bool,
+    pub flatpak_catalog_state: FlatpakCatalogState,
+    pub source_status: SourceStatus,
     pub catalog: Arc<Catalog>,
     pub catalog_id: u64,
     pub counts: CatalogCounts,
@@ -474,6 +628,7 @@ pub struct AppState {
     pub marked: BTreeSet<PkgKey>,
     pub queue_size_cache: Option<ByteSize>,
     pub detail_cache: HashMap<PkgKey, PkgDetail>,
+    pub detail_cache_order: VecDeque<PkgKey>,
     pub detail_loading: Option<PkgKey>,
     pub planning: bool,
     pub last_exec_plan: Option<TxPlan>,
@@ -482,6 +637,8 @@ pub struct AppState {
     pub search_config: SearchConfig,
     pub keymap: Keymap,
     pub show_terminal_pane: bool,
+    pub terminal_progress: bool,
+    pub terminal_osc52: bool,
     pub default_exec_mode: ExecMode,
     pub remove_flags: Vec<String>,
     pub theme: ResolvedTheme,
@@ -517,6 +674,10 @@ impl AppState {
             distro_label: distro_label.into(),
             backends_label: backends_label.into(),
             has_aur_helper: false,
+            aur_catalog_state: AurCatalogState::Idle,
+            has_flatpak: false,
+            flatpak_catalog_state: FlatpakCatalogState::Idle,
+            source_status: SourceStatus::default(),
             catalog: Arc::new(Catalog::default()),
             catalog_id: 0,
             counts: CatalogCounts::default(),
@@ -535,6 +696,7 @@ impl AppState {
             marked: BTreeSet::new(),
             queue_size_cache: None,
             detail_cache: HashMap::new(),
+            detail_cache_order: VecDeque::new(),
             detail_loading: None,
             planning: false,
             last_exec_plan: None,
@@ -543,6 +705,8 @@ impl AppState {
             search_config: SearchConfig::default(),
             keymap: Keymap::default(),
             show_terminal_pane: true,
+            terminal_progress: true,
+            terminal_osc52: true,
             default_exec_mode: ExecMode::NonInteractive,
             remove_flags: Vec::new(),
             theme,
@@ -565,12 +729,36 @@ impl AppState {
     pub fn apply_config(&mut self, cfg: &Config) -> Vec<String> {
         self.reduced_motion = cfg.general.reduced_motion;
         self.show_terminal_pane = cfg.general.show_terminal_pane;
+        self.terminal_progress = cfg.general.terminal_progress;
+        self.terminal_osc52 = cfg.general.terminal_osc52;
         self.default_exec_mode = cfg.general.default_exec_mode;
         self.remove_flags = cfg.general.remove_flags.clone();
         self.search_config = cfg.search.clone();
+        self.source_status.aur_mode = cfg.general.aur_helper;
+        self.source_status.ignore_missing_aur_helper = cfg.general.ignore_missing_aur_helper;
+        self.source_status.ignore_missing_flatpak = cfg.general.ignore_missing_flatpak;
         let warnings = self.keymap.apply_key_overrides(&cfg.keys);
         self.dirty = true;
         warnings
+    }
+
+    /// Inserts `detail` into the bounded LRU-like detail cache (`P-09`).
+    pub fn insert_detail_cache(&mut self, key: PkgKey, detail: PkgDetail) {
+        if let Some(pos) = self.detail_cache_order.iter().position(|k| k == &key) {
+            self.detail_cache_order.remove(pos);
+        }
+        self.detail_cache_order.push_back(key.clone());
+        self.detail_cache.insert(key, detail);
+        while self.detail_cache_order.len() > MAX_DETAIL_CACHE_ENTRIES {
+            if let Some(evicted) = self.detail_cache_order.pop_front() {
+                self.detail_cache.remove(&evicted);
+            }
+        }
+    }
+
+    pub fn clear_detail_cache(&mut self) {
+        self.detail_cache.clear();
+        self.detail_cache_order.clear();
     }
 
     pub fn bump_catalog_id(&mut self) {
@@ -610,11 +798,14 @@ impl AppState {
         let mut chips = Vec::new();
         match self.active_tab {
             Tab::Install => {
-                // Fixed order: All, optional host-available backends (AUR; Flatpak omitted
-                // until implemented), state chips with matches, then real present repos.
+                // Fixed order: All, optional host-available backends (AUR, Flatpak),
+                // state chips with matches, then real present repos (deduping backend labels).
                 chips.push(ChipFilter::All);
                 if self.has_aur_helper {
                     chips.push(ChipFilter::Aur);
+                }
+                if self.has_flatpak {
+                    chips.push(ChipFilter::Flatpak);
                 }
                 if self.counts.total == 0 || self.counts.installed > 0 {
                     chips.push(ChipFilter::Installed);
@@ -626,9 +817,16 @@ impl AppState {
                     chips.push(ChipFilter::NotInstalled);
                 }
                 for repo in &self.repo_counts {
-                    if repo.count > 0 {
-                        chips.push(ChipFilter::Repo(repo.repo.clone()));
+                    if repo.count == 0 {
+                        continue;
                     }
+                    if self.has_aur_helper && repo.repo.eq_ignore_ascii_case("aur") {
+                        continue;
+                    }
+                    if self.has_flatpak && repo.repo.eq_ignore_ascii_case("flatpak") {
+                        continue;
+                    }
+                    chips.push(ChipFilter::Repo(repo.repo.clone()));
                 }
             }
             Tab::Remove => {

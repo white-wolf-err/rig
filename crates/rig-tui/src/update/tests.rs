@@ -1,0 +1,1278 @@
+use rig_core::{BackendId, ColorMode, IconMode, Package, PkgKey, PkgScope, ThemeId};
+
+use super::*;
+use crate::theme::{ColorDepth, detect_icon_mode, resolve_theme};
+
+fn test_state() -> AppState {
+    let theme = resolve_theme(&ThemeId::TokyoNight, ColorDepth::Truecolor);
+    let icons = detect_icon_mode(
+        IconMode::Unicode,
+        Some("xterm-256color"),
+        Some("C.UTF-8"),
+        None,
+    );
+    let mut state = AppState::new(
+        "cachyos",
+        "0 backends",
+        theme,
+        ColorDepth::Truecolor,
+        icons,
+        false,
+    );
+    let _ = ColorMode::Auto;
+    state.dirty = false;
+    state
+}
+
+#[test]
+fn esc_backs_out_innermost_layer_and_never_quits() {
+    let mut state = test_state();
+    update(&mut state, Msg::Key(KeyEvent::ch('?')));
+    assert_eq!(state.modal, Some(ModalState::Help));
+
+    update(&mut state, Msg::Key(KeyEvent::ch('/')));
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    assert_eq!(state.modal, None);
+    assert!(!state.should_quit);
+
+    update(&mut state, Msg::Key(KeyEvent::ch('/')));
+    assert_eq!(state.focus, FocusPane::Search);
+    update(&mut state, Msg::Key(KeyEvent::ch('r')));
+    update(&mut state, Msg::Key(KeyEvent::ch('g')));
+    assert_eq!(state.search_input.value(), "rg");
+
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    assert_eq!(state.focus, FocusPane::List);
+    assert_eq!(state.search_input.value(), "rg");
+
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    assert_eq!(state.search_input.value(), "");
+
+    let effects = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    assert!(effects.is_empty());
+    assert!(!state.should_quit);
+}
+
+#[test]
+fn tabs_cycle_and_q_quits_only_from_top_level() {
+    let mut state = test_state();
+    assert_eq!(state.active_tab, Tab::Install);
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Tab)));
+    assert_eq!(state.active_tab, Tab::Remove);
+    update(&mut state, Msg::Key(KeyEvent::ch('3')));
+    assert_eq!(state.active_tab, Tab::Updates);
+
+    update(&mut state, Msg::Key(KeyEvent::ch('/')));
+    update(&mut state, Msg::Key(KeyEvent::ch('q')));
+    assert!(!state.should_quit);
+    assert_eq!(state.search_input.value(), "q");
+
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    let effects = update(&mut state, Msg::Key(KeyEvent::ch('q')));
+    assert!(state.should_quit);
+    assert_eq!(effects, vec![Effect::Exit]);
+}
+
+#[test]
+fn rt26_typed_applied_changes_reconcile_catalog_directly() {
+    let mut state = test_state();
+    let key = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "pkg-alpha");
+    let cat = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![Package {
+            key: key.clone(),
+            version: "2.0.0-1".into(),
+            installed_version: None,
+            desc: "test entry".into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        }],
+        repo_counts: Vec::new(),
+    };
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "test-tx".into(),
+            interactive: false,
+        },
+    );
+    update(
+        &mut state,
+        Msg::ExecFinished {
+            exit_code: Some(0),
+            interrupted: false,
+            success: true,
+            tail_lines: Vec::new(),
+            applied: vec![AppliedChange {
+                op: TxOp::Install,
+                key,
+                old_ver: None,
+                new_ver: Some("2.0.0-1".into()),
+            }],
+        },
+    );
+    assert!(state.catalog.packages[0].installed);
+    assert_eq!(
+        state.catalog.packages[0].installed_version.as_deref(),
+        Some("2.0.0-1")
+    );
+}
+
+#[test]
+fn rt08_exec_tick_never_fabricates_determinate_progress() {
+    let mut state = test_state();
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "stalled-cmd".into(),
+            interactive: false,
+        },
+    );
+    update(
+        &mut state,
+        Msg::ExecTick {
+            elapsed: Duration::from_secs(60),
+        },
+    );
+    let Some(ModalState::Exec(exec)) = &state.modal else {
+        panic!("expected Exec modal");
+    };
+    assert_eq!(exec.progress.elapsed, Duration::from_secs(60));
+    assert_eq!(exec.progress.finished_pkgs, 0);
+    assert!(matches!(
+        &exec.progress.phases[0].status,
+        PhaseStatus::Active(rig_core::ProgressSignal::Indeterminate { .. })
+    ));
+}
+
+#[test]
+fn protected_package_removal_requires_exact_confirm_word() {
+    let mut state = test_state();
+    let linux_key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "linux");
+    let plan = TxPlan {
+        to_remove: vec![linux_key.clone()],
+        ..TxPlan::default()
+    };
+    update(
+        &mut state,
+        Msg::TxPlanReady {
+            request: TxRequest {
+                install: Vec::new(),
+                remove: vec![linux_key.clone()],
+                upgrade: false,
+            },
+            plan: plan.clone(),
+            protected_targets: vec![linux_key],
+        },
+    );
+    // Pressing Enter before typing CONFIRM must NOT emit ExecutePlan!
+    let effects = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(effects.is_empty());
+
+    for ch in "CONFIR".chars() {
+        let eff = update(&mut state, Msg::Key(KeyEvent::ch(ch)));
+        assert!(eff.is_empty());
+    }
+    let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(eff.is_empty());
+
+    update(&mut state, Msg::Key(KeyEvent::ch('M')));
+    let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert_eq!(
+        eff,
+        vec![Effect::ExecutePlan {
+            plan,
+            interactive: false,
+        }]
+    );
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn updates_refreshed_updates_target_version_and_counts() {
+    let mut state = test_state();
+    let key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "curl");
+    let alt_key = PkgKey::new(BackendId::Apt, "main", PkgScope::System, "curl");
+    let cat = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: key.clone(),
+                version: "8.10.0-1".into(),
+                installed_version: Some("8.10.0-1".into()),
+                desc: "URL transfer tool".into(),
+                installed_size: Some(rig_core::ByteSize(1_048_576)),
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: alt_key.clone(),
+                version: "8.10.0-1".into(),
+                installed_version: Some("8.10.0-1".into()),
+                desc: "URL transfer tool (apt)".into(),
+                installed_size: Some(rig_core::ByteSize(1_048_576)),
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+    let id_after_load = state.catalog_id;
+    assert_eq!(state.counts.updates, 0);
+
+    state.detail_cache.insert(key.clone(), PkgDetail::default());
+    let mut updates = BTreeMap::new();
+    updates.insert(key.clone(), "8.11.0-1".to_owned());
+    update(&mut state, Msg::UpdatesRefreshed(updates.clone()));
+
+    assert_eq!(state.counts.updates, 1);
+    assert!(state.catalog.packages[0].has_update);
+    assert!(!state.catalog.packages[1].has_update); // canonical PkgKey isolation
+    assert_eq!(
+        state.catalog.packages[0].installed_version.as_deref(),
+        Some("8.10.0-1")
+    );
+    assert_eq!(state.catalog.packages[0].version.as_str(), "8.11.0-1");
+    assert!(!state.detail_cache.contains_key(&key)); // invalidated
+    assert!(state.catalog_id > id_after_load);
+
+    // Repeating identical updates is a no-op (no catalog_id bump or Arc::make_mut clone).
+    let id_before_noop = state.catalog_id;
+    let ptr_before = Arc::as_ptr(&state.catalog);
+    update(&mut state, Msg::UpdatesRefreshed(updates));
+    assert_eq!(state.catalog_id, id_before_noop);
+    assert_eq!(Arc::as_ptr(&state.catalog), ptr_before);
+
+    // Removing key from authoritative map resets stale has_update back to false.
+    update(&mut state, Msg::UpdatesRefreshed(BTreeMap::new()));
+    assert_eq!(state.counts.updates, 0);
+    assert!(!state.catalog.packages[0].has_update);
+    assert_eq!(state.catalog.packages[0].version.as_str(), "8.10.0-1");
+}
+
+#[test]
+fn rt23_stale_sync_generation_is_ignored() {
+    let mut state = test_state();
+    let make_cat = |pkg_name: &str| {
+        Arc::new(Catalog {
+            distro_id: "cachyos".into(),
+            packages: vec![Package {
+                key: PkgKey::new(BackendId::Arch, "core", PkgScope::System, pkg_name),
+                version: "1.0.0-1".into(),
+                installed_version: None,
+                desc: String::new().into(),
+                installed_size: None,
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            }],
+            repo_counts: Vec::new(),
+        })
+    };
+
+    update(&mut state, Msg::SyncStarted(1));
+    update(&mut state, Msg::SyncStarted(2));
+    update(
+        &mut state,
+        Msg::CatalogLoadedGen {
+            generation: 2,
+            catalog: Box::new(make_cat("gen2-pkg")),
+        },
+    );
+    update(
+        &mut state,
+        Msg::CatalogLoadedGen {
+            generation: 1,
+            catalog: Box::new(make_cat("stale-gen1-pkg")),
+        },
+    );
+    assert_eq!(state.catalog.packages[0].key.name, "gen2-pkg");
+}
+
+#[test]
+fn password_modal_clears_secret_buffer_on_submit_and_esc() {
+    let mut state = test_state();
+    let plan = TxPlan::default();
+    update(
+        &mut state,
+        Msg::RequestSudoPassword {
+            plan: plan.clone(),
+            interactive: false,
+            error: None,
+        },
+    );
+    for ch in "hunter2".chars() {
+        update(&mut state, Msg::Key(KeyEvent::ch(ch)));
+    }
+    let debug_str = format!("{:?}", state.modal);
+    assert!(!debug_str.contains("hunter2"));
+
+    let effects = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert_eq!(
+        effects,
+        vec![Effect::SubmitSudoPassword {
+            plan: plan.clone(),
+            interactive: false,
+            password: Zeroizing::new("hunter2".to_owned()),
+        }]
+    );
+    let eff_dbg = format!("{effects:?}");
+    assert!(!eff_dbg.contains("hunter2"));
+    assert!(state.modal.is_none());
+
+    // Also test Esc reset + cursor editing.
+    update(
+        &mut state,
+        Msg::RequestSudoPassword {
+            plan,
+            interactive: false,
+            error: None,
+        },
+    );
+    for ch in "abcd".chars() {
+        update(&mut state, Msg::Key(KeyEvent::ch(ch)));
+    }
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Left)));
+    update(&mut state, Msg::Key(KeyEvent::ch('X')));
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Backspace)));
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::End)));
+    if let Some(ModalState::Password(pw)) = &state.modal {
+        assert_eq!(pw.input.expose_for_test(), "abcd");
+    } else {
+        panic!("expected password modal");
+    }
+    let esc_eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    assert!(esc_eff.is_empty());
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn detail_overlay_wide_guard_and_medium_scrolling() {
+    let mut state = test_state();
+    state.viewport = (120, 40);
+    let detail = PkgDetail {
+        depends: (0..40).map(|i| format!("dep-{i}").into()).collect(),
+        optional_deps: (0..20)
+            .map(|i| format!("opt-{i}: optional feature {i}").into())
+            .collect(),
+        ..Default::default()
+    };
+    let key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "bigpkg");
+    let cat = Catalog {
+        distro_id: "arch".into(),
+        packages: vec![Package {
+            key: key.clone(),
+            version: "1.0.0-1".into(),
+            installed_version: Some("1.0.0-1".into()),
+            desc: "A package with lots of metadata and dependencies".into(),
+            installed_size: Some(rig_core::ByteSize(1024)),
+            download_size: Some(rig_core::ByteSize(512)),
+            installed: true,
+            explicit: true,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        }],
+        repo_counts: Vec::new(),
+    };
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+    update(
+        &mut state,
+        Msg::DetailLoaded {
+            key,
+            detail: Box::new(detail),
+        },
+    );
+
+    // Wide viewport: NEVER enter invisible blocking DetailOverlay!
+    update(&mut state, Msg::Key(KeyEvent::ch('d')));
+    assert_eq!(state.modal, None);
+    assert!(
+        state
+            .status_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("wide"))
+    );
+
+    // Medium viewport: opens DetailOverlay and j/k/J/K/PgDn/PgUp/g/G scroll it cleanly.
+    update(&mut state, Msg::Resize(96, 26));
+    update(&mut state, Msg::Key(KeyEvent::ch('d')));
+    assert_eq!(state.modal, Some(ModalState::DetailOverlay));
+
+    update(&mut state, Msg::Key(KeyEvent::ch('j')));
+    assert_eq!(state.detail_scroll, 1);
+    update(&mut state, Msg::Key(KeyEvent::ch('J')));
+    assert_eq!(state.detail_scroll, 3);
+    update(&mut state, Msg::Key(KeyEvent::ch('k')));
+    assert_eq!(state.detail_scroll, 2);
+    update(&mut state, Msg::Key(KeyEvent::ch('K')));
+    assert_eq!(state.detail_scroll, 0);
+
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::PageDown)));
+    let max_s = detail_max_scroll(&state);
+    assert!(max_s > 0);
+    assert!(state.detail_scroll <= max_s);
+    update(&mut state, Msg::Key(KeyEvent::ch('G')));
+    assert_eq!(state.detail_scroll, max_s);
+    update(&mut state, Msg::Key(KeyEvent::ch('g')));
+    assert_eq!(state.detail_scroll, 0);
+
+    // Resizing to Wide automatically closes open DetailOverlay.
+    update(&mut state, Msg::Resize(130, 40));
+    assert_eq!(state.modal, None);
+}
+
+#[test]
+fn mouse_wheel_routes_by_modal_and_clicks_hit_targets() {
+    let mut state = test_state();
+    state.viewport = (120, 40);
+    let mut packages = Vec::new();
+    for i in 0..10 {
+        packages.push(Package {
+            key: PkgKey::new(
+                BackendId::Arch,
+                if i < 5 { "core" } else { "extra" },
+                PkgScope::System,
+                format!("pkg-{i:02}"),
+            ),
+            version: "1.0-1".into(),
+            installed_version: (i < 3).then(|| "1.0-1".into()),
+            desc: "desc".into(),
+            installed_size: Some(rig_core::ByteSize(1024)),
+            download_size: Some(rig_core::ByteSize(512)),
+            installed: i < 3,
+            explicit: i < 3,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        });
+    }
+    let mut cat = Catalog {
+        distro_id: "arch".into(),
+        packages,
+        repo_counts: Vec::new(),
+    };
+    cat.recompute_repo_counts();
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+    assert_eq!(state.selected_idx, Some(0));
+
+    // Left-click tab Remove.
+    let layout =
+        crate::view::LayoutRects::compute(&state, ratatui_core::layout::Rect::new(0, 0, 120, 40));
+    let rem_tab = layout.tabs.iter().find(|t| t.tab == Tab::Remove).unwrap();
+    update(
+        &mut state,
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rem_tab.rect.x,
+            row: rem_tab.rect.y,
+        }),
+    );
+    assert_eq!(state.active_tab, Tab::Remove);
+
+    // Switch back to Install by clicking tab.
+    let ins_tab = layout.tabs.iter().find(|t| t.tab == Tab::Install).unwrap();
+    update(
+        &mut state,
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ins_tab.rect.x,
+            row: ins_tab.rect.y,
+        }),
+    );
+    assert_eq!(state.active_tab, Tab::Install);
+
+    // Left-click row 2.
+    let layout =
+        crate::view::LayoutRects::compute(&state, ratatui_core::layout::Rect::new(0, 0, 120, 40));
+    update(
+        &mut state,
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: layout.list_rows_area.x + 2,
+            row: layout.list_rows_area.y + 2,
+        }),
+    );
+    assert_eq!(state.selected_idx, Some(2));
+
+    // Left-click Installed chip.
+    let inst_chip_idx = state
+        .available_chips
+        .iter()
+        .position(|c| *c == ChipFilter::Installed)
+        .unwrap();
+    let chip_hit = layout
+        .chips
+        .iter()
+        .find(|c| c.index == inst_chip_idx)
+        .unwrap();
+    update(
+        &mut state,
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: chip_hit.rect.x,
+            row: chip_hit.rect.y,
+        }),
+    );
+    assert_eq!(state.active_chip, ChipFilter::Installed);
+    assert_eq!(state.filtered.len(), 3);
+
+    // Wheel events must NOT leak when Help/Confirm/Password is open.
+    state.selected_idx = Some(0);
+    update(&mut state, Msg::Key(KeyEvent::ch('?')));
+    update(
+        &mut state,
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: layout.list_rows_area.x + 1,
+            row: layout.list_rows_area.y + 1,
+        }),
+    );
+    assert_eq!(state.selected_idx, Some(0));
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+
+    // Exec modal routes wheel events to TermScroll.
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "test".into(),
+            interactive: false,
+        },
+    );
+    let mut snap = TermSnapshot::empty(80, 20);
+    snap.scrollback_len = 25;
+    update(&mut state, Msg::TermSnapshotReady(Arc::new(snap)));
+    let eff = update(
+        &mut state,
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 10,
+        }),
+    );
+    assert_eq!(eff, vec![Effect::TermScroll(3)]);
+    let eff = update(
+        &mut state,
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 10,
+        }),
+    );
+    assert_eq!(eff, vec![Effect::TermScroll(0)]);
+}
+
+#[test]
+fn cycle_remove_filter_never_desyncs_with_hidden_chips() {
+    let mut state = test_state();
+    let cat = Catalog {
+        distro_id: "debian".into(),
+        packages: vec![Package {
+            key: PkgKey::new(BackendId::Apt, "main", PkgScope::System, "curl"),
+            version: "8.0".into(),
+            installed_version: Some("8.0".into()),
+            desc: "curl".into(),
+            installed_size: Some(rig_core::ByteSize(1024)),
+            download_size: None,
+            installed: true,
+            explicit: true,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        }],
+        repo_counts: Vec::new(),
+    };
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+    // Only All and Explicit are visible (0 orphans, 0 foreign).
+    update(&mut state, Msg::Key(KeyEvent::ch('f')));
+    assert_eq!(state.remove_filter, RemoveFilter::Explicit);
+    assert_eq!(state.active_chip, ChipFilter::Explicit);
+    assert!(state.available_chips.contains(&state.active_chip));
+
+    update(&mut state, Msg::Key(KeyEvent::ch('f')));
+    assert_eq!(state.remove_filter, RemoveFilter::All);
+    assert_eq!(state.active_chip, ChipFilter::All);
+}
+
+#[test]
+fn exec_modal_keys_double_confirm_full_log_and_retry() {
+    let mut state = test_state();
+    let plan = TxPlan {
+        to_install: vec![PkgKey::new(
+            BackendId::Arch,
+            "extra",
+            PkgScope::System,
+            "ripgrep",
+        )],
+        ..TxPlan::default()
+    };
+    state.last_exec_plan = Some(plan.clone());
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "pacman -S ripgrep".into(),
+            interactive: false,
+        },
+    );
+    let mut snap = TermSnapshot::empty(80, 20);
+    snap.scrollback_len = 42;
+    update(&mut state, Msg::TermSnapshotReady(Arc::new(snap)));
+
+    // First `c` prompts inline confirmation instead of cancelling immediately.
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('c')));
+    assert!(eff.is_empty());
+    assert!(matches!(&state.modal, Some(ModalState::Exec(e)) if e.confirm_cancel));
+
+    // Any non-confirm key keeps running.
+    let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    assert!(eff.is_empty());
+    assert!(matches!(&state.modal, Some(ModalState::Exec(e)) if !e.confirm_cancel && e.running));
+
+    // `c` then `y` confirms cancel.
+    assert!(update(&mut state, Msg::Key(KeyEvent::ch('c'))).is_empty());
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('y')));
+    assert_eq!(eff, vec![Effect::CancelExec]);
+
+    // Finish with failure; verify `l` jumps to scrollback top and toggles back to summary.
+    update(
+        &mut state,
+        Msg::ExecFinished {
+            exit_code: Some(1),
+            interrupted: false,
+            success: false,
+            tail_lines: vec!["error: failed to commit".into()],
+            applied: Vec::new(),
+        },
+    );
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    assert_eq!(eff, vec![Effect::TermScroll(42)]);
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Exec(e)) if e.full_log_view && e.term_expanded && e.scroll_offset == 42
+    ));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    assert_eq!(eff, vec![Effect::TermScroll(0)]);
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Exec(e)) if !e.full_log_view && !e.term_expanded
+    ));
+
+    // `r` retries interactively when origin_plan is present.
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('r')));
+    assert_eq!(
+        eff,
+        vec![Effect::ExecutePlan {
+            plan,
+            interactive: true,
+        }]
+    );
+
+    // Without origin_plan, `r` is a no-op.
+    state.last_exec_plan = None;
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "raw".into(),
+            interactive: false,
+        },
+    );
+    update(
+        &mut state,
+        Msg::ExecFinished {
+            exit_code: Some(1),
+            interrupted: false,
+            success: false,
+            tail_lines: Vec::new(),
+            applied: Vec::new(),
+        },
+    );
+    assert!(update(&mut state, Msg::Key(KeyEvent::ch('r'))).is_empty());
+}
+
+#[test]
+fn updates_tab_selective_for_apt_and_full_for_arch_preserving_warning() {
+    let mut state = test_state();
+    let apt_pkg = PkgKey::new(BackendId::Apt, "main", PkgScope::System, "curl");
+    let arch_pkg = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "bash");
+    let cat = Catalog {
+        distro_id: "multi".into(),
+        packages: vec![
+            Package {
+                key: apt_pkg.clone(),
+                version: "8.1".into(),
+                installed_version: Some("8.0".into()),
+                desc: "curl".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: true,
+            },
+            Package {
+                key: arch_pkg.clone(),
+                version: "5.3".into(),
+                installed_version: Some("5.2".into()),
+                desc: "bash".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: true,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+    update(&mut state, Msg::SwitchTab(Tab::Updates));
+
+    // Marking only APT package allows selective update.
+    state.marked.insert(apt_pkg.clone());
+    let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert_eq!(
+        eff,
+        vec![Effect::PlanTransaction(TxRequest {
+            install: vec![apt_pkg],
+            remove: Vec::new(),
+            upgrade: false,
+        })]
+    );
+
+    // Finish first dry-run before initiating second plan (concurrent plans are guarded).
+    state.planning = false;
+    // Adding an Arch package forces full upgrade AND preserves warning notice.
+    state.marked.insert(arch_pkg);
+    let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert_eq!(
+        eff,
+        vec![Effect::PlanTransaction(TxRequest {
+            install: Vec::new(),
+            remove: Vec::new(),
+            upgrade: true,
+        })]
+    );
+    assert!(
+        state
+            .status_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Arch prohibits partial upgrades"))
+    );
+}
+
+#[test]
+fn search_results_drop_stale_generation_and_apply_config_wires_fields() {
+    let mut state = test_state();
+    let mut cfg = rig_core::Config::default();
+    cfg.general.show_terminal_pane = false;
+    cfg.general.default_exec_mode = ExecMode::Interactive;
+    cfg.general.remove_flags = vec!["--nosave".to_owned()];
+    cfg.search.smart_case = false;
+    cfg.keys.insert("quit".to_owned(), "Ctrl+q".to_owned());
+    let warnings = state.apply_config(&cfg);
+    assert!(warnings.is_empty());
+    assert!(!state.show_terminal_pane);
+    assert_eq!(state.default_exec_mode, ExecMode::Interactive);
+    assert_eq!(state.remove_flags, vec!["--nosave"]);
+    assert!(!state.search_config.smart_case);
+
+    // ExecStarted honors show_terminal_pane: false for non-interactive exec.
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "test".into(),
+            interactive: false,
+        },
+    );
+    assert!(matches!(&state.modal, Some(ModalState::Exec(e)) if !e.term_expanded));
+    state.modal = None;
+
+    // TxPlanReady honors default_exec_mode: Interactive.
+    let plan = TxPlan {
+        to_install: vec![PkgKey::new(
+            BackendId::Arch,
+            "extra",
+            PkgScope::System,
+            "fd",
+        )],
+        ..TxPlan::default()
+    };
+    update(
+        &mut state,
+        Msg::TxPlanReady {
+            request: TxRequest::default(),
+            plan: plan.clone(),
+            protected_targets: Vec::new(),
+        },
+    );
+    let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert_eq!(
+        eff,
+        vec![Effect::ExecutePlan {
+            plan,
+            interactive: true,
+        }]
+    );
+
+    // Overridden quit key works; old `q` does not.
+    assert!(update(&mut state, Msg::Key(KeyEvent::ch('q'))).is_empty());
+    assert!(!state.should_quit);
+    let eff = update(&mut state, Msg::Key(KeyEvent::ctrl('q')));
+    assert!(state.should_quit);
+    assert_eq!(eff, vec![Effect::Exit]);
+
+    // Stale search generation is ignored.
+    state.search_generation = 5;
+    state.filtered = vec![0];
+    update(
+        &mut state,
+        Msg::SearchResults {
+            generation: 4,
+            indices: vec![],
+            highlights: BTreeMap::new(),
+            running: false,
+        },
+    );
+    assert_eq!(state.filtered, vec![0]);
+}
+
+#[test]
+fn interactive_exec_pgup_pgdn_scrolls_locally_and_ctrl_c_closes_modals() {
+    let mut state = test_state();
+    let plan = TxPlan {
+        to_install: vec![PkgKey::new(
+            BackendId::Apt,
+            "main",
+            PkgScope::System,
+            "curl",
+        )],
+        ..TxPlan::default()
+    };
+
+    // Ctrl+c cancels Confirm modal.
+    state.modal = Some(ModalState::Confirm(Box::new(ConfirmModalState {
+        request: TxRequest::default(),
+        plan: plan.clone(),
+        protected_targets: Vec::new(),
+        confirm_input: tui_input::Input::default(),
+        scroll_offset: 0,
+        default_interactive: false,
+    })));
+    update(&mut state, Msg::Key(KeyEvent::ctrl('c')));
+    assert!(state.modal.is_none());
+
+    // Ctrl+c resets secret, clears last_exec_plan, and closes Password modal.
+    state.last_exec_plan = Some(plan.clone());
+    update(
+        &mut state,
+        Msg::RequestSudoPassword {
+            plan: plan.clone(),
+            interactive: false,
+            error: None,
+        },
+    );
+    update(&mut state, Msg::Key(KeyEvent::ch('s')));
+    update(&mut state, Msg::Key(KeyEvent::ctrl('c')));
+    assert!(state.modal.is_none());
+    assert!(state.last_exec_plan.is_none());
+
+    // ExecStarted takes last_exec_plan so a subsequent unrelated Exec does not inherit it.
+    state.last_exec_plan = Some(plan);
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "apt-get install curl".into(),
+            interactive: true,
+        },
+    );
+    assert!(state.last_exec_plan.is_none());
+    let mut snap = TermSnapshot::empty(80, 20);
+    snap.scrollback_len = 20;
+    update(&mut state, Msg::TermSnapshotReady(Arc::new(snap)));
+    assert_eq!(
+        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::PageUp))),
+        vec![Effect::TermScroll(5)]
+    );
+    assert_eq!(
+        update(&mut state, Msg::Key(KeyEvent::key(KeyCode::PageDown))),
+        vec![Effect::TermScroll(0)]
+    );
+
+    // Finished Exec closes on Ctrl+c.
+    update(
+        &mut state,
+        Msg::ExecFinished {
+            exit_code: Some(0),
+            interrupted: false,
+            success: true,
+            tail_lines: Vec::new(),
+            applied: Vec::new(),
+        },
+    );
+    update(&mut state, Msg::Key(KeyEvent::ctrl('c')));
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn remove_reconciliation_clears_update_foreign_and_refreshes_filtered_and_guards_planning() {
+    let mut state = test_state();
+    let key = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "pkg-rm");
+    let cat = Catalog {
+        distro_id: "arch".into(),
+        packages: vec![Package {
+            key: key.clone(),
+            version: "2.0".into(),
+            installed_version: Some("1.0".into()),
+            desc: "removable".into(),
+            installed_size: None,
+            download_size: None,
+            installed: true,
+            explicit: true,
+            orphan: false,
+            foreign: true,
+            has_update: true,
+        }],
+        repo_counts: Vec::new(),
+    };
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+    update(&mut state, Msg::SwitchTab(Tab::Updates));
+    assert_eq!(state.filtered.len(), 1);
+
+    // Guard concurrent PlanTransaction while planning == true.
+    let eff1 = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert_eq!(eff1.len(), 1);
+    assert!(state.planning);
+    let eff2 = update(&mut state, Msg::Key(KeyEvent::ch('u')));
+    assert!(eff2.is_empty());
+    let eff3 = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(eff3.is_empty());
+
+    // ExecFinished removing pkg clears has_update & foreign and refreshes filtered view.
+    update(
+        &mut state,
+        Msg::ExecFinished {
+            exit_code: Some(0),
+            interrupted: false,
+            success: true,
+            tail_lines: Vec::new(),
+            applied: vec![AppliedChange {
+                op: TxOp::Remove,
+                key,
+                old_ver: Some("1.0".into()),
+                new_ver: None,
+            }],
+        },
+    );
+    assert!(!state.catalog.packages[0].installed);
+    assert!(!state.catalog.packages[0].has_update);
+    assert!(!state.catalog.packages[0].foreign);
+    assert!(state.filtered.is_empty());
+}
+
+#[test]
+fn exec_progress_emits_term_resize_when_header_height_changes() {
+    let mut state = test_state();
+    state.viewport = (120, 40);
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "apt-get install curl".into(),
+            interactive: false,
+        },
+    );
+    let mut prog = rig_core::ProgressState::new(Some(2));
+    prog.phases[1].status = PhaseStatus::Active(rig_core::ProgressSignal::Determinate {
+        done: 1,
+        total: 2,
+        bytes_done: Some(500),
+        bytes_total: Some(1000),
+        speed_bps: Some(500),
+        eta_secs: Some(1),
+    });
+    prog.push_speed_sample(500, Duration::from_secs(1));
+    let eff = update(&mut state, Msg::ExecProgress(prog));
+    assert!(matches!(eff.as_slice(), [Effect::TermResize { .. }]));
+}
+
+proptest::proptest! {
+    #[test]
+    fn prop_password_buffer_matches_reference_and_redacts_debug(
+        ops in proptest::collection::vec(0u8..8, 0..64),
+        chars in proptest::collection::vec(proptest::char::any(), 0..64),
+    ) {
+        let mut buf = PasswordBuffer::new();
+        let mut model: Vec<char> = Vec::new();
+        let mut cur = 0usize;
+        for (op, ch) in ops.into_iter().zip(chars) {
+            if ch == '\0' {
+                continue;
+            }
+            match op {
+                0..=3 => {
+                    buf.insert_char(ch);
+                    model.insert(cur, ch);
+                    cur += 1;
+                }
+                4 => {
+                    buf.delete_prev_char();
+                    if cur > 0 {
+                        cur -= 1;
+                        model.remove(cur);
+                    }
+                }
+                5 => {
+                    buf.move_left();
+                    cur = cur.saturating_sub(1);
+                }
+                6 => {
+                    buf.move_right();
+                    if cur < model.len() {
+                        cur += 1;
+                    }
+                }
+                _ => {
+                    buf.delete_next_char();
+                    if cur < model.len() {
+                        model.remove(cur);
+                    }
+                }
+            }
+            let expected: String = model.iter().collect();
+            proptest::prop_assert_eq!(buf.expose_for_test(), expected.as_str());
+            proptest::prop_assert_eq!(buf.cursor(), cur);
+            proptest::prop_assert_eq!(format!("{buf:?}"), "[REDACTED]");
+        }
+        let taken = buf.take();
+        let expected: String = model.iter().collect();
+        proptest::prop_assert_eq!(taken.as_str(), expected.as_str());
+        proptest::prop_assert!(buf.is_empty());
+        proptest::prop_assert_eq!(buf.cursor(), 0);
+    }
+
+    #[test]
+    fn prop_detail_scroll_never_underflows_or_exceeds_max(
+        deltas in proptest::collection::vec(-20isize..=20isize, 0..40),
+    ) {
+        let mut state = test_state();
+        state.viewport = (96, 26);
+        let detail = PkgDetail {
+            depends: (0..30).map(|i| format!("dep-{i}").into()).collect(),
+            ..Default::default()
+        };
+        let key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "pkg");
+        let cat = Catalog {
+            distro_id: "arch".into(),
+            packages: vec![Package {
+                key: key.clone(),
+                version: "1.0".into(),
+                installed_version: Some("1.0".into()),
+                desc: "desc".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            }],
+            repo_counts: Vec::new(),
+        };
+        update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+        update(&mut state, Msg::DetailLoaded { key, detail: Box::new(detail) });
+        let max_s = detail_max_scroll(&state);
+        for d in deltas {
+            scroll_detail_by(&mut state, d);
+            proptest::prop_assert!(state.detail_scroll <= max_s);
+        }
+    }
+}
+
+#[test]
+fn paste_into_confirm_strips_newlines_and_never_auto_submits() {
+    let mut state = test_state();
+    let key = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "systemd");
+    state.modal = Some(ModalState::Confirm(Box::new(ConfirmModalState {
+        request: TxRequest {
+            install: Vec::new(),
+            remove: vec![key.clone()],
+            upgrade: false,
+        },
+        plan: TxPlan {
+            to_remove: vec![key.clone()],
+            ..Default::default()
+        },
+        protected_targets: vec![key],
+        confirm_input: tui_input::Input::default(),
+        scroll_offset: 0,
+        default_interactive: false,
+    })));
+    let eff = update(&mut state, Msg::Paste("CONFIRM\r\n".to_owned()));
+    assert!(eff.is_empty(), "paste must not auto-confirm removal");
+    if let Some(ModalState::Confirm(c)) = &state.modal {
+        assert_eq!(c.confirm_input.value(), "CONFIRM");
+    } else {
+        panic!("confirm modal should remain open");
+    }
+}
+
+#[test]
+fn encode_key_for_pty_handles_alt_nav_and_function_keys() {
+    assert_eq!(
+        encode_key_for_pty(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
+        Some(b"\x1bb".to_vec())
+    );
+    assert_eq!(
+        encode_key_for_pty(&KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+        Some(b"\x1b[Z".to_vec())
+    );
+    assert_eq!(
+        encode_key_for_pty(&KeyEvent::key(KeyCode::PageUp)),
+        Some(b"\x1b[5~".to_vec())
+    );
+    assert_eq!(
+        encode_key_for_pty(&KeyEvent::key(KeyCode::Insert)),
+        Some(b"\x1b[2~".to_vec())
+    );
+    assert_eq!(
+        encode_key_for_pty(&KeyEvent::key(KeyCode::F(1))),
+        Some(b"\x1bOP".to_vec())
+    );
+    assert_eq!(
+        encode_key_for_pty(&KeyEvent::key(KeyCode::F(12))),
+        Some(b"\x1b[24~".to_vec())
+    );
+}
+
+#[test]
+fn missing_source_modal_install_no_ignore_and_helper_toggle() {
+    let mut state = test_state();
+    state.source_status = SourceStatus {
+        populated: true,
+        is_arch: true,
+        has_paru: false,
+        has_yay: false,
+        aur_mode: AurHelperMode::Auto,
+        active_aur_helper: None,
+        has_flatpak: false,
+        ignore_missing_aur_helper: false,
+        ignore_missing_flatpak: false,
+    };
+    assert_eq!(
+        state.source_status.aur_badge(),
+        Some(("aur:missing".into(), true))
+    );
+    assert_eq!(
+        state.source_status.flatpak_badge(),
+        Some(("flatpak:missing".into(), true))
+    );
+
+    // Open prompt for both missing sources; toggle paru -> yay; press y -> InstallMissingSource(Yay).
+    update(
+        &mut state,
+        Msg::OpenMissingSourcePrompt {
+            kind: MissingSourceKind::AurHelper,
+            aur_in_repo: true,
+            remaining: vec![MissingSourceKind::Flatpak],
+        },
+    );
+    update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('y')));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::InstallMissingSource {
+            kind: MissingSourceKind::AurHelper,
+            aur_mode: AurHelperMode::Yay,
+        }]
+    ));
+
+    // Re-open with Flatpak remaining; ignore saves flag and advances.
+    update(
+        &mut state,
+        Msg::OpenMissingSourcePrompt {
+            kind: MissingSourceKind::AurHelper,
+            aur_in_repo: false,
+            remaining: vec![MissingSourceKind::Flatpak],
+        },
+    );
+    let eff_ignore = update(&mut state, Msg::Key(KeyEvent::ch('i')));
+    assert!(state.source_status.ignore_missing_aur_helper);
+    assert!(matches!(
+        eff_ignore.as_slice(),
+        [Effect::IgnoreMissingSource(MissingSourceKind::AurHelper)]
+    ));
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::MissingSource(MissingSourceModalState {
+            kind: MissingSourceKind::Flatpak,
+            ..
+        }))
+    ));
+    // "n" dismisses without ignoring.
+    let eff_no = update(&mut state, Msg::Key(KeyEvent::ch('n')));
+    assert!(eff_no.is_empty());
+    assert!(!state.source_status.ignore_missing_flatpak);
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn aur_helper_picker_selects_and_persists_or_rejects_off_arch() {
+    let mut non_arch = test_state();
+    non_arch.source_status = SourceStatus {
+        populated: true,
+        is_arch: false,
+        ..Default::default()
+    };
+    update(&mut non_arch, Msg::Key(KeyEvent::ch('A')));
+    assert!(non_arch.modal.is_none());
+    assert!(
+        non_arch
+            .status_notice
+            .as_deref()
+            .is_some_and(|s| s.contains("Arch-based"))
+    );
+
+    let mut arch = test_state();
+    arch.source_status = SourceStatus {
+        populated: true,
+        is_arch: true,
+        has_paru: true,
+        has_yay: true,
+        aur_mode: AurHelperMode::Auto,
+        active_aur_helper: Some("paru".into()),
+        has_flatpak: true,
+        ignore_missing_aur_helper: false,
+        ignore_missing_flatpak: false,
+    };
+    update(&mut arch, Msg::Key(KeyEvent::ch('A')));
+    assert!(matches!(arch.modal, Some(ModalState::AurHelperPicker(_))));
+    // Auto (0) -> Paru (1) -> Yay (2)
+    update(&mut arch, Msg::Key(KeyEvent::ch('j')));
+    update(&mut arch, Msg::Key(KeyEvent::ch('j')));
+    let eff = update(&mut arch, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::SetAurHelper(AurHelperMode::Yay)]
+    ));
+    assert_eq!(arch.source_status.aur_mode, AurHelperMode::Yay);
+    assert!(arch.modal.is_none());
+}

@@ -105,6 +105,9 @@ pub fn parse_bytes(input: &str) -> Result<ByteSize, ParseBytesError> {
 
     let mult = unit_multiplier(unit_part)?;
     let cleaned: String = num_part.chars().filter(|&c| c != '_').collect();
+    if cleaned.is_empty() {
+        return Err(ParseBytesError::InvalidNumber(num_part.to_owned()));
+    }
 
     if let Some((int_str, frac_str)) = cleaned.split_once('.') {
         if frac_str.contains('.')
@@ -152,6 +155,10 @@ pub fn parse_bytes(input: &str) -> Result<ByteSize, ParseBytesError> {
 }
 
 /// Formats `bytes` using IEC units (`1024^n`: `B`, `KiB`, `MiB`, `GiB`, `TiB`).
+///
+/// Uses carry-safe rounding so values never print as `1024.0 KiB`. At the largest unit
+/// (`TiB`), values whose half-up rounding would exceed `u64::MAX` upon reparsing are
+/// floored to one decimal place (e.g. `u64::MAX` formats as `16777215.9 TiB`).
 #[must_use]
 pub fn format_bytes_iec(bytes: ByteSize) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -160,6 +167,10 @@ pub fn format_bytes_iec(bytes: ByteSize) -> String {
 
 /// Formats `bytes` in compact SI notation (`1000^n`: `512B`, `6.4M`, `1.9G`),
 /// matching [`parse_bytes`] where bare `K/M/G/T` denote SI powers of 1000.
+///
+/// Uses carry-safe rounding so values never print as `1000.0K`. At the largest unit
+/// (`T`), values whose half-up rounding would exceed `u64::MAX` upon reparsing are
+/// floored to one decimal place (e.g. `u64::MAX` formats as `18446744.0T`).
 #[must_use]
 pub fn format_bytes_compact(bytes: ByteSize) -> String {
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
@@ -175,18 +186,37 @@ fn format_with_units(bytes: u64, units: &[&str; 5], base: u64, spaced: bool) -> 
         };
     }
 
-    let base_f = base as f64;
-    let mut value = bytes as f64;
-    let mut idx = 0usize;
-    while value >= base_f && idx + 1 < units.len() {
-        value /= base_f;
-        idx += 1;
-    }
+    let base_u = u128::from(base);
+    let bytes_u = u128::from(bytes);
+    let mut idx = 1usize;
+    let mut scale = base_u;
+    let tenths = loop {
+        // `base` is always even (1000 or 1024), so `scale / 2` is exact half-up rounding.
+        let rounded = (bytes_u * 10 + scale / 2) / scale;
+        if rounded >= base_u * 10 && idx + 1 < units.len() {
+            idx += 1;
+            scale *= base_u;
+            continue;
+        }
+        // At max unit, floor if half-up rounding would produce a string exceeding `u64::MAX`
+        // when fed back into `parse_bytes`.
+        if idx + 1 == units.len() {
+            let whole = rounded / 10;
+            let frac = rounded % 10;
+            let reparsed = whole * scale + (frac * scale + 5) / 10;
+            if reparsed > u128::from(u64::MAX) {
+                break (bytes_u * 10) / scale;
+            }
+        }
+        break rounded;
+    };
 
+    let whole = tenths / 10;
+    let frac = tenths % 10;
     if spaced {
-        format!("{value:.1} {}", units[idx])
+        format!("{whole}.{frac} {}", units[idx])
     } else {
-        format!("{value:.1}{}", units[idx])
+        format!("{whole}.{frac}{}", units[idx])
     }
 }
 
@@ -227,6 +257,31 @@ mod tests {
             parse_bytes("99999999999999 TiB"),
             Err(ParseBytesError::Overflow)
         ));
+        assert!(matches!(
+            parse_bytes("___"),
+            Err(ParseBytesError::InvalidNumber(_))
+        ));
+        assert!(matches!(
+            parse_bytes("_ B"),
+            Err(ParseBytesError::InvalidNumber(_))
+        ));
+    }
+
+    #[test]
+    fn carry_rounding_and_u64_max_format_cleanly_and_reparse() {
+        assert_eq!(format_bytes_compact(ByteSize(999_949)), "999.9K");
+        assert_eq!(format_bytes_compact(ByteSize(999_950)), "1.0M");
+        assert_eq!(format_bytes_compact(ByteSize(999_999)), "1.0M");
+        assert_eq!(format_bytes_compact(ByteSize(999_999_999)), "1.0G");
+        assert_eq!(format_bytes_iec(ByteSize(1_048_575)), "1.0 MiB");
+        assert_eq!(format_bytes_iec(ByteSize(1_023_999)), "1000.0 KiB");
+
+        let max_si = format_bytes_compact(ByteSize(u64::MAX));
+        let max_iec = format_bytes_iec(ByteSize(u64::MAX));
+        assert_eq!(max_si, "18446744.0T");
+        assert_eq!(max_iec, "16777215.9 TiB");
+        assert!(parse_bytes(&max_si).is_ok());
+        assert!(parse_bytes(&max_iec).is_ok());
     }
 
     #[test]
