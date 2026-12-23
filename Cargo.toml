@@ -16,7 +16,6 @@ license = "GPL-3.0-or-later"
 description = "Fast, static-binary, cross-distro package manager TUI written in Rust"
 readme = "README.md"
 repository = "https://github.com/white-wolf-err/rig"
-homepage = "https://github.com/white-wolf-err/rig"
 keywords = ["tui", "package-manager", "pacman", "apt", "dnf"]
 categories = ["command-line-utilities"]
 
