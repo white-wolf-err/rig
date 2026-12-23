@@ -1,128 +1,232 @@
+<div align="center">
+
 # rig
 
-Static-binary, cross-distro package manager TUI written in Rust (`edition = "2024"`, MSRV `1.88`). Complete re-engineering of `rig` v1 with a single PTY + VT execution engine, CRC32 + `bytecheck`-validated `rkyv` catalog caches, `nucleo` incremental fuzzy search, and strict honest-data invariants.
+A fast, static-binary package manager TUI for Linux, written in Rust.
 
-## Workspace Architecture
+One keyboard-first interface across Arch, AUR, Debian/Ubuntu, Fedora/Rocky, Alpine, openSUSE, Flatpak, and Snap.
 
-```text
-rig               Composition root: clap CLI, tokio runtime, 60 fps event loop, DEC ?2026, panic hook
-├── catalog_service/{complete,statusfd,tx,tests}.rs
-├── runtime/{catalog_loads,exec,tests}.rs
-├── cli.rs, config_io.rs, main.rs, multi_source.rs, ops.rs, paths.rs, terminal_guard.rs
-├── rig-tui       Pure TEA UI: AppState, update(), view(), KeyBinding registry, themes, SearchEngine
-│   ├── update/{actions,modals,tests}.rs
-│   ├── view/{chrome,list,detail,modals,tests}.rs
-│   └── keymap.rs, pkgbuild.rs, progress_view.rs, search.rs, state.rs, term_pane.rs, theme.rs
-├── rig-backends  Backend trait, Registry, QueryContext, atomic rkyv cache, distro backends
-│   └── apk.rs, apt.rs, arch.rs, aur.rs, dnf.rs, flatpak.rs, snap.rs, zypper.rs
-├── rig-exec      Unified PTY + VT engine (avt + pty-process), instance flock, privilege isolation, locks
-└── rig-core      Pure domain types (zero I/O, zero async): PkgKey, TxOp, QueryAst, ProgressState, Config
+[Install](#install) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Distros](#supported-distros) · [Keybindings](#keybindings) · [Config](#configuration)
+
+<br>
+
+<img src="assets/demo.gif" alt="rig TUI demo — live search, dry-run plan, AUR, Flatpak, and help" width="960">
+
+</div>
+
+---
+
+## Why rig
+
+- **Fast from the first frame** — Loads `rkyv` catalog caches in ~17 ms (`~8 ms` zero-copy), filters 100k+ packages with `nucleo` in under 16 ms, and caps redraws at 60 fps with ~0% idle CPU.
+- **Real terminal output** — Every transaction runs through a single PTY + VT emulator (`avt` + `pty-process`). Progress bars, colors, and prompts behave like a real terminal, and trailing diagnostics are drained to EOF.
+- **Honest progress** — No timer-based percentages, fake ETAs, or guessed speeds. Tools with structured progress (like APT `Status-Fd` and `pacman`) show real counts and bytes; tools without it show an indeterminate spinner next to the live terminal pane.
+- **Safe defaults** — Dry-run plans before every change, exact `CONFIRM` required to remove protected packages or the running kernel, no partial upgrades (`pacman -Sy <pkg>`), and no plaintext passwords in environment variables or argv.
+- **One static binary** — Builds cleanly against `x86_64-unknown-linux-musl` with zero runtime dependencies.
+
+## Install
+
+Requires Rust `1.88+`.
+
+### Build a static binary (recommended)
+
+```bash
+git clone https://github.com/white-wolf-err/rig.git
+cd rig
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+install -m 0755 target/x86_64-unknown-linux-musl/release/rig ~/.local/bin/rig
 ```
 
-`rig-tui` never imports `std::fs`, `std::process`, `tokio::fs`, or concrete backend crates.
+### Or install with Cargo
 
-## Backend Status & Verification Matrix
+```bash
+cargo install --git https://github.com/white-wolf-err/rig rig
+```
 
-| Backend | Implementation | Live Verification Status |
+## Quick Start
+
+```bash
+rig                              # Open the TUI
+rig doctor                       # Check detected backends, caches, locks, and privileges
+rig --backends                   # List available package managers
+```
+
+Common CLI commands:
+
+```bash
+rig search ripgrep               # Search official repos (ranked exact/prefix matches first)
+rig search --aur ripgrep         # Include AUR
+rig search --all firefox         # Search every available source
+rig info firefox                 # Show full package details
+rig install ripgrep fd           # Preview plan, then prompt [Y/n]
+rig remove ripgrep               # Remove with dry-run plan and protected-package guard
+rig update                       # Full system upgrade
+rig list --updates               # List pending updates (--installed, --orphans, --explicit, --foreign)
+rig files ripgrep                # List files owned by an installed package
+rig owns /usr/bin/rg             # Find which package owns a path
+rig clean --dry-run              # Preview cache/orphan cleanup
+rig export --explicit            # Export explicitly installed package names
+rig history                      # Show UTC-timestamped transaction history
+```
+
+Useful flags: `--dry-run`, `--yes`, `--backend <id>` (alias `--source`), `--aur`, `--all`, `--theme <id>`, `--color <auto|always|never>`, `--icons <auto|ascii|unicode|nerd>`, `--reduced-motion`.
+
+Shell completions (distro-aware — hides AUR off Arch):
+
+```bash
+rig completions zsh  > ~/.zfunc/_rig
+rig completions bash > ~/.local/share/bash-completion/completions/rig
+rig completions fish > ~/.config/fish/completions/rig.fish
+```
+
+## Screenshots
+
+### Themes
+
+Press `t` inside the TUI to cycle through all 7 built-in palettes (saved automatically to `config.toml`), or drop custom TOML themes into `~/.config/rig/themes/`. Respects `NO_COLOR`, `NO_MOTION`, and `TERM=dumb`.
+
+<p align="center">
+  <img src="assets/themes.gif" alt="rig cycling through Tokyo Night, Catppuccin Mocha, Gruvbox Dark, Nord, Rose Pine, Kanagawa Wave, and Terminal ANSI-16" width="920">
+</p>
+
+### Views
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="assets/search.png" alt="Ranked fuzzy search for ripgrep">
+      <p align="center"><sub><strong>Ranked fuzzy search</strong> — exact and prefix matches appear above description hits</sub></p>
+    </td>
+    <td width="50%">
+      <img src="assets/remove.png" alt="Remove tab with installed packages and full SIZE/REPO columns">
+      <p align="center"><sub><strong>Remove tab</strong> — installed packages with filter chips (<code>Explicit</code>, <code>Foreign</code>, repos)</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="assets/flatpak.png" alt="Flatpak catalog showing system and user scopes">
+      <p align="center"><sub><strong>Flatpak catalog</strong> — lazy-loaded with distinct <code>:sys</code> and <code>:user</code> scopes</sub></p>
+    </td>
+    <td width="50%">
+      <img src="assets/pkgbuild.png" alt="Opt-in AUR PKGBUILD review modal">
+      <p align="center"><sub><strong>PKGBUILD review</strong> (opt-in) — indented wrapping, unified diff, and baseline tracking</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="assets/help.png" alt="Help and keybindings modal">
+      <p align="center"><sub><strong>Built-in help (<code>?</code>)</strong> — generated straight from the keymap registry</sub></p>
+    </td>
+    <td width="50%">
+      <img src="assets/cli.png" alt="CLI search output for firefox and ripgrep">
+      <p align="center"><sub><strong>Headless CLI</strong> — shares the same search ranking and plan engine as the TUI</sub></p>
+    </td>
+  </tr>
+</table>
+
+## Supported Distros
+
+<p align="center">
+  <img src="assets/distros.png" alt="rig running on openSUSE Tumbleweed, Rocky Linux 9, Debian 13, and Arch Linux" width="940">
+</p>
+
+| Backend | Distros | Status |
 |---|---|---|
-| Arch (`pacman`) | `ArchBackend` (`expac`/`-Si`/`-Sl`, `-Q*`, `checkupdates`/`-Qu`, `pacman-conf`, `-Sp`/`-Rp` dry-run plans, `--color never`, no `-Sy <pkg>`, `/proc` lock checks) | Verified on CachyOS (`pacman v7.1.0`) and in rootless `podman` (`archlinux:latest`: multi-pkg `-Syu`, install, remove, protected `CONFIRM` guard, `files`/`owns`/`export`/`clean`/`history`). |
-| AUR (`paru`/`yay`) | `AurBackend` (lazy `-Qm`/`-Qe`, on-demand `-Ssa`, `-Sia` with `-Qi` fallback, `needs_root: false`, askpass scrubbed, mixed native-before-AUR ordering, lazy `aur-catalog.rkyv` loader with `ETag`/`304` + offline/cutoff fallback) | Read-only paths and full 131k-package lazy catalog cache verified on CachyOS (`paru v2.2.1`; `yay v13.1.0` exit-code quirk handled). Live AUR build/install PTY capture still unverified. |
-| Debian/Ubuntu (`apt`) | `AptBackend` (`dpkg-query`/`apt-cache`/`apt-mark`/`apt-get -s`, `APT::Status-Fd=3` via `0700`/`0600` FIFO, `pmconffile:`, phased-update / reboot-required helpers, `fcntl(F_GETLK)` locks) | Verified in rootless `podman` on Debian 13 (`apt 3.0.4`) and Ubuntu 26.04 (`apt 3.2.1`, non-root **`sudo-rs 0.2.13`**), including live `pmconffile:` capture and FIFO fixture replays. |
-| Fedora/Rocky (`dnf5`/`dnf4`) | `DnfBackend` (`dnf5`/`dnf4` detection, `dnf5 check-upgrade --json`, `rpm -qa`, `dnf repoquery`, `--assumeno` solver plan, honest indeterminate progress, `fcntl(F_GETLK)` locks) | Both **`dnf5` (`5.4.10.0`, Fedora 45)** and **`dnf4` (`4.14.0`, Rocky Linux 9)** verified in rootless `podman`. |
-| Alpine (`apk`) | `ApkBackend` (`apk-tools 3.x` list, info, upgradable, simulate parsers, multi-line conflict errors) | Verified in rootless `podman` on `alpine:latest` (`apk-tools 3.0.12-r0`). |
-| openSUSE (`zypper`) | `ZypperBackend` (`--xmlout` dry-run `<install-summary>` byte totals, exit codes `100`–`106`, files/owns) | Verified in rootless `podman` on `opensuse/tumbleweed:latest` (`zypper 1.14.103`). |
-| Flatpak | `FlatpakBackend` (canonical `(flatpak, remote, scope, app_id)` identity for `--system` and `--user`, lazy `flatpak-catalog.rkyv` loader with `--cached` fast path + live refresh + offline fallback) | Listing, lazy 6,981-entry catalog cache (`system` + `user`), and CLI completion verified live on host (`flatpak 1.18.6`). Live install mutation not yet executed. |
-| Snap | `SnapBackend` (`snap list`/`find`/`info`/`refresh --list`, automatic `--classic` detection with warning, protected base snaps, `needs_root: true`, honest indeterminate progress, opportunistic `Snap` chip) | Unit-tested against documented CLI formats (`snap` is not installed on host or containers, so live `snapd` PTY capture is still unverified). |
+| `pacman` | Arch, CachyOS, EndeavourOS | Verified live (host + `archlinux:latest` container) |
+| `aur` (`paru`/`yay`) | Arch family | Read-only + 131k lazy catalog verified; live AUR build/install unverified |
+| `apt` | Debian, Ubuntu | Verified live (`debian:stable`, `ubuntu:latest` incl. non-root `sudo-rs` + `Status-Fd`) |
+| `dnf` (`dnf5`/`dnf4`) | Fedora, Rocky, RHEL | Verified live (`fedora:latest` `dnf5`, `rockylinux:9` `dnf4`) |
+| `apk` | Alpine Linux | Verified live (`alpine:latest` `apk-tools 3.x`) |
+| `zypper` | openSUSE Tumbleweed | Verified live (`opensuse/tumbleweed:latest` `--xmlout`) |
+| `flatpak` | Linux (`system` & `user`) | Listing, 6.9k lazy catalog, and completions verified live; live install unverified |
+| `snap` | Linux (`snapd`) | Unit-tested against documented CLI output; live `snapd` capture unverified |
 
-`aarch64` CI build jobs are not yet implemented. Live AUR build/install, live Flatpak install, and live `snapd` captures remain unverified.
+If an optional source like `paru`/`yay` or `flatpak` isn't installed, `rig` shows a clean status badge and prompts once (`Install`, `Not now`, or `Ignore`). It never installs tools silently.
 
-## Keybindings (TUI)
+## Keybindings
 
-Defined in a single source of truth ([keymap.rs](crates/rig-tui/src/keymap.rs)); input dispatch, footer hints, and `?` help modal all read from `KEYBINDINGS`.
+Press `?` anytime in the TUI for the full list.
 
 | Keys | Action |
 |---|---|
-| `j` / `↓`, `k` / `↑` | Move selection down / up |
-| `Ctrl+d` / `PgDn`, `Ctrl+u` / `PgUp` | Half-page down / up |
-| `g` / `Home`, `G` / `End` | Jump to top / bottom |
-| `h` / `←`, `l` / `→` | Cycle horizontal quick-filter chip (`Filter [h/l]`, incl. lazy `AUR` & `Flatpak`) |
-| `J` / `K` | Scroll detail pane down / up |
-| `Space` | Mark or unmark package in queue |
-| `c` | Clear all selected packages |
-| `Enter` | Plan & execute marked or selected package(s) |
-| `u` | Plan full system upgrade (`-Syu` on Arch) |
-| `r` | Refresh active catalog (AUR when on `AUR` chip, Flatpak when on `Flatpak` chip, else primary) |
-| `R` | Reload `config.toml` |
-| `y` / `Y` | Copy package name / full key via `OSC 52` |
-| `A` | Open AUR helper picker (Arch only) |
-| `v` | Review AUR `PKGBUILD` and unified diff vs saved baseline (opt-in: `general.pkgbuild_review = true`) |
-| `/` | Focus search bar (inline DSL: `repo:`, `is:`, `size:`) |
-| `Tab` / `Shift+Tab` / `1-3` | Switch between `Install`, `Remove`, and `Updates` tabs |
-| `d` | Toggle detail overlay on medium/narrow viewports |
-| `t` | Cycle color theme (persists atomically to `config.toml`) |
-| `m` | Toggle reduced motion |
-| `?` | Toggle help overlay |
-| `Esc` | Close modal / leave search (never quits) |
-| `q` / `Ctrl+c` | Quit from top level |
+| `j` / `k` (or `↑` / `↓`) | Move up / down (`g` / `G` jump to top / bottom, `Ctrl+d` / `Ctrl+u` half-page) |
+| `/` | Focus search bar |
+| `h` / `l` (or `←` / `→`) | Cycle filter chips (`All`, `AUR`, `Flatpak`, `Installed`, repos…) |
+| `Tab` / `1`–`3` | Switch between `Install`, `Remove`, and `Updates` |
+| `Space` / `c` | Mark package / clear selection |
+| `Enter` | Preview dry-run plan and run |
+| `u` | Plan full system upgrade |
+| `J` / `K` | Scroll detail pane (`d` toggles overlay on narrow screens) |
+| `y` / `Y` | Copy package name / full key (`OSC 52`) |
+| `v` | Review AUR `PKGBUILD` / diff (when `pkgbuild_review = true`) |
+| `r` / `R` | Refresh active catalog / reload `config.toml` |
+| `A` | Pick AUR helper (Arch only) |
+| `t` / `m` | Cycle theme / toggle reduced motion |
+| `?` / `Esc` / `q` | Help / close modal / quit |
 
-On wide viewports, the `Selected Packages` panel expands dynamically up to 12 visible entries; on tiled/medium viewports, it splits the bottom area side-by-side with `Package Info`. Mouse clicks select tabs, filter chips, search focus, and rows; scroll wheel routes to the active modal, detail pane, or list.
+### Search Filters
 
-Inside active execution modals, `c` uses a double-confirm cancel (`y`/`c` again to stop). Inside finished execution modals, `l` toggles full-log scrollback view and `r` retries interactively when an origin plan is present.
+Mix free text with filters inside `/`:
 
-## CLI Usage
-
-```bash
-rig                                       # Launch TUI
-rig --backends [--json]                   # Print detected backend status
-rig --backend pacman search ripgrep       # Strictly scope to one backend (alias: --source)
-rig search [--aur|--all] <query>          # Search official, AUR, or all sources
-rig list [--installed|--updates|--orphans|--explicit|--foreign]
-rig info [--aur|--all] <pkg|repo/pkg|aur/pkg|app.id>
-rig install [--aur|--all] [--dry-run] [--yes] <pkg... | ->
-rig remove [--aur|--all] [--dry-run] [--yes] <pkg... | ->
-rig update [--aur|--all] [--dry-run] [--yes]
-rig clean [--cache|--orphans|--dry-run|--yes]
-rig files <pkg>                           # List files owned by installed package
-rig owns <path>                           # Find owning package for a file path
-rig export [--explicit]                   # Export installed package names
-rig history [--limit N] [--json]          # Show UTC-timestamped transaction history
-rig doctor [--json]                       # Check backends, locks, privilege, caches, terminal
-rig config path|init|check|edit|aur-helper
-rig completions zsh|bash|fish             # Generate distro-aware shell completion script
-rig __complete -- <args...>               # Cache-only completion (hidden; reads aur/flatpak rkyv)
+```text
+repo:extra ripgrep         # Exact repository match
+is:orphan                  # Also: installed, explicit, dep, update, foreign
+source:flatpak             # pacman, aur, apt, dnf, zypper, apk, flatpak, snap
+size:>50MiB                # Operators: > >= < <= =   Units: B K/KiB M/MiB G/GiB
+-is:foreign                # Prefix with - to negate
+"static binary"            # Quoted phrase
 ```
-
-Global flags: `--color <auto|always|never>`, `--icons <auto|ascii|unicode|nerd>`, `--theme <id>`, `--backend <id>`, `--aur-helper <auto|paru|yay|none>`, `--official`, `--aur`, `--all`, `--reduced-motion`, `--config <path>`, `--backends`.
-
-Interactive CLI plans display clean TTY-colored summaries (showing `(dry-run)` only under `--dry-run`) and default to `Y` (`Proceed? [Y/n]`), while protected package removals still require typing exact `CONFIRM`.
 
 ## Configuration
 
-`$XDG_CONFIG_HOME/rig/config.toml`:
+Optional config lives at `$XDG_CONFIG_HOME/rig/config.toml` (run `rig config init` to create one, `rig config check` to validate, `rig config edit` to open in `$EDITOR`).
 
-- `[general]`: `theme` (`terminal` default, `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `rose-pine`, `kanagawa-wave`, or custom `<id>` from `~/.config/rig/themes/<id>.toml`), `color`, `icons`, `reduced_motion`, `privilege_escalator` (`auto|sudo|doas`), `sudo_askpass_mode` (`pty|socket`), `aur_helper` (`auto|paru|yay|none`), `ignore_missing_aur_helper`, `ignore_missing_flatpak`, `terminal_progress`, `terminal_osc52`, `remove_flags`, `default_exec_mode`, `scrollback_rows` (clamped `1000..=50000`), `show_terminal_pane`.
-- `[search]`: `smart_case`, `normalize_latin`.
-- `[keys]`: optional override map (disables old defaults on rebind; warns on invalid, unknown, or conflicting bindings).
+```toml
+[general]
+theme = "tokyo-night"          # terminal, tokyo-night, catppuccin-mocha, gruvbox-dark, nord, rose-pine, kanagawa-wave
+icons = "auto"                 # auto, ascii, unicode, nerd
+reduced_motion = false
+aur_helper = "auto"            # auto, paru, yay, none
+pkgbuild_review = false        # opt-in AUR PKGBUILD review & diff gate
+privilege_escalator = "auto"   # auto, sudo, doas
+sudo_askpass_mode = "pty"      # pty, socket
+terminal_progress = true       # OSC 9;4 terminal progress bar
+terminal_osc52 = true          # OSC 52 clipboard copy
 
-Custom theme TOMLs under `$XDG_CONFIG_HOME/rig/themes/*.toml` inherit from an optional `base` built-in palette, validate `#RRGGBB` hex values, and warn on low WCAG contrast.
+[search]
+smart_case = true
+normalize_latin = true
 
-Respects `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `NO_MOTION`, `REDUCED_MOTION`, and `TERM=dumb`.
+[keys]
+# Optional keybind overrides (see `rig --help` or `?` in-app for defaults)
+```
 
-## Invariants & Security
+Custom themes go in `~/.config/rig/themes/<name>.toml` with an optional `base` palette and `#RRGGBB` overrides; invalid keys or low WCAG contrast trigger a warning without crashing.
 
-- **Honest UI (`no-fake-data`):** No timer-, easing-, or RNG-driven progress bars, percentages, ETAs, or speeds. Tools without structured progress show an indeterminate spinner + elapsed time alongside the live VT pane.
-- **Privilege isolation:** No plaintext password env vars (`RIG_SUDO_PASS`) or argv secrets. `sudo -A` uses a private Unix socket (`SecretString`, `SO_PEERCRED`), and askpass env vars are scrubbed from AUR helpers, `curl`, and `flatpak`. `doas` falls back to interactive PTY prompting.
-- **Package safety:** No partial upgrades (`pacman -Sy <pkg>`). Always previews a dry-run plan before mutations. Removing protected packages or the running kernel requires exact `CONFIRM`. Lockfiles are inspected via `/proc` or `fcntl(F_GETLK)` and never auto-deleted.
-- **Safe caches & logs:** `RIGCAT02` 32-byte header + SIMD `crc32fast` + `rkyv::access` (`bytecheck`), atomic temp file + `sync_all()` + `rename(2)` (`0600`), rotating `rig.log` (5 MiB cap, `O_NOFOLLOW`, `0600`).
+## Safety & Architecture
 
-## Measured Performance (`--release` / `criterion`)
+Five-crate Rust workspace (`edition = "2024"`, MSRV `1.88`):
 
-- **Cache load (`rkyv_cache_100k` with `crc32fast`):** `load_catalog_validated` `16.59 ms`, `with_validated_archive_zerocopy` `8.39 ms` (`< 50 ms` target).
-- **PTY + `avt` paced redraw overhead (`overhead.rs`, median of 3):** `2.03%` (gate `<= 5%`).
-- **`rig __complete` live timing (CachyOS warm caches):** `--aur ""` (131,032 pkgs) `0.085 s`; `--aur disc` `0.038 s`; `--backend flatpak ""` (3,491 unique IDs) `0.009 s`.
-- **`nucleo` 100k search (`rig-tui`):** `< 16 ms` cold query + viewport highlights target (enforced in CI).
+```text
+rig            CLI, tokio runtime, 60 fps loop, DEC ?2026 sync updates, panic hook
+├── rig-tui        Pure TEA UI (zero I/O, zero subprocess imports)
+├── rig-backends   Backend trait, atomic rkyv caches, 8 package-manager backends
+├── rig-exec       PTY + VT engine (avt + pty-process), flock, lock detection, askpass
+└── rig-core       Pure domain types, query AST, progress state, config
+```
 
-## Build & Quality Gates
+- **No plaintext secrets** — `sudo -A` uses a private Unix socket (`SecretString`, `SO_PEERCRED`); askpass env vars are scrubbed from AUR helpers, `curl`, and `flatpak`.
+- **Safe caches & locks** — `rkyv` caches use a `RIGCAT02` header, SIMD `crc32fast`, `bytecheck` validation, and atomic temp + `sync_all` + `rename`. Package locks are inspected via `/proc` or `fcntl(F_GETLK)` and never auto-deleted.
+- **Clean terminal exit** — Custom panic hook restores sync updates, mouse capture, alternate screen, and raw mode even under `panic = "abort"`.
+
+## Measured Performance
+
+- **100k catalog cache load (`--release`):** `16.59 ms` validated, `8.39 ms` zero-copy.
+- **PTY + VT redraw overhead:** `2.03%` vs `/dev/null` (CI gate `<= 5%`).
+- **Warm cache completion (`rig __complete`):** `0.085 s` across 131k AUR packages, `0.009 s` across 3.5k unique Flatpak IDs.
+
+## Development
 
 ```bash
 cargo fmt --all -- --check
@@ -131,14 +235,11 @@ cargo test --workspace
 cargo test --doc --workspace
 cargo test --release -p rig-exec --test overhead -- --nocapture
 cargo test --release -p rig-tui nucleo_100k -- --nocapture
-cargo bench -p rig-exec --bench vt_replay -- --noplot
-cargo bench -p rig-backends --bench cache_load -- --noplot
-cargo bench -p rig-tui --bench search_100k -- --noplot
-cargo build --release --target x86_64-unknown-linux-musl
 cargo deny check
 cargo audit
 ```
 
-## Licensing & Attribution
+## License
 
-Licensed under `GPL-3.0-or-later` ([LICENSE](LICENSE)). Dependency notice: `nucleo` (`0.5.0`) and `nucleo-matcher` (`0.3.1`) are licensed under **`MPL-2.0`** (compatible with GPLv3+).
+Licensed under [GPL-3.0-or-later](LICENSE).
+`nucleo` and `nucleo-matcher` are licensed under `MPL-2.0` (compatible with GPLv3+).
