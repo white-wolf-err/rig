@@ -647,7 +647,7 @@ pub(super) fn render_help_modal(state: &AppState, area: Rect, buf: &mut Buffer) 
     } else {
         (left_lines.len() + right_lines.len() + 1) as u16
     };
-    let popup = centered_rect(90, desired_h.clamp(10, 36), area);
+    let popup = centered_rect(90, desired_h.clamp(10, 38), area);
     Clear.render(popup, buf);
 
     let block = Block::default()
@@ -822,6 +822,247 @@ pub(super) fn render_missing_source_modal(
     Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .render(inner, buf);
+}
+
+pub(super) fn render_add_repo_modal(
+    state: &AppState,
+    repo: &AddRepoModalState,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let t = &state.theme;
+    let examples = rig_core::repo_examples_for(&state.repo_caps);
+    let height = (examples.len() as u16).saturating_add(11).min(area.height);
+    let width = 76u16.min(area.width);
+    let popup = centered_rect(width, height, area);
+    Clear.render(popup, buf);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Add Custom Repository ",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(border_type(state))
+        .border_style(t.border_style(true))
+        .style(t.surface_style())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let inner_w = usize::from(inner.width);
+    let ascii = is_ascii(state);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(examples.len() + 8);
+    lines.push(Line::from(Span::styled(
+        "Paste a repository URL, COPR slug, PPA, or 'flathub':",
+        Style::default().fg(t.text),
+    )));
+
+    // Input line with horizontal cursor window.
+    let prompt = "> ";
+    let avail = inner_w.saturating_sub(prompt.len());
+    let (visible, _cursor_col) =
+        slice_input_around_cursor(repo.input.value(), repo.input.visual_cursor(), avail.max(4));
+    let padded_input = format!("{prompt}{visible}");
+    lines.push(Line::from(Span::styled(
+        pad_trunc_mode(&padded_input, inner_w, ascii),
+        Style::default()
+            .fg(t.text)
+            .bg(t.surface_alt)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::raw(""));
+
+    match &repo.preview {
+        Ok(planned) => {
+            let priv_note = if planned.needs_root {
+                "requires sudo/doas"
+            } else {
+                "user scope · no root"
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} {} ", state.icons.installed, planned.summary),
+                    Style::default().fg(t.success).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("({priv_note})"), t.muted_style()),
+            ]));
+            let cmd_txt = format!("  $ {}", planned.display_line());
+            lines.push(Line::from(Span::styled(
+                pad_trunc_mode(&cmd_txt, inner_w, ascii),
+                Style::default().fg(t.info),
+            )));
+        }
+        Err(reason) => {
+            let msg = if repo.input.value().trim().is_empty() {
+                format!("  {reason}")
+            } else {
+                format!("  {} {reason}", state.icons.warning)
+            };
+            let style = if repo.input.value().trim().is_empty() {
+                t.muted_style()
+            } else {
+                Style::default().fg(t.warning)
+            };
+            lines.push(Line::from(Span::styled(
+                pad_trunc_mode(&msg, inner_w, ascii),
+                style,
+            )));
+            lines.push(Line::raw(""));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "Supported on this system:",
+        t.muted_style().add_modifier(Modifier::BOLD),
+    )));
+    for ex in &examples {
+        lines.push(Line::from(Span::styled(
+            pad_trunc_mode(&format!("  {ex}"), inner_w, ascii),
+            t.muted_style(),
+        )));
+    }
+    lines.push(Line::raw(""));
+    let enter_hint = if repo.preview.is_ok() {
+        "[Enter] Run in PTY   [Esc] Cancel"
+    } else {
+        "[Esc] Cancel"
+    };
+    lines.push(Line::from(Span::styled(
+        enter_hint,
+        Style::default().fg(if repo.preview.is_ok() {
+            t.accent
+        } else {
+            t.text_muted
+        }),
+    )));
+    Paragraph::new(lines).render(inner, buf);
+}
+
+fn format_setting_value(state: &AppState, id: SettingId) -> String {
+    match id {
+        SettingId::Theme => state.theme.display_name.clone(),
+        SettingId::Icons => match state.icon_mode {
+            IconMode::Auto => "auto",
+            IconMode::Unicode => "unicode",
+            IconMode::Ascii => "ascii",
+            IconMode::Nerd => "nerd",
+        }
+        .to_owned(),
+        SettingId::ReducedMotion => on_off(state.reduced_motion).to_owned(),
+        SettingId::ShowTerminalPane => on_off(state.show_terminal_pane).to_owned(),
+        SettingId::DefaultExecMode => match state.default_exec_mode {
+            ExecMode::NonInteractive => "non-interactive",
+            ExecMode::Interactive => "interactive",
+        }
+        .to_owned(),
+        SettingId::AurHelper => state.source_status.aur_mode.as_str().to_owned(),
+        SettingId::PkgbuildReview => on_off(state.pkgbuild_review).to_owned(),
+        SettingId::TerminalProgress => on_off(state.terminal_progress).to_owned(),
+        SettingId::TerminalOsc52 => on_off(state.terminal_osc52).to_owned(),
+        SettingId::ScrollbackRows => format_count_plain(state.scrollback_rows),
+        SettingId::SearchSmartCase => on_off(state.search_config.smart_case).to_owned(),
+        SettingId::SearchNormalizeLatin => on_off(state.search_config.normalize_latin).to_owned(),
+    }
+}
+
+const fn on_off(v: bool) -> &'static str {
+    if v { "on" } else { "off" }
+}
+
+fn format_count_plain(n: usize) -> String {
+    fmt_count(n)
+}
+
+pub(super) fn render_settings_modal(
+    state: &AppState,
+    settings: &SettingsModalState,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let t = &state.theme;
+    let items = SettingId::visible_for(state.source_status.is_arch);
+    let height = (items.len() as u16).saturating_add(6).min(area.height);
+    let width = 72u16.min(area.width);
+    let popup = centered_rect(width, height, area);
+    Clear.render(popup, buf);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Settings (saved to config.toml) ",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(border_type(state))
+        .border_style(t.border_style(true))
+        .style(t.surface_style())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let sel_idx = settings.selected.min(items.len().saturating_sub(1));
+    let inner_w = usize::from(inner.width);
+    let label_w = 26usize.min(inner_w.saturating_sub(14)).max(12);
+    let value_w = inner_w.saturating_sub(label_w + 4);
+    let ascii = is_ascii(state);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(items.len() + 4);
+    for (idx, &item) in items.iter().enumerate() {
+        let selected = idx == sel_idx;
+        let marker = if selected {
+            state.icons.selected_marker
+        } else {
+            " "
+        };
+        let raw_val = format_setting_value(state, item);
+        let val_text = if selected {
+            if ascii {
+                format!("< {raw_val} >")
+            } else {
+                format!("‹ {raw_val} ›")
+            }
+        } else {
+            raw_val
+        };
+        let row_style = if selected {
+            t.selection_style()
+        } else {
+            Style::default().fg(t.text)
+        };
+        let val_style = if selected {
+            row_style
+        } else {
+            Style::default().fg(t.info)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{marker} {:<label_w$} ", item.label()), row_style),
+            Span::styled(pad_trunc_mode(&val_text, value_w, ascii), val_style),
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+    if let Some(&active) = items.get(sel_idx) {
+        lines.push(Line::from(Span::styled(
+            pad_trunc_mode(active.description(), inner_w, ascii),
+            t.muted_style(),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        pad_trunc_mode(
+            "[j/k] Move   [Space/h/l/Enter] Change   [R] Reload   [Esc/,] Close",
+            inner_w,
+            ascii,
+        ),
+        Style::default().fg(t.text_muted),
+    )));
+    Paragraph::new(lines).render(inner, buf);
 }
 
 pub(super) fn render_aur_helper_picker_modal(

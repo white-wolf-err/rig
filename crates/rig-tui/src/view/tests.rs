@@ -969,3 +969,119 @@ fn modals_are_tightly_sized_and_help_lists_all_8_backends() {
         );
     }
 }
+
+#[test]
+fn flatpak_no_remotes_hint_and_settings_and_snap_banners_render_honestly() {
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
+
+    let make = || {
+        let theme =
+            crate::theme::resolve_theme(&rig_core::ThemeId::TokyoNight, ColorDepth::Truecolor);
+        let icons = crate::theme::detect_icon_mode(
+            IconMode::Unicode,
+            Some("xterm-256color"),
+            Some("C.UTF-8"),
+            None,
+        );
+        let mut s = AppState::new("ubuntu", "apt", theme, ColorDepth::Truecolor, icons, false);
+        s.catalog = std::sync::Arc::new(rig_core::Catalog {
+            distro_id: "ubuntu".into(),
+            packages: vec![rig_core::Package {
+                key: rig_core::PkgKey::new(
+                    BackendId::Apt,
+                    "apt",
+                    rig_core::PkgScope::System,
+                    "curl",
+                ),
+                version: "8.0".into(),
+                installed_version: None,
+                desc: "transfer tool".into(),
+                installed_size: None,
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            }],
+            repo_counts: Vec::new(),
+        });
+        s.recompute_counts();
+        s
+    };
+
+    // Flatpak "no remotes" must show flatpak remote-add command, never "check your internet".
+    let mut fp = make();
+    fp.has_flatpak = true;
+    fp.recompute_chips();
+    fp.active_chip = ChipFilter::Flatpak;
+    fp.flatpak_catalog_state = FlatpakCatalogState::Failed {
+        reason: "No Flatpak remotes configured — add a remote (e.g. flathub) and press r to retry"
+            .to_owned(),
+        has_installed_flatpak: false,
+    };
+    let mut term = Terminal::new(TestBackend::new(140, 32)).unwrap();
+    term.draw(|f| view(&fp, f)).unwrap();
+    let fp_txt = term.backend().to_string();
+    assert!(fp_txt.contains("flatpak remote-add"), "got:\n{fp_txt}");
+    assert!(
+        !fp_txt.contains("Check your internet connection"),
+        "should not blame internet when no remotes configured:\n{fp_txt}"
+    );
+
+    // Snap featured banner is honest about showing featured packages.
+    let mut sn = make();
+    sn.has_snap = true;
+    sn.recompute_chips();
+    sn.active_chip = ChipFilter::Snap;
+    sn.snap_catalog_state = SnapCatalogState::Ready { count: 15 };
+    term.draw(|f| view(&sn, f)).unwrap();
+    let sn_txt = term.backend().to_string();
+    assert!(
+        sn_txt.contains("Featured Snap Store packages (15)"),
+        "got:\n{sn_txt}"
+    );
+
+    // Settings modal renders cleanly at 120x40 and 80x24.
+    for (w, h) in [(120u16, 40u16), (80u16, 24u16)] {
+        let mut st = make();
+        st.modal = Some(ModalState::Settings(SettingsModalState { selected: 0 }));
+        let mut t2 = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t2.draw(|f| view(&st, f)).unwrap();
+        let txt = t2.backend().to_string();
+        assert!(
+            txt.contains("Settings (saved to config.toml)"),
+            "got:\n{txt}"
+        );
+        assert!(txt.contains("Reduced motion"), "got:\n{txt}");
+        assert!(txt.contains("Search smart case"), "got:\n{txt}");
+        assert!(
+            !txt.contains("PKGBUILD review"),
+            "non-Arch should hide Arch setting:\n{txt}"
+        );
+    }
+
+    // AddRepo modal renders live preview and distro examples cleanly.
+    let mut ar = make();
+    ar.repo_caps = rig_core::HostRepoCaps {
+        primary: Some(BackendId::Apt),
+        is_dnf5: false,
+        has_flatpak: true,
+    };
+    let mut input = tui_input::Input::default();
+    input.handle(tui_input::InputRequest::InsertChar('f'));
+    ar.modal = Some(ModalState::AddRepo(AddRepoModalState {
+        preview: rig_core::plan_add_repo("flathub", &ar.repo_caps),
+        input,
+    }));
+    let mut t3 = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t3.draw(|f| view(&ar, f)).unwrap();
+    let ar_txt = t3.backend().to_string();
+    assert!(ar_txt.contains("Add Custom Repository"), "got:\n{ar_txt}");
+    assert!(
+        ar_txt.contains("flatpak remote-add --if-not-exists --user flathub"),
+        "got:\n{ar_txt}"
+    );
+    assert!(ar_txt.contains("ppa:owner/name"), "got:\n{ar_txt}");
+}

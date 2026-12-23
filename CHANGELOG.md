@@ -2,7 +2,7 @@
 
 All notable changes to `rig` are documented in this file.
 
-## Unreleased (0.1.0)
+## 0.1.0 — 2026-12-23
 
 ### Architecture & Structure
 - Re-engineered `rig` into a 5-crate Rust workspace (`edition = "2024"`, MSRV `1.88`): `rig-core`, `rig-exec`, `rig-backends`, `rig-tui`, and `rig`.
@@ -26,6 +26,11 @@ All notable changes to `rig` are documented in this file.
 
 ### TUI, CLI & Operations
 - Built-in truecolor semantic themes (`terminal` default, `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `rose-pine`, `kanagawa-wave`) plus custom TOML theme overrides with WCAG contrast warnings, `NO_COLOR`/monochrome support, and reduced-motion mode.
+- Interactive **Settings** modal (`,`) editing 12 real persisted settings (10 off Arch) live with atomic `config.toml` updates preserving comments, CRLF, and root keys.
+- Interactive **Add Custom Repository** modal (`a`) supporting Flatpak remotes (`flathub` / `.flatpakrepo`, `--user` scope without root), Fedora/DNF COPR (`dnf5`/`dnf4`) & `.repo` URLs, Debian/Ubuntu PPAs (`add-apt-repository`), and openSUSE/Zypper repos, with strict HTTPS/input validation, live command preview, and PTY execution (never pipes URLs to a shell).
+- Unmistakable transaction completion state: auto-switches to Summary (preserving scrollback when scrolled up), status-colored outer border (`success`/`warning`/`danger`), full-width bold inverted banner, hidden cursor on finished output pane, honest `Packages processed` count (no `unknown` total), trailing `Recent Output` tail, and emphasized `Enter/Esc Close` footer.
+- Automatic featured package browsing (`snap find`) when entering the `Snap` filter chip, plus honest Flatpak no-remotes guidance (`Press a and type flathub` / `flatpak remote-add`) without blaming internet connectivity.
+- POSIX `build.sh` (with `cc` linker preflight and static `musl` verification) and `install.sh` (auto-adds install dir to shell `PATH`, `--no-modify-path`, `--completions`).
 - Horizontal `Filter [h/l]` chips including lazy `AUR` and `Flatpak` tabs (deduping overlapping backend repo chips), two-column tiled `Selected Packages` panel (up to 12 visible items), distinct Install/Remove/Upgrade markers, `c` deselect-all, `y`/`Y` `OSC 52` copy, `OSC 9;4` terminal progress, bracketed paste protection, `R` config reload, and missing-source install/ignore prompts.
 - CLI subcommands: `search`, `list`, `info`, `install`, `remove`, `update`, `clean`, `files`, `owns`, `export`, `history` (UTC timestamps), `doctor` (including `aur-catalog.rkyv` and `flatpak-catalog.rkyv` health), `config`, `completions` (`zsh`, `bash`, `fish`), and cache-only `__complete` reading full `aur-catalog.rkyv` and `flatpak-catalog.rkyv` caches without network calls or 200-item truncation.
 - Pretty TTY-colored CLI transaction plans (showing `(dry-run)` only with `--dry-run`) and default-`Y` confirmation prompts while keeping exact `CONFIRM` required for protected package removal.

@@ -48,6 +48,8 @@ pub enum Action {
     SystemUpgrade,
     RefreshCatalog,
     ReloadConfig,
+    OpenSettings,
+    OpenAddRepo,
     OpenAurHelperPicker,
     ViewPkgbuild,
     CopyPackageName,
@@ -89,6 +91,8 @@ impl Action {
             "system_upgrade" => Some(Self::SystemUpgrade),
             "refresh_catalog" => Some(Self::RefreshCatalog),
             "reload_config" => Some(Self::ReloadConfig),
+            "settings" | "open_settings" => Some(Self::OpenSettings),
+            "add_repo" | "open_add_repo" => Some(Self::OpenAddRepo),
             "aur_helper" | "open_aur_helper_picker" => Some(Self::OpenAurHelperPicker),
             "view_pkgbuild" | "pkgbuild" => Some(Self::ViewPkgbuild),
             "copy_name" | "copy_package_name" => Some(Self::CopyPackageName),
@@ -132,6 +136,8 @@ impl Action {
             | Self::CycleTheme
             | Self::ToggleReducedMotion
             | Self::ReloadConfig
+            | Self::OpenSettings
+            | Self::OpenAddRepo
             | Self::OpenAurHelperPicker
             | Self::Quit => KeyContext::Global,
         }
@@ -320,6 +326,22 @@ pub const KEYBINDINGS: &[KeyBinding] = &[
     },
     KeyBinding {
         context: KeyContext::Global,
+        keys_label: "a",
+        short_label: "AddRepo",
+        description: "Add custom repo (URL/COPR/PPA)",
+        show_in_footer: false,
+        action: Action::OpenAddRepo,
+    },
+    KeyBinding {
+        context: KeyContext::Global,
+        keys_label: ",",
+        short_label: "Settings",
+        description: "Open settings menu",
+        show_in_footer: false,
+        action: Action::OpenSettings,
+    },
+    KeyBinding {
+        context: KeyContext::Global,
         keys_label: "A",
         short_label: "AUR",
         description: "Choose AUR helper (paru/yay, Arch)",
@@ -474,6 +496,8 @@ pub fn lookup_action(in_search: bool, has_modal: bool, key: &KeyEvent) -> Option
         (KeyCode::Char('u'), KeyModifiers::NONE) => Some(Action::SystemUpgrade),
         (KeyCode::Char('r'), KeyModifiers::NONE) => Some(Action::RefreshCatalog),
         (KeyCode::Char('R'), _) => Some(Action::ReloadConfig),
+        (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Action::OpenAddRepo),
+        (KeyCode::Char(','), KeyModifiers::NONE) => Some(Action::OpenSettings),
         (KeyCode::Char('A'), _) => Some(Action::OpenAurHelperPicker),
         (KeyCode::Char('v'), KeyModifiers::NONE) => Some(Action::ViewPkgbuild),
         (KeyCode::Char('y'), KeyModifiers::NONE) => Some(Action::CopyPackageName),

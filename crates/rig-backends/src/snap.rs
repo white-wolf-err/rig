@@ -99,6 +99,18 @@ impl SnapBackend {
             .is_some_and(|g| g.contains(name))
     }
 
+    /// Browses featured Snap Store packages (`snap find` with no query).
+    /// Note: `snapd` deliberately does not return an unfiltered full store index;
+    /// running `snap find` without arguments returns the Snap Store's curated featured list.
+    pub async fn browse_featured_snaps(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Package>, BackendError> {
+        let args = vec!["find".to_owned()];
+        let out = run_capture_scrubbed(&self.cfg.snap_bin, &args, &[0], cancel).await?;
+        Ok(parse_snap_find_output(&out.stdout))
+    }
+
     /// Queries the Snap Store on demand (`snap find <query>`).
     pub async fn search_snap(
         &self,
@@ -498,15 +510,20 @@ pub fn parse_snap_refresh_list_output(raw: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// Parses `snap find <query>` stdout into available [`Package`] entries.
+/// Parses `snap find [query]` stdout into available [`Package`] entries.
+/// Skips preamble lines (e.g. `"No search term specified. Here are some interesting snaps:"`
+/// emitted by bare `snap find`).
 #[must_use]
 pub fn parse_snap_find_output(raw: &str) -> Vec<Package> {
     let mut out = Vec::new();
     let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
-    let Some(header) = lines.next() else {
+    let Some(header) = lines.find(|l| {
+        let trimmed = l.trim_start();
+        trimmed.starts_with("No matching snaps") || trimmed.starts_with("Name")
+    }) else {
         return out;
     };
-    if header.contains("No matching snaps") || !header.starts_with("Name") {
+    if header.trim_start().contains("No matching snaps") {
         return out;
     }
     // Use header column offset for `Summary` because summaries contain arbitrary spaces.
@@ -740,6 +757,16 @@ hx       23.11    helix-editor   -      A post-modern modal text editor
         assert!(!found[0].installed);
         assert_eq!(found[1].desc.as_str(), "A post-modern modal text editor");
         assert!(parse_snap_find_output("No matching snaps for \"zzz\"\n").is_empty());
+
+        let featured_raw = "\
+No search term specified. Here are some interesting snaps:
+Name     Version  Publisher      Notes  Summary
+vlc      3.0.20   videolan*      -      The ultimate media player
+";
+        let featured = parse_snap_find_output(featured_raw);
+        assert_eq!(featured.len(), 1);
+        assert_eq!(featured[0].key.name.as_str(), "vlc");
+        assert_eq!(featured[0].desc.as_str(), "The ultimate media player");
 
         let refresh_5 = "\
 Name       Version    Rev   Publisher    Notes

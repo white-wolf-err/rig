@@ -26,10 +26,11 @@ pub use search::{
     matches_tab_and_filters,
 };
 pub use state::{
-    AppState, AurCatalogState, AurHelperPickerState, CatalogCounts, ChipFilter, ConfirmModalState,
-    ExecCompletion, ExecModalState, FlatpakCatalogState, FocusPane, MAX_DETAIL_CACHE_ENTRIES,
-    MissingSourceModalState, ModalState, PasswordBuffer, PasswordModalState, PkgbuildModalState,
-    RemoveFilter, SourceStatus,
+    AddRepoModalState, AppState, AurCatalogState, AurHelperPickerState, CatalogCounts, ChipFilter,
+    ConfirmModalState, ExecCompletion, ExecModalState, FlatpakCatalogState, FocusPane,
+    MAX_DETAIL_CACHE_ENTRIES, MissingSourceModalState, ModalState, PasswordBuffer,
+    PasswordModalState, PkgbuildModalState, RemoveFilter, SettingId, SettingsModalState,
+    SnapCatalogState, SourceStatus,
 };
 pub use term_pane::TermPaneWidget;
 pub use theme::{
@@ -37,7 +38,7 @@ pub use theme::{
     builtin_palette, contrast_ratio, detect_color_depth, detect_icon_mode, parse_hex_rgb,
     resolve_custom_theme, resolve_theme, rgb_to_xterm256, theme_contrast_warnings,
 };
-pub use update::{Effect, Msg, update};
+pub use update::{Effect, Msg, SettingChange, update};
 pub use view::{
     ChipHit, HitTarget, LayoutBreakpoint, LayoutRects, TabHit, confirm_max_scroll,
     detail_max_scroll, hit_test, pkgbuild_max_scroll, point_in_detail_pane, view,

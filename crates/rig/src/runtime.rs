@@ -24,10 +24,12 @@ use rig_backends::{
     ProgressExtractor, QueryContext, derive_applied_changes, load_aur_catalog_cached,
     load_flatpak_catalog_cached,
 };
+use rig_core::config::ExecMode;
 use rig_core::{
-    AppliedChange, AskpassMode, AurHelperMode, BackendId, Catalog, Config, KeyCode, KeyEvent,
-    KeyModifiers, MissingSourceKind, MouseButton, MouseEvent, MouseEventKind, Package, PkgKey,
-    PkgScope, ProgressState, QueryAst, Tab, TermSnapshot, TxPlan, TxRequest, parse_query,
+    AppliedChange, AskpassMode, AurHelperMode, BackendId, Catalog, Config, HostRepoCaps, KeyCode,
+    KeyEvent, KeyModifiers, MissingSourceKind, MouseButton, MouseEvent, MouseEventKind, Package,
+    PkgKey, PkgScope, PlannedRepoCommand, ProgressState, QueryAst, RepoRefreshTarget, Tab,
+    TermSnapshot, TxPlan, TxRequest, parse_query,
 };
 use rig_exec::{
     AskpassSocketGuard, EscalatorKind, PtyCommandSpec, PtyController, PtyHandle, detect_escalator,
@@ -35,8 +37,8 @@ use rig_exec::{
 };
 use rig_tui::{
     AppState, AurCatalogState, ChipFilter, Effect, FlatpakCatalogState, ModalState, Msg,
-    NucleoSearchEngine, SearchEngine, SearchOutcome, SourceStatus, exec_term_inner_size, update,
-    view,
+    NucleoSearchEngine, SearchEngine, SearchOutcome, SettingChange, SnapCatalogState, SourceStatus,
+    detect_icon_mode, exec_term_inner_size, update, view,
 };
 use secrecy::SecretString;
 use tokio::signal::unix::{SignalKind, signal};
@@ -49,7 +51,8 @@ use crate::catalog_service::{
     sync_and_cache_catalog, try_load_warm_catalog, wrap_command_with_privilege,
 };
 use crate::config_io::{
-    load_config, save_aur_helper_preference, save_ignore_missing_source, save_theme_preference,
+    load_config, save_aur_helper_preference, save_general_setting, save_ignore_missing_source,
+    save_search_setting, save_theme_preference,
 };
 use crate::multi_source::{is_pkg_in_pacman_repo, validate_aur_helper_git_prereqs};
 
@@ -68,9 +71,10 @@ mod tests;
 #[cfg(test)]
 use catalog_loads::merge_installed_aur_replacing_local;
 use catalog_loads::{
-    handle_aur_load_event, handle_flatpak_load_event, merge_aur_catalog, merge_flatpak_catalog,
-    spawn_aur_catalog_load, spawn_flatpak_catalog_load, spawn_inspect, spawn_pkgbuild_fetch,
-    spawn_refresh, spawn_remote_search, spawn_startup_load,
+    handle_aur_load_event, handle_flatpak_load_event, handle_snap_load_event, merge_aur_catalog,
+    merge_flatpak_catalog, merge_snap_catalog, spawn_aur_catalog_load, spawn_flatpak_catalog_load,
+    spawn_inspect, spawn_pkgbuild_fetch, spawn_refresh, spawn_remote_search,
+    spawn_snap_catalog_load, spawn_startup_load,
 };
 #[cfg(test)]
 use exec::build_steps_for_plan;
@@ -191,6 +195,17 @@ enum FlatpakLoadEvent {
     },
 }
 
+enum SnapLoadEvent {
+    Loaded {
+        generation: u64,
+        packages: Arc<Vec<Package>>,
+    },
+    Failed {
+        generation: u64,
+        reason: String,
+    },
+}
+
 struct LoopServices {
     backends: HostBackends,
     primary: Option<Arc<dyn Backend>>,
@@ -208,6 +223,12 @@ struct LoopServices {
     latest_flatpak_gen: Arc<AtomicU64>,
     flatpak_done_tx: mpsc::UnboundedSender<FlatpakLoadEvent>,
     flatpak_done_rx: mpsc::UnboundedReceiver<FlatpakLoadEvent>,
+    snap_full_packages: Option<Arc<Vec<Package>>>,
+    snap_catalog_cancel: Option<CancellationToken>,
+    snap_catalog_loading: bool,
+    latest_snap_gen: Arc<AtomicU64>,
+    snap_done_tx: mpsc::UnboundedSender<SnapLoadEvent>,
+    snap_done_rx: mpsc::UnboundedReceiver<SnapLoadEvent>,
     cfg: Config,
     config_file: Option<PathBuf>,
     cache_file: Option<PathBuf>,
@@ -342,6 +363,7 @@ pub async fn run_event_loop(
     let (search_notify_tx, search_notify_rx) = mpsc::unbounded_channel();
     let (aur_done_tx, aur_done_rx) = mpsc::unbounded_channel();
     let (flatpak_done_tx, flatpak_done_rx) = mpsc::unbounded_channel();
+    let (snap_done_tx, snap_done_rx) = mpsc::unbounded_channel();
     let search = NucleoSearchEngine::with_config(
         Arc::new(move || {
             let _ = search_notify_tx.send(());
@@ -367,6 +389,12 @@ pub async fn run_event_loop(
         latest_flatpak_gen: Arc::new(AtomicU64::new(0)),
         flatpak_done_tx,
         flatpak_done_rx,
+        snap_full_packages: None,
+        snap_catalog_cancel: None,
+        snap_catalog_loading: false,
+        latest_snap_gen: Arc::new(AtomicU64::new(0)),
+        snap_done_tx,
+        snap_done_rx,
         cfg: ctx.cfg,
         config_file: ctx.config_file,
         cache_file: ctx.cache_file,
@@ -452,6 +480,7 @@ pub async fn run_event_loop(
                     state.flatpak_catalog_state,
                     FlatpakCatalogState::Loading { .. }
                 )
+                || matches!(state.snap_catalog_state, SnapCatalogState::Loading { .. })
                 || matches!(&state.modal, Some(ModalState::Pkgbuild(p)) if p.loading));
         let spinner_sleep = if async_busy {
             Some(tokio::time::sleep(SPINNER_TICK_INTERVAL))
@@ -564,6 +593,9 @@ pub async fn run_event_loop(
             Some(ev) = services.flatpak_done_rx.recv() => {
                 handle_flatpak_load_event(state, ev, &mut services);
             }
+            Some(ev) = services.snap_done_rx.recv() => {
+                handle_snap_load_event(state, ev, &mut services);
+            }
             Some(msg) = msg_rx.recv() => {
                 handle_incoming_msg(state, msg, &mut services);
                 while !state.should_quit {
@@ -663,6 +695,19 @@ enum Osc94State {
 
 /// Builds an honest snapshot of optional source availability for header/menu display.
 #[must_use]
+pub fn build_repo_caps(backends: &HostBackends) -> HostRepoCaps {
+    let primary = backends.primary_backend().map(|b| b.id());
+    let is_dnf5 = backends
+        .dnf
+        .as_ref()
+        .is_some_and(|d| d.flavor() == rig_backends::DnfFlavor::Dnf5);
+    HostRepoCaps {
+        primary,
+        is_dnf5,
+        has_flatpak: backends.flatpak.is_some(),
+    }
+}
+
 pub fn build_source_status(backends: &HostBackends, cfg: &Config, is_arch: bool) -> SourceStatus {
     let avail = if is_arch {
         AurHelperAvailability::probe()
@@ -787,7 +832,9 @@ fn handle_incoming_msg(state: &mut AppState, msg: Msg, services: &mut LoopServic
 
                 drop(exec.askpass_guard.take());
                 let final_success = !exec.had_failure && !exec.had_interrupt;
+                let mut refresh_flatpak_after = false;
                 if let Some((action, packages)) = exec.tx_meta {
+                    refresh_flatpak_after = final_success && action == "add-repo-flatpak";
                     crate::ops::clear_active_run_marker(services.state_dir.as_deref());
                     crate::ops::record_tx_history(
                         services.state_dir.as_deref(),
@@ -824,6 +871,9 @@ fn handle_incoming_msg(state: &mut AppState, msg: Msg, services: &mut LoopServic
                     },
                     services,
                 );
+                if refresh_flatpak_after {
+                    spawn_flatpak_catalog_load(services, true);
+                }
             } else {
                 process_msg(
                     state,
@@ -853,6 +903,9 @@ fn handle_incoming_msg(state: &mut AppState, msg: Msg, services: &mut LoopServic
                 };
                 if let Some(fp_pkgs) = &services.flatpak_full_packages {
                     effective = Arc::new(merge_flatpak_catalog(&effective, fp_pkgs));
+                }
+                if let Some(snap_pkgs) = &services.snap_full_packages {
+                    effective = Arc::new(merge_snap_catalog(&effective, snap_pkgs));
                 }
                 process_msg(
                     state,
@@ -918,6 +971,8 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                 };
                 let status = build_source_status(&services.backends, &services.cfg, is_arch);
                 let _ = update(state, Msg::SourceStatusUpdated(status));
+                let caps = build_repo_caps(&services.backends);
+                let _ = update(state, Msg::RepoCapsUpdated(caps));
                 if is_arch && mode != AurHelperMode::None && services.backends.aur.is_none() {
                     let msg = format!(
                         "{} is not installed. Pick another helper (A) or install it.",
@@ -925,6 +980,12 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                     );
                     let _ = update(state, Msg::StatusNotice(msg));
                 }
+            }
+            Effect::SaveSetting(change) => {
+                apply_and_save_setting(state, services, change);
+            }
+            Effect::AddCustomRepo(planned) => {
+                spawn_add_custom_repo(state, services, planned);
             }
             Effect::IgnoreMissingSource(kind) => {
                 tracing::info!(source = ?kind, "ignored missing source prompt");
@@ -1037,6 +1098,11 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                 if let Some(w) = outcome.warning {
                     warnings.insert(0, w);
                 }
+                services
+                    .search
+                    .set_search_config(services.cfg.search.clone());
+                let resolved_icons = resolve_icons_from_env(services.cfg.general.icons);
+                let _ = update(state, Msg::IconsResolved(resolved_icons));
                 tracing::info!(warnings = warnings.len(), "reloaded config");
                 let is_arch = services.backends.arch.is_some();
                 services.backends.aur = if is_arch {
@@ -1046,6 +1112,8 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                 };
                 let status = build_source_status(&services.backends, &services.cfg, is_arch);
                 let _ = update(state, Msg::SourceStatusUpdated(status));
+                let caps = build_repo_caps(&services.backends);
+                let _ = update(state, Msg::RepoCapsUpdated(caps));
                 let notice = if warnings.is_empty() {
                     "Config reloaded.".to_owned()
                 } else {
@@ -1108,6 +1176,9 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
             }
             Effect::LoadFlatpakCatalog { force_refresh } => {
                 spawn_flatpak_catalog_load(services, force_refresh);
+            }
+            Effect::LoadSnapCatalog { force_refresh } => {
+                spawn_snap_catalog_load(services, force_refresh);
             }
             Effect::FetchPkgbuild { name, .. } => {
                 spawn_pkgbuild_fetch(services, name);
@@ -1178,6 +1249,178 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
         && (services.remote_search_debounce.is_some() || services.last_remote_query.is_some())
     {
         services.clear_remote_search_overlay(state);
+    }
+}
+
+fn spawn_add_custom_repo(
+    state: &mut AppState,
+    services: &mut LoopServices,
+    planned: PlannedRepoCommand,
+) {
+    let bin = find_in_path(&planned.program).or_else(|| {
+        if planned.program == "dnf5" {
+            find_in_path("dnf")
+        } else {
+            None
+        }
+    });
+    let Some(bin_path) = bin else {
+        let hint = if planned.program == "add-apt-repository" {
+            "add-apt-repository not found — install software-properties-common first.".to_owned()
+        } else {
+            format!("Required tool '{}' not found in PATH.", planned.program)
+        };
+        let _ = update(state, Msg::StatusNotice(hint));
+        return;
+    };
+
+    let cmd = CommandSpec {
+        program: bin_path.to_string_lossy().into_owned(),
+        args: planned.args.clone(),
+        env: vec![
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("LANG".to_owned(), "C".to_owned()),
+        ],
+        needs_root: planned.needs_root,
+    };
+    let (tcols, trows) = exec_term_inner_size(state.viewport);
+    let (spec, _esc) = match wrap_command_with_privilege(
+        &cmd,
+        &services.cfg,
+        None,
+        services.cfg.general.scrollback_rows,
+        state.theme.monochrome,
+        (tcols, trows),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = update(
+                state,
+                Msg::StatusNotice(format!("Failed preparing repo command: {err}")),
+            );
+            return;
+        }
+    };
+    let action_tag = if planned.refresh_target == RepoRefreshTarget::Flatpak {
+        "add-repo-flatpak"
+    } else {
+        "add-repo"
+    };
+    spawn_raw_pty(
+        state,
+        services,
+        spec,
+        planned.display_line(),
+        true,
+        None,
+        None,
+        None,
+        None,
+        Some((action_tag.to_owned(), vec![planned.display_line()])),
+        VecDeque::new(),
+        None,
+    );
+}
+
+fn resolve_icons_from_env(mode: rig_core::IconMode) -> rig_tui::IconSet {
+    let term = std::env::var("TERM").ok();
+    let lc_all = std::env::var("LC_ALL").ok();
+    let lang = std::env::var("LANG").ok();
+    detect_icon_mode(mode, term.as_deref(), lc_all.as_deref(), lang.as_deref())
+}
+
+fn apply_and_save_setting(
+    state: &mut AppState,
+    services: &mut LoopServices,
+    change: SettingChange,
+) {
+    let save_res: Result<(), String> = match change {
+        SettingChange::Icons(mode) => {
+            services.cfg.general.icons = mode;
+            let resolved = resolve_icons_from_env(mode);
+            let _ = update(state, Msg::IconsResolved(resolved));
+            let val = match mode {
+                rig_core::IconMode::Auto => "\"auto\"",
+                rig_core::IconMode::Ascii => "\"ascii\"",
+                rig_core::IconMode::Unicode => "\"unicode\"",
+                rig_core::IconMode::Nerd => "\"nerd\"",
+            };
+            services
+                .config_file
+                .as_deref()
+                .map_or(Ok(()), |p| save_general_setting(p, "icons", val))
+        }
+        SettingChange::ReducedMotion(val) => {
+            services.cfg.general.reduced_motion = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "reduced_motion", if val { "true" } else { "false" })
+            })
+        }
+        SettingChange::ShowTerminalPane(val) => {
+            services.cfg.general.show_terminal_pane = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "show_terminal_pane", if val { "true" } else { "false" })
+            })
+        }
+        SettingChange::DefaultExecMode(mode) => {
+            services.cfg.general.default_exec_mode = mode;
+            let val = match mode {
+                ExecMode::NonInteractive => "\"non-interactive\"",
+                ExecMode::Interactive => "\"interactive\"",
+            };
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "default_exec_mode", val)
+            })
+        }
+        SettingChange::PkgbuildReview(val) => {
+            services.cfg.general.pkgbuild_review = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "pkgbuild_review", if val { "true" } else { "false" })
+            })
+        }
+        SettingChange::TerminalProgress(val) => {
+            services.cfg.general.terminal_progress = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "terminal_progress", if val { "true" } else { "false" })
+            })
+        }
+        SettingChange::TerminalOsc52(val) => {
+            services.cfg.general.terminal_osc52 = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "terminal_osc52", if val { "true" } else { "false" })
+            })
+        }
+        SettingChange::ScrollbackRows(rows) => {
+            let clamped = rows.clamp(1_000, 50_000);
+            services.cfg.general.scrollback_rows = clamped;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "scrollback_rows", &clamped.to_string())
+            })
+        }
+        SettingChange::SearchSmartCase(val) => {
+            services.cfg.search.smart_case = val;
+            services
+                .search
+                .set_search_config(services.cfg.search.clone());
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_search_setting(p, "smart_case", if val { "true" } else { "false" })
+            })
+        }
+        SettingChange::SearchNormalizeLatin(val) => {
+            services.cfg.search.normalize_latin = val;
+            services
+                .search
+                .set_search_config(services.cfg.search.clone());
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_search_setting(p, "normalize_latin", if val { "true" } else { "false" })
+            })
+        }
+    };
+    if let Err(err) = save_res {
+        let _ = update(
+            state,
+            Msg::StatusNotice(format!("Save setting failed: {err}")),
+        );
     }
 }
 

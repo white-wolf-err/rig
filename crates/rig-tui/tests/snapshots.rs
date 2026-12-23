@@ -125,6 +125,13 @@ fn snapshot_exec_modal_indeterminate_and_finished() {
         },
     );
     assert_snapshot!("exec_modal_done_120x40", render_to_string(&state, 120, 40));
+
+    // Expanding output after completion must show finished chrome and hide the cursor.
+    update(&mut state, Msg::Key(KeyEvent::ch('t')));
+    let expanded_done = render_to_string(&state, 120, 40);
+    assert!(expanded_done.contains("finished"));
+    assert!(!expanded_done.contains("Live Terminal"));
+    assert_snapshot!("exec_modal_done_output_120x40", expanded_done);
 }
 
 #[test]
@@ -798,7 +805,7 @@ fn snapshot_password_modal_and_failed_exec_and_determinate_progress() {
             applied: Vec::new(),
         },
     );
-    update(&mut state, Msg::Key(KeyEvent::ch('t'))); // collapse to show summary view
+    // Failed exec auto-collapses to summary view (with origin_plan -> shows `r Retry Interactively`).
     let failed_with_plan = render_to_string(&state, 120, 40);
     assert!(failed_with_plan.contains("r Retry Interactively"));
     assert_snapshot!("exec_failed_summary_120x40", failed_with_plan);

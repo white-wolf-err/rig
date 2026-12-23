@@ -6,6 +6,7 @@ pub mod identity;
 pub mod input;
 pub mod progress;
 pub mod query;
+pub mod repo;
 pub mod term;
 
 pub use bytes::{ByteSize, ParseBytesError, format_bytes_compact, format_bytes_iec, parse_bytes};
@@ -22,5 +23,9 @@ pub use input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseE
 pub use progress::{PhaseKind, PhaseStatus, PhaseStep, PkgStep, ProgressSignal, ProgressState};
 pub use query::{
     FilterTerm, QueryAst, QueryDiagnostic, SizeCmp, SizeFilter, StatusFilter, parse_query,
+};
+pub use repo::{
+    CustomRepoSpec, FLATHUB_REPO_URL, HostRepoCaps, PlannedRepoCommand, RepoRefreshTarget,
+    parse_custom_repo_spec, plan_add_repo, repo_examples_for,
 };
 pub use term::{TermCell, TermCellAttrs, TermColor, TermCursor, TermSnapshot};

@@ -705,6 +705,38 @@ fn exec_modal_keys_double_confirm_full_log_and_retry() {
         },
     );
     assert!(update(&mut state, Msg::Key(KeyEvent::ch('r'))).is_empty());
+    // Default completion (scroll_offset == 0) auto-collapses to the Summary screen.
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Exec(e)) if !e.term_expanded && !e.full_log_view
+    ));
+
+    // When scrolled up reading history, ExecFinished keeps the output pane open.
+    update(
+        &mut state,
+        Msg::ExecStarted {
+            command_label: "raw-scrolled".into(),
+            interactive: false,
+        },
+    );
+    if let Some(ModalState::Exec(e)) = &mut state.modal {
+        e.scroll_offset = 10;
+        e.term_expanded = true;
+    }
+    update(
+        &mut state,
+        Msg::ExecFinished {
+            exit_code: Some(0),
+            interrupted: false,
+            success: true,
+            tail_lines: Vec::new(),
+            applied: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Exec(e)) if e.term_expanded && e.scroll_offset == 10
+    ));
 }
 
 #[test]
@@ -1579,4 +1611,120 @@ fn switch_tab_clears_marked_queue_and_cycle_chip_resets_selected_idx() {
     update(&mut state, Msg::SwitchTab(Tab::Install));
     assert!(state.marked.is_empty());
     assert!(state.queue_size_cache.is_none());
+}
+
+#[test]
+fn snap_chip_auto_queries_featured_and_refreshes_on_r() {
+    let mut state = test_state();
+    state.has_snap = true;
+    state.recompute_chips();
+
+    let effects = update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    assert_eq!(state.active_chip, ChipFilter::Snap);
+    assert!(effects.contains(&Effect::LoadSnapCatalog {
+        force_refresh: false
+    }));
+    assert!(matches!(
+        state.snap_catalog_state,
+        SnapCatalogState::Loading { .. }
+    ));
+
+    update(&mut state, Msg::SnapCatalogLoaded { count: 12 });
+    assert_eq!(
+        state.snap_catalog_state,
+        SnapCatalogState::Ready { count: 12 }
+    );
+
+    let refresh_effects = update(&mut state, Msg::Key(KeyEvent::ch('r')));
+    assert!(refresh_effects.contains(&Effect::LoadSnapCatalog {
+        force_refresh: true
+    }));
+}
+
+#[test]
+fn settings_modal_opens_steps_both_ways_and_emits_save_effects() {
+    let mut state = test_state();
+    state.source_status.is_arch = false;
+
+    // `,` opens Settings modal and hides Arch-only AUR settings.
+    update(&mut state, Msg::Key(KeyEvent::ch(',')));
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::Settings(SettingsModalState { selected: 0 }))
+    ));
+    let non_arch_items = SettingId::visible_for(false);
+    assert!(!non_arch_items.contains(&SettingId::AurHelper));
+    assert!(!non_arch_items.contains(&SettingId::PkgbuildReview));
+
+    // Stepping Theme backward from index 0 wraps cleanly without overflow.
+    state.theme_index = 0;
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('h')));
+    assert!(matches!(eff.as_slice(), [Effect::SaveTheme(_)]));
+    assert_eq!(state.theme_index, crate::theme::BUILTIN_THEMES.len() - 1);
+
+    // Move down to Icons -> step forward -> emits SaveSetting(Icons(..)).
+    update(&mut state, Msg::Key(KeyEvent::ch('j')));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::SaveSetting(SettingChange::Icons(_))]
+    ));
+
+    // Move down to ReducedMotion -> toggle with Space.
+    update(&mut state, Msg::Key(KeyEvent::ch('j')));
+    let prev = state.reduced_motion;
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch(' ')));
+    assert_eq!(state.reduced_motion, !prev);
+    assert_eq!(
+        eff,
+        vec![Effect::SaveSetting(SettingChange::ReducedMotion(!prev))]
+    );
+
+    // Arch hosts expose AurHelper and PkgbuildReview; closing with `,` works.
+    let arch_items = SettingId::visible_for(true);
+    assert!(arch_items.contains(&SettingId::AurHelper));
+    assert!(arch_items.contains(&SettingId::PkgbuildReview));
+    update(&mut state, Msg::Key(KeyEvent::ch(',')));
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn add_repo_modal_pastes_safely_previews_and_dispatches_effect() {
+    let mut state = test_state();
+    state.repo_caps = rig_core::HostRepoCaps {
+        primary: Some(BackendId::Dnf),
+        is_dnf5: true,
+        has_flatpak: true,
+    };
+
+    update(&mut state, Msg::Key(KeyEvent::ch('a')));
+    assert!(matches!(state.modal, Some(ModalState::AddRepo(_))));
+
+    // Pasting with trailing newline must NOT auto-submit.
+    let eff = update(&mut state, Msg::Paste("copr:atim/starship\n".to_owned()));
+    assert!(eff.is_empty());
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::AddRepo(r)) if r.input.value() == "copr:atim/starship" && r.preview.is_ok()
+    ));
+
+    // Pressing Enter dispatches AddCustomRepo and closes modal.
+    let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(state.modal.is_none());
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::AddCustomRepo(cmd)] if cmd.program == "dnf5" && cmd.args == vec!["copr", "enable", "-y", "atim/starship"]
+    ));
+
+    // Invalid input does not submit on Enter.
+    update(&mut state, Msg::Key(KeyEvent::ch('a')));
+    update(
+        &mut state,
+        Msg::Paste("http://bad.example/foo.repo".to_owned()),
+    );
+    let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(eff.is_empty());
+    assert!(matches!(state.modal, Some(ModalState::AddRepo(_))));
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    assert!(state.modal.is_none());
 }

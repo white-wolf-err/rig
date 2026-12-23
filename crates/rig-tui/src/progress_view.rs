@@ -13,10 +13,11 @@ use rig_core::{
     AppliedChange, BackendId, ByteSize, IconMode, PhaseStatus, PkgStep, ProgressSignal, TxOp,
     format_bytes_iec,
 };
+use unicode_width::UnicodeWidthStr;
 
-use crate::state::ExecModalState;
+use crate::state::{ExecCompletion, ExecModalState};
 use crate::term_pane::TermPaneWidget;
-use crate::theme::IconSet;
+use crate::theme::{IconSet, ResolvedTheme};
 
 /// Formats a strict sub-cell horizontal progress bar (`▏▎▍▌▋▊▉█`) from an observed
 /// `0.0..=1.0` ratio. Never advances without observed progress (`no-fake-data`).
@@ -260,125 +261,163 @@ fn format_applied_summary(applied: &[AppliedChange]) -> Option<String> {
     Some(parts.join(", "))
 }
 
-fn build_progress_header_lines(
-    exec: &ExecModalState,
-    theme: &crate::theme::ResolvedTheme,
+fn completion_status_color(
+    done: &ExecCompletion,
+    theme: &ResolvedTheme,
+) -> ratatui_core::style::Color {
+    if done.success {
+        theme.success
+    } else if done.interrupted {
+        theme.warning
+    } else {
+        theme.danger
+    }
+}
+
+fn build_completion_banner(
+    done: &ExecCompletion,
+    elapsed_secs: u64,
+    theme: &ResolvedTheme,
     icons: &IconSet,
-    reduced_motion: bool,
     width: u16,
-) -> Vec<Line<'static>> {
+    full_log: bool,
+) -> Line<'static> {
     let dot = if icons.kind == IconMode::Ascii {
         "|"
     } else {
         "·"
     };
-    if !exec.running && exec.full_log_view {
-        let elapsed_secs = exec.progress.elapsed.as_secs();
-        let (icon, color, word) = match &exec.completion {
-            Some(d) if d.success => (icons.installed, theme.success, "Completed"),
-            Some(d) if d.interrupted => (icons.warning, theme.warning, "Interrupted"),
-            _ => (icons.failed, theme.danger, "Failed"),
-        };
-        return vec![Line::from(vec![
-            Span::styled(
-                format!("{icon} {word}"),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(
-                    "  {dot}  Full Log ({:02}:{:02})",
-                    elapsed_secs / 60,
-                    elapsed_secs % 60
-                ),
-                theme.muted_style(),
-            ),
-        ])];
+    let (status_icon, status_color, status_text) = if done.success {
+        (icons.installed, theme.success, "SUCCEEDED".to_owned())
+    } else if done.interrupted {
+        (icons.warning, theme.warning, "INTERRUPTED".to_owned())
+    } else {
+        (
+            icons.failed,
+            theme.danger,
+            format!("FAILED (exit {})", done.exit_code.unwrap_or(-1)),
+        )
+    };
+    let mut text = format!(
+        " {status_icon} {status_text}  {dot}  {:02}:{:02}",
+        elapsed_secs / 60,
+        elapsed_secs % 60
+    );
+    if let Some(summary) = format_applied_summary(&done.applied) {
+        text.push_str(&format!("  {dot}  {summary}"));
+    }
+    if full_log {
+        text.push_str(&format!("  {dot}  Full Log"));
+    }
+    let text_w = UnicodeWidthStr::width(text.as_str());
+    let target_w = usize::from(width);
+    if text_w < target_w {
+        text.push_str(&" ".repeat(target_w - text_w));
+    }
+    Line::from(Span::styled(
+        text,
+        Style::default()
+            .fg(status_color)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+    ))
+}
+
+fn build_progress_header_lines(
+    exec: &ExecModalState,
+    theme: &ResolvedTheme,
+    icons: &IconSet,
+    reduced_motion: bool,
+    width: u16,
+) -> Vec<Line<'static>> {
+    if !exec.running
+        && exec.full_log_view
+        && let Some(done) = &exec.completion
+    {
+        return vec![build_completion_banner(
+            done,
+            exec.progress.elapsed.as_secs(),
+            theme,
+            icons,
+            width,
+            true,
+        )];
     }
 
-    let mut lines = Vec::with_capacity(5);
-    lines.push(build_phase_stepper_line(exec, theme, icons, reduced_motion));
-
+    let dot = if icons.kind == IconMode::Ascii {
+        "|"
+    } else {
+        "·"
+    };
     let active_signal = exec.progress.phases.iter().find_map(|p| match &p.status {
         PhaseStatus::Active(sig) => Some((p.kind, sig)),
         _ => None,
     });
 
-    match (&exec.completion, active_signal) {
-        (Some(done), _) => {
-            let (status_icon, status_color, status_text) = if done.success {
-                (icons.installed, theme.success, "Completed")
-            } else if done.interrupted {
-                (icons.warning, theme.warning, "Interrupted by signal")
-            } else {
-                (icons.failed, theme.danger, "Exited with error")
-            };
-            let elapsed_secs = exec.progress.elapsed.as_secs();
-            let mut head = vec![
-                Span::styled(format!("{status_icon} "), Style::default().fg(status_color)),
-                Span::styled(
-                    status_text.to_owned(),
-                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(
-                        "  {dot}  elapsed {:02}:{:02}",
-                        elapsed_secs / 60,
-                        elapsed_secs % 60
-                    ),
-                    theme.muted_style(),
-                ),
-            ];
-            if let Some(summary) = format_applied_summary(&done.applied) {
-                head.push(Span::styled(
-                    format!("  {dot}  {summary}"),
-                    Style::default().fg(theme.info),
-                ));
-            }
-            lines.push(Line::from(head));
+    if let Some(done) = &exec.completion {
+        let mut lines = Vec::with_capacity(3);
+        lines.push(build_completion_banner(
+            done,
+            exec.progress.elapsed.as_secs(),
+            theme,
+            icons,
+            width,
+            false,
+        ));
+        lines.push(build_phase_stepper_line(exec, theme, icons, reduced_motion));
 
-            let mut metrics = vec![format!(
-                "Packages: {} / {}",
-                exec.progress.finished_pkgs,
-                exec.progress
-                    .total_pkgs
-                    .map_or_else(|| "unknown".to_owned(), |n| n.to_string())
-            )];
-            if done.success {
-                if let Some(dl) = done.download_size {
-                    metrics.push(format!("Download: {}", format_bytes_iec(dl)));
-                }
-                if let Some(net) = done.net_size_delta {
-                    metrics.push(format!("Net size: {}", format_signed_bytes_iec(net)));
-                }
+        let mut metrics = Vec::new();
+        if let Some(total) = exec.progress.total_pkgs {
+            metrics.push(format!(
+                "Packages: {} / {total}",
+                exec.progress.finished_pkgs
+            ));
+        } else if exec.progress.finished_pkgs > 0 {
+            metrics.push(format!(
+                "Packages processed: {}",
+                exec.progress.finished_pkgs
+            ));
+        }
+        if done.success {
+            if let Some(dl) = done.download_size {
+                metrics.push(format!("Download: {}", format_bytes_iec(dl)));
             }
-            let failed_cnt = exec
-                .progress
-                .pkgs
-                .values()
-                .filter(|&&s| s == PkgStep::Failed)
-                .count();
-            if failed_cnt > 0 {
-                metrics.push(format!("Failed: {failed_cnt}"));
+            if let Some(net) = done.net_size_delta {
+                metrics.push(format!("Net size: {}", format_signed_bytes_iec(net)));
             }
+        }
+        let failed_cnt = exec
+            .progress
+            .pkgs
+            .values()
+            .filter(|&&s| s == PkgStep::Failed)
+            .count();
+        if failed_cnt > 0 {
+            metrics.push(format!("Failed: {failed_cnt}"));
+        }
+        if !metrics.is_empty() {
             lines.push(Line::from(Span::styled(
-                metrics.join("   "),
+                metrics.join(&format!("  {dot}  ")),
                 theme.muted_style(),
             )));
         }
-        (
-            None,
-            Some((
-                kind,
-                ProgressSignal::Determinate {
-                    done,
-                    total,
-                    bytes_done,
-                    bytes_total,
-                    speed_bps,
-                    eta_secs,
-                },
-            )),
-        ) => {
+        return lines;
+    }
+
+    let mut lines = Vec::with_capacity(5);
+    lines.push(build_phase_stepper_line(exec, theme, icons, reduced_motion));
+
+    match active_signal {
+        Some((
+            kind,
+            ProgressSignal::Determinate {
+                done,
+                total,
+                bytes_done,
+                bytes_total,
+                speed_bps,
+                eta_secs,
+            },
+        )) => {
             let bar_w = usize::from(width).saturating_sub(36).clamp(10, 36);
             let mut rendered_bar = false;
             // Separate overall package progress bar when both finished and total_pkgs are observed.
@@ -488,7 +527,7 @@ fn build_progress_header_lines(
                 )));
             }
         }
-        (None, Some((_, ProgressSignal::Indeterminate { .. }))) | (None, None) => {
+        Some((_, ProgressSignal::Indeterminate { .. })) | None => {
             let spinner = if reduced_motion {
                 icons.reduced_motion_busy
             } else {
@@ -573,6 +612,12 @@ pub fn render_exec_modal(
     let dot = if is_ascii { "|" } else { "·" };
     let dash = if is_ascii { "-" } else { "—" };
     let up = if is_ascii { "^" } else { "↑" };
+    let outer_border_style = match &exec.completion {
+        None => theme.border_style(true),
+        Some(done) => Style::default()
+            .fg(completion_status_color(done, theme))
+            .add_modifier(theme.focus_modifiers),
+    };
     let title = format!(" {} {dash} {} ", exec.command_label, status_badge);
     let block = Block::default()
         .title(Span::styled(
@@ -580,15 +625,13 @@ pub fn render_exec_modal(
             Style::default()
                 .fg(match &exec.completion {
                     None => theme.accent,
-                    Some(d) if d.success => theme.success,
-                    Some(d) if d.interrupted => theme.warning,
-                    Some(_) => theme.danger,
+                    Some(d) => completion_status_color(d, theme),
                 })
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(border_ty)
-        .border_style(theme.border_style(true))
+        .border_style(outer_border_style)
         .style(theme.surface_style())
         .padding(Padding::horizontal(1));
     let inner = block.inner(popup);
@@ -615,9 +658,16 @@ pub fn render_exec_modal(
         .render(sections[0], buf);
 
     if exec.term_expanded {
+        let finished = exec.completion.is_some();
         let term_title = match &exec.term_snapshot {
             Some(snap) => {
-                let mut label = format!(" Live Terminal ({}x{}", snap.cols, snap.rows);
+                let mut label = if !exec.running && exec.full_log_view {
+                    format!(" Full Log ({}x{}", snap.cols, snap.rows)
+                } else if finished {
+                    format!(" Output ({}x{} {dot} finished", snap.cols, snap.rows)
+                } else {
+                    format!(" Live Terminal ({}x{}", snap.cols, snap.rows)
+                };
                 if snap.scroll_offset > 0 {
                     label.push_str(&format!(" {dot} {up}{}", snap.scroll_offset));
                 }
@@ -625,159 +675,238 @@ pub fn render_exec_modal(
                 if exec.interactive && exec.running {
                     label.push_str(" [INTERACTIVE]");
                 }
-                label.push_str(" [t Hide] ");
+                if !exec.running && exec.full_log_view {
+                    label.push_str(" [l Summary] ");
+                } else if finished {
+                    label.push_str(" [t Summary] ");
+                } else {
+                    label.push_str(" [t Hide] ");
+                }
                 label
             }
+            None if !exec.running && exec.full_log_view => " Full Log [l Summary] ".to_owned(),
+            None if finished => " Output (finished) [t Summary] ".to_owned(),
             None => " Live Terminal [t Hide] ".to_owned(),
+        };
+        let term_title_color = if exec.interactive && exec.running {
+            theme.warning
+        } else if finished {
+            theme.text_muted
+        } else {
+            theme.accent_alt
         };
         let term_block = Block::default()
             .title(Span::styled(
                 term_title,
                 Style::default()
-                    .fg(if exec.interactive {
-                        theme.warning
-                    } else {
-                        theme.accent_alt
-                    })
+                    .fg(term_title_color)
                     .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(border_ty)
-            .border_style(theme.border_style(exec.interactive))
+            .border_style(theme.border_style(exec.interactive && exec.running))
             .style(theme.surface_style())
             .padding(Padding::horizontal(1));
         let term_inner = term_block.inner(sections[1]);
         term_block.render(sections[1], buf);
 
         if let Some(snap) = &exec.term_snapshot {
-            TermPaneWidget::new(snap, theme).render(term_inner, buf);
+            TermPaneWidget::new(snap, theme)
+                .show_cursor(exec.running)
+                .render(term_inner, buf);
         } else {
             Paragraph::new(Line::from(Span::styled(
-                "Waiting for terminal output...",
+                if finished {
+                    "No terminal output captured."
+                } else {
+                    "Waiting for terminal output..."
+                },
                 theme.muted_style(),
             )))
             .render(term_inner, buf);
         }
-    } else {
-        let msg = if let Some(done) = &exec.completion {
-            let mut lines = vec![Line::from(Span::styled(
-                if done.success {
-                    "Command completed successfully."
-                } else if done.interrupted {
-                    "Command interrupted. Press t or l to inspect terminal output."
-                } else {
-                    "Command failed. Press t or l to inspect terminal output."
-                },
-                Style::default().fg(if done.success {
-                    theme.success
-                } else if done.interrupted {
-                    theme.warning
-                } else {
-                    theme.danger
-                }),
-            ))];
-
-            let failed_pkgs: Vec<String> = exec
-                .progress
-                .pkgs
-                .iter()
-                .filter(|&(_, &s)| s == PkgStep::Failed)
-                .map(|(k, _)| format!("{}/{}", k.repo, k.name))
-                .collect();
-            if !failed_pkgs.is_empty() {
-                lines.push(Line::raw(""));
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "Failed packages ({}): {}",
-                        failed_pkgs.len(),
-                        failed_pkgs.join(", ")
-                    ),
-                    Style::default()
-                        .fg(theme.danger)
-                        .add_modifier(Modifier::BOLD),
-                )));
-            }
-
-            if !done.tail_lines.is_empty() {
-                lines.push(Line::raw(""));
-                for tail in done.tail_lines.iter().take(10) {
-                    let lower = tail.to_ascii_lowercase();
-                    let style = if !done.success
-                        && (lower.contains("error:")
-                            || lower.contains("failed")
-                            || lower.starts_with("e:")
-                            || lower.contains("unable to lock"))
-                    {
-                        Style::default().fg(theme.danger)
-                    } else {
-                        theme.muted_style()
-                    };
-                    lines.push(Line::from(Span::styled(tail.as_str(), style)));
-                }
-            }
-
-            if !done.success
-                && let Some(hint) = lock_failure_hint(exec, &done.tail_lines)
-            {
-                lines.push(Line::raw(""));
-                lines.push(Line::from(Span::styled(
-                    hint,
-                    Style::default().fg(theme.warning),
-                )));
-            }
-            lines
+    } else if let Some(done) = &exec.completion {
+        let failed_pkgs: Vec<String> = exec
+            .progress
+            .pkgs
+            .iter()
+            .filter(|&(_, &s)| s == PkgStep::Failed)
+            .map(|(k, _)| format!("{}/{}", k.repo, k.name))
+            .collect();
+        let hint = if !done.success {
+            lock_failure_hint(exec, &done.tail_lines)
         } else {
-            vec![Line::from(Span::styled(
-                if is_ascii {
-                    "Live terminal collapsed - press t to expand."
-                } else {
-                    "Live terminal collapsed — press t to expand."
-                },
-                theme.muted_style(),
-            ))]
+            None
         };
-        Paragraph::new(msg)
-            .wrap(Wrap { trim: false })
-            .render(sections[1], buf);
-    }
 
-    let (footer_text, footer_style) = if exec.running && exec.interactive {
-        (
+        let mut summary_block = Block::default()
+            .title(Span::styled(
+                format!(" Recent Output [t Output {dot} l Full Log] "),
+                theme.muted_style().add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(border_ty)
+            .border_style(theme.border_style(false))
+            .style(theme.surface_style())
+            .padding(Padding::horizontal(1));
+
+        let body_inner = summary_block.inner(sections[1]);
+        let reserved = usize::from(!failed_pkgs.is_empty()) * 2 + usize::from(hint.is_some()) * 2;
+        let max_tail = usize::from(body_inner.height)
+            .saturating_sub(reserved)
+            .max(1);
+        let tail_start = done.tail_lines.len().saturating_sub(max_tail);
+        let shown_tail = &done.tail_lines[tail_start..];
+        if tail_start > 0 {
+            summary_block = summary_block.title(
+                Line::from(Span::styled(
+                    format!(
+                        " last {} of {} lines ",
+                        shown_tail.len(),
+                        done.tail_lines.len()
+                    ),
+                    theme.muted_style(),
+                ))
+                .right_aligned(),
+            );
+        }
+        summary_block.render(sections[1], buf);
+
+        let mut lines: Vec<Line<'_>> = Vec::new();
+        if !failed_pkgs.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Failed packages ({}): {}",
+                    failed_pkgs.len(),
+                    failed_pkgs.join(", ")
+                ),
+                Style::default()
+                    .fg(theme.danger)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::raw(""));
+        }
+
+        if shown_tail.is_empty() {
+            if failed_pkgs.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No trailing output captured. Press t to inspect output or l for full log.",
+                    theme.muted_style(),
+                )));
+            }
+        } else {
+            for tail in shown_tail {
+                let lower = tail.to_ascii_lowercase();
+                let style = if !done.success
+                    && (lower.contains("error:")
+                        || lower.contains("failed")
+                        || lower.starts_with("e:")
+                        || lower.contains("unable to lock"))
+                {
+                    Style::default().fg(theme.danger)
+                } else {
+                    theme.muted_style()
+                };
+                lines.push(Line::from(Span::styled(tail.as_str(), style)));
+            }
+        }
+
+        if let Some(hint_text) = hint {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                hint_text,
+                Style::default().fg(theme.warning),
+            )));
+        }
+
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .render(body_inner, buf);
+    } else {
+        Paragraph::new(vec![Line::from(Span::styled(
             if is_ascii {
-                "Interactive PTY input active | Ctrl+] Leave Interactive  PgUp/PgDn Scroll  Ctrl+C Signal"
+                "Live terminal collapsed - press t to expand."
             } else {
-                "Interactive PTY input active · Ctrl+] Leave Interactive  PgUp/PgDn Scroll  Ctrl+C Signal"
+                "Live terminal collapsed — press t to expand."
             },
             theme.muted_style(),
-        )
-    } else if exec.running && exec.confirm_cancel {
-        (
+        ))])
+        .wrap(Wrap { trim: false })
+        .render(sections[1], buf);
+    }
+
+    let footer_line = build_exec_footer_line(exec, theme, is_ascii);
+    Paragraph::new(footer_line).render(sections[2], buf);
+}
+
+fn build_exec_footer_line(
+    exec: &ExecModalState,
+    theme: &ResolvedTheme,
+    is_ascii: bool,
+) -> Line<'static> {
+    if exec.running && exec.interactive {
+        let text = if is_ascii {
+            "Interactive PTY input active | Ctrl+] Leave Interactive  PgUp/PgDn Scroll  Ctrl+C Signal"
+        } else {
+            "Interactive PTY input active · Ctrl+] Leave Interactive  PgUp/PgDn Scroll  Ctrl+C Signal"
+        };
+        return Line::from(Span::styled(text, theme.muted_style()));
+    }
+    if exec.running && exec.confirm_cancel {
+        return Line::from(Span::styled(
             "Cancel running transaction? [y/c] Confirm  [any other key/Esc] Keep running",
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
-        )
-    } else if exec.running {
-        (
+        ));
+    }
+    if exec.running {
+        return Line::from(Span::styled(
             "t Toggle Terminal  i Interactive Mode  PgUp/PgDn Scroll  c Cancel",
             theme.muted_style(),
-        )
-    } else {
-        let can_retry =
-            exec.completion.as_ref().is_some_and(|c| !c.success) && exec.origin_plan.is_some();
-        let text = match (can_retry, exec.full_log_view) {
-            (true, true) => {
-                "r Retry Interactively  l Summary  t Toggle Terminal  PgUp/PgDn Scroll  Enter/Esc Close"
-            }
-            (true, false) => {
-                "r Retry Interactively  l Full Log  t Toggle Terminal  PgUp/PgDn Scroll  Enter/Esc Close"
-            }
-            (false, true) => "l Summary  t Toggle Terminal  PgUp/PgDn Scroll  Enter/Esc Close",
-            (false, false) => "l Full Log  t Toggle Terminal  PgUp/PgDn Scroll  Enter/Esc Close",
-        };
-        (text, theme.muted_style())
+        ));
+    }
+
+    let can_retry =
+        exec.completion.as_ref().is_some_and(|c| !c.success) && exec.origin_plan.is_some();
+    let close_color = exec
+        .completion
+        .as_ref()
+        .map_or(theme.text, |d| completion_status_color(d, theme));
+    let mut spans = Vec::new();
+    let push_hint = |spans: &mut Vec<Span<'static>>, key: &'static str, label: &'static str| {
+        if !spans.is_empty() {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(key, theme.keycap_style(false)));
+        spans.push(Span::styled(format!(" {label}"), theme.muted_style()));
     };
-    Paragraph::new(Line::from(Span::styled(footer_text, footer_style))).render(sections[2], buf);
+
+    if can_retry {
+        push_hint(&mut spans, "r", "Retry Interactively");
+    }
+    if exec.full_log_view {
+        push_hint(&mut spans, "l", "Summary");
+        push_hint(&mut spans, "PgUp/PgDn", "Scroll");
+    } else if exec.term_expanded {
+        push_hint(&mut spans, "l", "Full Log");
+        push_hint(&mut spans, "t", "Summary");
+        push_hint(&mut spans, "PgUp/PgDn", "Scroll");
+    } else {
+        push_hint(&mut spans, "l", "Full Log");
+        push_hint(&mut spans, "t", "Output");
+    }
+
+    if !spans.is_empty() {
+        spans.push(Span::raw("  "));
+    }
+    spans.push(Span::styled(
+        "Enter/Esc Close",
+        Style::default()
+            .fg(close_color)
+            .add_modifier(Modifier::BOLD),
+    ));
+    Line::from(spans)
 }
 
 fn lock_failure_hint(exec: &ExecModalState, tail_lines: &[String]) -> Option<&'static str> {
@@ -991,5 +1120,96 @@ mod tests {
         let unknown_hint =
             lock_failure_hint(&unknown, &["error: unable to lock database".into()]).unwrap();
         assert!(!unknown_hint.contains("db.lck") && !unknown_hint.contains("pacman"));
+    }
+
+    #[test]
+    fn completion_hides_cursor_omits_unknown_total_and_shows_last_tail_lines() {
+        use rig_core::TermCell;
+
+        let theme = resolve_theme(&rig_core::ThemeId::TokyoNight, ColorDepth::Truecolor);
+        let icons = detect_icon_mode(
+            IconMode::Unicode,
+            Some("xterm-256color"),
+            Some("C.UTF-8"),
+            None,
+        );
+
+        // TermPaneWidget hides the reversed cursor block when show_cursor(false).
+        let mut snap = rig_core::TermSnapshot::empty(10, 2);
+        snap.cursor.visible = true;
+        snap.cursor.row = 0;
+        snap.cursor.col = 3;
+        snap.cells[3] = TermCell {
+            ch: 'X',
+            width: 1,
+            ..Default::default()
+        };
+        let mut buf_on = Buffer::empty(Rect::new(0, 0, 10, 2));
+        TermPaneWidget::new(&snap, &theme)
+            .show_cursor(true)
+            .render(Rect::new(0, 0, 10, 2), &mut buf_on);
+        assert!(buf_on[(3, 0)].modifier.contains(Modifier::REVERSED));
+
+        let mut buf_off = Buffer::empty(Rect::new(0, 0, 10, 2));
+        TermPaneWidget::new(&snap, &theme)
+            .show_cursor(false)
+            .render(Rect::new(0, 0, 10, 2), &mut buf_off);
+        assert!(!buf_off[(3, 0)].modifier.contains(Modifier::REVERSED));
+
+        // Completion header omits "unknown" total when total_pkgs is None and renders banner.
+        let mut exec = ExecModalState::new("apt-get -y upgrade".into(), false);
+        exec.running = false;
+        exec.term_expanded = false;
+        exec.progress.finished_pkgs = 136;
+        exec.progress.total_pkgs = None;
+        exec.completion = Some(ExecCompletion {
+            exit_code: Some(0),
+            interrupted: false,
+            success: true,
+            tail_lines: (1..=40).map(|i| format!("line-{i:02}")).collect(),
+            applied: Vec::new(),
+            download_size: None,
+            net_size_delta: None,
+        });
+        let lines = build_progress_header_lines(&exec, &theme, &icons, false, 90);
+        let joined: String = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("SUCCEEDED"), "got:\n{joined}");
+        assert!(joined.contains("Packages processed: 136"), "got:\n{joined}");
+        assert!(!joined.contains("unknown"), "got:\n{joined}");
+
+        // Summary modal displays the most recent tail lines (line-40), not only line-01..10.
+        let mut modal_buf = Buffer::empty(Rect::new(0, 0, 120, 30));
+        render_exec_modal(
+            &exec,
+            &theme,
+            &icons,
+            false,
+            Rect::new(0, 0, 120, 30),
+            &mut modal_buf,
+        );
+        let rendered = (0..30)
+            .map(|y| {
+                (0..120)
+                    .map(|x| modal_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("line-40"),
+            "expected trailing line:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("line-01"),
+            "should show tail, not head:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("last "),
+            "expected tail count label:\n{rendered}"
+        );
     }
 }

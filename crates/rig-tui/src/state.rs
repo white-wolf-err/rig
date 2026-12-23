@@ -3,10 +3,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use rig_core::config::{AurHelperMode, ExecMode, MissingSourceKind};
+use rig_core::config::{AurHelperMode, ExecMode, IconMode, MissingSourceKind};
 use rig_core::{
-    AppliedChange, ByteSize, Catalog, Config, Package, PkgDetail, PkgKey, ProgressState, QueryAst,
-    RepoSummary, SearchConfig, Tab, TermSnapshot, TxPlan, TxRequest,
+    AppliedChange, ByteSize, Catalog, Config, HostRepoCaps, Package, PkgDetail, PkgKey,
+    PlannedRepoCommand, ProgressState, QueryAst, RepoSummary, SearchConfig, Tab, TermSnapshot,
+    TxPlan, TxRequest,
 };
 use tui_input::Input;
 use zeroize::{Zeroize, Zeroizing};
@@ -479,6 +480,107 @@ pub struct AurHelperPickerState {
     pub selected: usize,
 }
 
+/// Real persisted settings exposed in the `,` Settings modal (zero fake options).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingId {
+    Theme,
+    Icons,
+    ReducedMotion,
+    ShowTerminalPane,
+    DefaultExecMode,
+    AurHelper,
+    PkgbuildReview,
+    TerminalProgress,
+    TerminalOsc52,
+    ScrollbackRows,
+    SearchSmartCase,
+    SearchNormalizeLatin,
+}
+
+impl SettingId {
+    pub const SCROLLBACK_PRESETS: [usize; 6] = [1_000, 2_000, 5_000, 10_000, 20_000, 50_000];
+
+    #[must_use]
+    pub fn visible_for(is_arch: bool) -> Vec<Self> {
+        let mut items = vec![
+            Self::Theme,
+            Self::Icons,
+            Self::ReducedMotion,
+            Self::ShowTerminalPane,
+            Self::DefaultExecMode,
+        ];
+        if is_arch {
+            items.push(Self::AurHelper);
+            items.push(Self::PkgbuildReview);
+        }
+        items.extend([
+            Self::TerminalProgress,
+            Self::TerminalOsc52,
+            Self::ScrollbackRows,
+            Self::SearchSmartCase,
+            Self::SearchNormalizeLatin,
+        ]);
+        items
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Theme => "Theme",
+            Self::Icons => "Icons",
+            Self::ReducedMotion => "Reduced motion",
+            Self::ShowTerminalPane => "Show terminal pane",
+            Self::DefaultExecMode => "Default exec mode",
+            Self::AurHelper => "AUR helper",
+            Self::PkgbuildReview => "PKGBUILD review",
+            Self::TerminalProgress => "Terminal progress",
+            Self::TerminalOsc52 => "Clipboard copy (OSC 52)",
+            Self::ScrollbackRows => "PTY scrollback rows",
+            Self::SearchSmartCase => "Search smart case",
+            Self::SearchNormalizeLatin => "Search normalize latin",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Theme => "Color palette (cycles built-in themes; saved to config.toml)",
+            Self::Icons => "Icon set: auto, unicode, ascii, or nerd (opt-in)",
+            Self::ReducedMotion => "Disable spinner and animation motion",
+            Self::ShowTerminalPane => "Expand live PTY terminal by default while running",
+            Self::DefaultExecMode => "Start transactions non-interactive or interactive",
+            Self::AurHelper => "Preferred AUR helper (Arch): auto, paru, yay, or none",
+            Self::PkgbuildReview => "Gate AUR installs on PKGBUILD review/diff before executing",
+            Self::TerminalProgress => "Emit OSC 9;4 progress bar in supporting terminals",
+            Self::TerminalOsc52 => "Copy package/command with y/Y via OSC 52",
+            Self::ScrollbackRows => "Bounded finalized rows retained per transaction",
+            Self::SearchSmartCase => "Case-insensitive search unless query has uppercase",
+            Self::SearchNormalizeLatin => "Fold Latin accents during fuzzy matching",
+        }
+    }
+}
+
+/// Interactive Settings modal state (`,`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsModalState {
+    pub selected: usize,
+}
+
+/// Interactive Add Custom Repository modal state (`a`).
+#[derive(Debug, Clone)]
+pub struct AddRepoModalState {
+    pub input: Input,
+    pub preview: Result<PlannedRepoCommand, String>,
+}
+
+impl PartialEq for AddRepoModalState {
+    fn eq(&self, other: &Self) -> bool {
+        self.input.value() == other.input.value() && self.preview == other.preview
+    }
+}
+
+impl Eq for AddRepoModalState {}
+
 /// Interactive AUR `PKGBUILD` review and unified-diff modal (`v`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkgbuildModalState {
@@ -505,6 +607,8 @@ pub enum ModalState {
     Exec(Box<ExecModalState>),
     MissingSource(MissingSourceModalState),
     AurHelperPicker(AurHelperPickerState),
+    Settings(SettingsModalState),
+    AddRepo(AddRepoModalState),
     Pkgbuild(Box<PkgbuildModalState>),
 }
 
@@ -624,6 +728,24 @@ pub enum FlatpakCatalogState {
     },
 }
 
+/// Lazy loading state for the Snap Store featured listing (`snap find`).
+/// Stays `Idle` until the user navigates into the `Snap` chip on the Install tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SnapCatalogState {
+    #[default]
+    Idle,
+    Loading {
+        phase: String,
+    },
+    Ready {
+        count: usize,
+    },
+    Failed {
+        reason: String,
+        has_installed_snap: bool,
+    },
+}
+
 pub const MAX_DETAIL_CACHE_ENTRIES: usize = 512;
 
 /// Single source of truth for the TEA UI state.
@@ -639,6 +761,8 @@ pub struct AppState {
     pub has_flatpak: bool,
     pub flatpak_catalog_state: FlatpakCatalogState,
     pub has_snap: bool,
+    pub snap_catalog_state: SnapCatalogState,
+    pub repo_caps: HostRepoCaps,
     pub source_status: SourceStatus,
     pub catalog: Arc<Catalog>,
     pub catalog_id: u64,
@@ -671,10 +795,12 @@ pub struct AppState {
     pub terminal_osc52: bool,
     pub pkgbuild_review: bool,
     pub default_exec_mode: ExecMode,
+    pub scrollback_rows: usize,
     pub remove_flags: Vec<String>,
     pub theme: ResolvedTheme,
     pub theme_index: usize,
     pub color_depth: ColorDepth,
+    pub icon_mode: IconMode,
     pub icons: IconSet,
     pub reduced_motion: bool,
     pub spinner_frame: usize,
@@ -709,6 +835,8 @@ impl AppState {
             has_flatpak: false,
             flatpak_catalog_state: FlatpakCatalogState::Idle,
             has_snap: false,
+            snap_catalog_state: SnapCatalogState::Idle,
+            repo_caps: HostRepoCaps::default(),
             source_status: SourceStatus::default(),
             catalog: Arc::new(Catalog::default()),
             catalog_id: 0,
@@ -741,10 +869,12 @@ impl AppState {
             terminal_osc52: true,
             pkgbuild_review: false,
             default_exec_mode: ExecMode::NonInteractive,
+            scrollback_rows: 5_000,
             remove_flags: Vec::new(),
             theme,
             theme_index,
             color_depth,
+            icon_mode: icons.kind,
             icons,
             reduced_motion,
             spinner_frame: 0,
@@ -766,6 +896,8 @@ impl AppState {
         self.terminal_osc52 = cfg.general.terminal_osc52;
         self.pkgbuild_review = cfg.general.pkgbuild_review;
         self.default_exec_mode = cfg.general.default_exec_mode;
+        self.scrollback_rows = cfg.general.scrollback_rows;
+        self.icon_mode = cfg.general.icons;
         self.remove_flags = cfg.general.remove_flags.clone();
         self.search_config = cfg.search.clone();
         self.source_status.aur_mode = cfg.general.aur_helper;

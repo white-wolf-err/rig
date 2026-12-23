@@ -632,6 +632,140 @@ pub(super) fn spawn_flatpak_catalog_load(services: &mut LoopServices, force_refr
     });
 }
 
+pub(super) fn merge_snap_catalog(base: &Catalog, snap_packages: &[Package]) -> Catalog {
+    let mut installed_snap: std::collections::HashMap<PkgKey, &Package> =
+        std::collections::HashMap::new();
+    let mut packages = Vec::with_capacity(base.packages.len() + snap_packages.len());
+    for pkg in &base.packages {
+        if pkg.key.backend == BackendId::Snap {
+            installed_snap.insert(pkg.key.clone(), pkg);
+        } else {
+            packages.push(pkg.clone());
+        }
+    }
+
+    let mut seen_snap: std::collections::HashSet<PkgKey> =
+        std::collections::HashSet::with_capacity(snap_packages.len());
+    for snap_pkg in snap_packages {
+        seen_snap.insert(snap_pkg.key.clone());
+        if let Some(inst) = installed_snap.get(&snap_pkg.key) {
+            let mut merged = (*inst).clone();
+            if merged.desc.is_empty() && !snap_pkg.desc.is_empty() {
+                merged.desc = snap_pkg.desc.clone();
+            }
+            packages.push(merged);
+        } else {
+            packages.push(snap_pkg.clone());
+        }
+    }
+
+    // Preserve locally installed snaps absent from the featured list.
+    for (key, inst) in installed_snap {
+        if !seen_snap.contains(&key) {
+            packages.push((*inst).clone());
+        }
+    }
+
+    let mut catalog = Catalog {
+        distro_id: base.distro_id.clone(),
+        packages,
+        repo_counts: Vec::new(),
+    };
+    catalog.recompute_repo_counts();
+    catalog
+}
+
+pub(super) fn handle_snap_load_event(
+    state: &mut AppState,
+    ev: SnapLoadEvent,
+    services: &mut LoopServices,
+) {
+    let current_gen = services.latest_snap_gen.load(Ordering::Acquire);
+    match ev {
+        SnapLoadEvent::Loaded {
+            generation,
+            packages,
+        } => {
+            if generation != current_gen {
+                return;
+            }
+            services.snap_catalog_loading = false;
+            services.snap_full_packages = Some(Arc::clone(&packages));
+            let base = services
+                .base_catalog
+                .as_deref()
+                .unwrap_or(state.catalog.as_ref());
+            let merged = Arc::new(merge_snap_catalog(base, &packages));
+            services.base_catalog = Some(Arc::clone(&merged));
+            let count = packages.len();
+            process_msg(state, Msg::CatalogLoaded(Box::new(merged)), services);
+            services.sync_search_catalog(state.catalog_id, &state.catalog);
+            process_msg(state, Msg::SnapCatalogLoaded { count }, services);
+        }
+        SnapLoadEvent::Failed { generation, reason } => {
+            if generation != current_gen {
+                return;
+            }
+            services.snap_catalog_loading = false;
+            process_msg(state, Msg::SnapCatalogFailed { reason }, services);
+        }
+    }
+}
+
+pub(super) fn spawn_snap_catalog_load(services: &mut LoopServices, force_refresh: bool) {
+    if !force_refresh && services.snap_catalog_loading {
+        return;
+    }
+    if !force_refresh && let Some(cached) = services.snap_full_packages.clone() {
+        let gen_id = services.latest_snap_gen.load(Ordering::Acquire);
+        let _ = services.snap_done_tx.send(SnapLoadEvent::Loaded {
+            generation: gen_id,
+            packages: cached,
+        });
+        return;
+    }
+    let Some(snap) = services.backends.snap.clone() else {
+        let _ = services.snap_done_tx.send(SnapLoadEvent::Failed {
+            generation: services.latest_snap_gen.load(Ordering::Acquire),
+            reason: "Snap is not installed on this system".to_owned(),
+        });
+        return;
+    };
+    if let Some(prev) = services.snap_catalog_cancel.take() {
+        prev.cancel();
+    }
+    let cancel = CancellationToken::new();
+    services.snap_catalog_cancel = Some(cancel.clone());
+    services.snap_catalog_loading = true;
+    let gen_id = services
+        .latest_snap_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let latest_gen = Arc::clone(&services.latest_snap_gen);
+    let done_tx = services.snap_done_tx.clone();
+
+    tokio::spawn(async move {
+        let res = snap.browse_featured_snaps(&cancel).await;
+        if cancel.is_cancelled() || latest_gen.load(Ordering::Acquire) != gen_id {
+            return;
+        }
+        match res {
+            Ok(packages) => {
+                let _ = done_tx.send(SnapLoadEvent::Loaded {
+                    generation: gen_id,
+                    packages: Arc::new(packages),
+                });
+            }
+            Err(err) => {
+                let _ = done_tx.send(SnapLoadEvent::Failed {
+                    generation: gen_id,
+                    reason: err.to_string(),
+                });
+            }
+        }
+    });
+}
+
 pub(super) fn spawn_remote_search(services: &mut LoopServices, query: String) {
     if let Some(prev) = services.remote_search_cancel.take() {
         prev.cancel();

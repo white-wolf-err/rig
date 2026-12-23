@@ -88,6 +88,203 @@ pub(super) fn handle_missing_source_modal_key(
     }
 }
 
+pub(super) fn handle_add_repo_modal_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(ModalState::AddRepo(mut repo)) = state.modal.clone() else {
+        return;
+    };
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) => {
+            state.modal = None;
+            state.dirty = true;
+            return;
+        }
+        (KeyCode::Char('c'), m) if m.ctrl => {
+            state.modal = None;
+            state.dirty = true;
+            return;
+        }
+        (KeyCode::Enter, KeyModifiers::NONE) => {
+            if let Ok(planned) = repo.preview.clone() {
+                state.modal = None;
+                state.dirty = true;
+                effects.push(Effect::AddCustomRepo(planned));
+            } else {
+                state.dirty = true;
+            }
+            return;
+        }
+        _ => {}
+    }
+    if let Some(req) = map_text_input_request(&key)
+        && repo.input.handle(req).is_some()
+    {
+        repo.preview = plan_add_repo(repo.input.value(), &state.repo_caps);
+        state.dirty = true;
+    }
+    state.modal = Some(ModalState::AddRepo(repo));
+}
+
+pub(super) fn handle_settings_modal_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(ModalState::Settings(mut settings)) = state.modal.clone() else {
+        return;
+    };
+    let items = SettingId::visible_for(state.source_status.is_arch);
+    if items.is_empty() {
+        state.modal = None;
+        state.dirty = true;
+        return;
+    }
+    let len = items.len();
+    settings.selected = settings.selected.min(len - 1);
+
+    let step = match (key.code, key.modifiers) {
+        (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => {
+            settings.selected = (settings.selected + 1) % len;
+            state.modal = Some(ModalState::Settings(settings));
+            state.dirty = true;
+            return;
+        }
+        (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) => {
+            settings.selected = (settings.selected + len - 1) % len;
+            state.modal = Some(ModalState::Settings(settings));
+            state.dirty = true;
+            return;
+        }
+        (KeyCode::Enter | KeyCode::Char(' ' | 'l') | KeyCode::Right, KeyModifiers::NONE) => 1isize,
+        (KeyCode::Char('h') | KeyCode::Left, KeyModifiers::NONE) => -1isize,
+        (KeyCode::Char('R'), _) => {
+            state.dirty = true;
+            effects.push(Effect::ReloadConfig);
+            return;
+        }
+        (KeyCode::Esc | KeyCode::Char(',' | 'q'), _) => {
+            state.modal = None;
+            state.dirty = true;
+            return;
+        }
+        (KeyCode::Char('c'), m) if m.ctrl => {
+            state.modal = None;
+            state.dirty = true;
+            return;
+        }
+        _ => return,
+    };
+
+    let item = items[settings.selected];
+    match item {
+        SettingId::Theme => {
+            let total = crate::theme::BUILTIN_THEMES.len();
+            state.theme_index = (state.theme_index + if step > 0 { 1 } else { total - 1 }) % total;
+            let next_id = ThemeId::parse(crate::theme::BUILTIN_THEMES[state.theme_index]);
+            state.theme = crate::theme::resolve_theme(&next_id, state.color_depth);
+            state.status_notice = Some(format!("Theme: {}", state.theme.display_name));
+            effects.push(Effect::SaveTheme(next_id));
+        }
+        SettingId::Icons => {
+            const MODES: [rig_core::IconMode; 4] = [
+                rig_core::IconMode::Auto,
+                rig_core::IconMode::Unicode,
+                rig_core::IconMode::Ascii,
+                rig_core::IconMode::Nerd,
+            ];
+            let cur = MODES
+                .iter()
+                .position(|&m| m == state.icon_mode)
+                .unwrap_or(0);
+            let next = MODES
+                [(cur + MODES.len() + if step > 0 { 1 } else { MODES.len() - 1 }) % MODES.len()];
+            state.icon_mode = next;
+            effects.push(Effect::SaveSetting(SettingChange::Icons(next)));
+        }
+        SettingId::ReducedMotion => {
+            state.reduced_motion = !state.reduced_motion;
+            effects.push(Effect::SaveSetting(SettingChange::ReducedMotion(
+                state.reduced_motion,
+            )));
+        }
+        SettingId::ShowTerminalPane => {
+            state.show_terminal_pane = !state.show_terminal_pane;
+            effects.push(Effect::SaveSetting(SettingChange::ShowTerminalPane(
+                state.show_terminal_pane,
+            )));
+        }
+        SettingId::DefaultExecMode => {
+            state.default_exec_mode = match state.default_exec_mode {
+                ExecMode::NonInteractive => ExecMode::Interactive,
+                ExecMode::Interactive => ExecMode::NonInteractive,
+            };
+            effects.push(Effect::SaveSetting(SettingChange::DefaultExecMode(
+                state.default_exec_mode,
+            )));
+        }
+        SettingId::AurHelper => {
+            let cur = AurHelperMode::ALL
+                .iter()
+                .position(|&m| m == state.source_status.aur_mode)
+                .unwrap_or(0);
+            let next = AurHelperMode::ALL[(cur
+                + if step > 0 {
+                    1
+                } else {
+                    AurHelperMode::ALL.len() - 1
+                })
+                % AurHelperMode::ALL.len()];
+            state.source_status.aur_mode = next;
+            effects.push(Effect::SetAurHelper(next));
+        }
+        SettingId::PkgbuildReview => {
+            state.pkgbuild_review = !state.pkgbuild_review;
+            effects.push(Effect::SaveSetting(SettingChange::PkgbuildReview(
+                state.pkgbuild_review,
+            )));
+        }
+        SettingId::TerminalProgress => {
+            state.terminal_progress = !state.terminal_progress;
+            effects.push(Effect::SaveSetting(SettingChange::TerminalProgress(
+                state.terminal_progress,
+            )));
+        }
+        SettingId::TerminalOsc52 => {
+            state.terminal_osc52 = !state.terminal_osc52;
+            effects.push(Effect::SaveSetting(SettingChange::TerminalOsc52(
+                state.terminal_osc52,
+            )));
+        }
+        SettingId::ScrollbackRows => {
+            let presets = SettingId::SCROLLBACK_PRESETS;
+            let cur = presets
+                .iter()
+                .position(|&v| v == state.scrollback_rows)
+                .unwrap_or(2);
+            let next =
+                presets[(cur + if step > 0 { 1 } else { presets.len() - 1 }) % presets.len()];
+            state.scrollback_rows = next;
+            effects.push(Effect::SaveSetting(SettingChange::ScrollbackRows(next)));
+        }
+        SettingId::SearchSmartCase => {
+            state.search_config.smart_case = !state.search_config.smart_case;
+            effects.push(Effect::SaveSetting(SettingChange::SearchSmartCase(
+                state.search_config.smart_case,
+            )));
+        }
+        SettingId::SearchNormalizeLatin => {
+            state.search_config.normalize_latin = !state.search_config.normalize_latin;
+            effects.push(Effect::SaveSetting(SettingChange::SearchNormalizeLatin(
+                state.search_config.normalize_latin,
+            )));
+        }
+    }
+    state.dirty = true;
+}
+
 pub(super) fn handle_aur_helper_picker_key(
     state: &mut AppState,
     key: KeyEvent,

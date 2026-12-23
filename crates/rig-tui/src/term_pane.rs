@@ -11,12 +11,23 @@ use crate::theme::{ColorDepth, ResolvedTheme, rgb_to_xterm256};
 pub struct TermPaneWidget<'a> {
     pub snapshot: &'a TermSnapshot,
     pub theme: &'a ResolvedTheme,
+    pub show_cursor: bool,
 }
 
 impl<'a> TermPaneWidget<'a> {
     #[must_use]
     pub const fn new(snapshot: &'a TermSnapshot, theme: &'a ResolvedTheme) -> Self {
-        Self { snapshot, theme }
+        Self {
+            snapshot,
+            theme,
+            show_cursor: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn show_cursor(mut self, show: bool) -> Self {
+        self.show_cursor = show;
+        self
     }
 
     fn map_color(&self, color: TermColor, default_color: Color) -> Color {
@@ -97,7 +108,8 @@ impl Widget for TermPaneWidget<'_> {
                 if cell.attrs.contains(TermCellAttrs::INVERSE) {
                     mods |= Modifier::REVERSED;
                 }
-                if self.snapshot.cursor.visible
+                if self.show_cursor
+                    && self.snapshot.cursor.visible
                     && self.snapshot.cursor.row == r
                     && usize::from(self.snapshot.cursor.col) == c_idx
                 {

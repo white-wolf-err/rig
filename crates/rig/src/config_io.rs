@@ -273,6 +273,21 @@ pub fn save_ignore_missing_source(
 
 /// Atomically upserts one key inside `[general]` while preserving comments, CRLF, and root keys.
 pub fn save_general_setting(path: &Path, key: &str, value_toml: &str) -> Result<(), String> {
+    save_section_setting(path, "general", key, value_toml)
+}
+
+/// Atomically upserts one key inside `[search]` while preserving comments, CRLF, and root keys.
+pub fn save_search_setting(path: &Path, key: &str, value_toml: &str) -> Result<(), String> {
+    save_section_setting(path, "search", key, value_toml)
+}
+
+/// Atomically upserts one key inside `[section]` while preserving comments, CRLF, and root keys.
+pub fn save_section_setting(
+    path: &Path,
+    section: &str,
+    key: &str,
+    value_toml: &str,
+) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -288,7 +303,7 @@ pub fn save_general_setting(path: &Path, key: &str, value_toml: &str) -> Result<
         }
     };
 
-    let updated = upsert_general_key(&existing, key, value_toml);
+    let updated = upsert_section_key(&existing, section, key, value_toml);
     // Validate the generated TOML parses cleanly before replacing the user's file.
     toml::from_str::<Config>(&updated)
         .map_err(|err| format!("refusing to write invalid config TOML: {err}"))?;
@@ -340,10 +355,11 @@ fn trailing_toml_comment(line: &str) -> &str {
     &line[code.len()..]
 }
 
-fn upsert_general_key(raw: &str, key: &str, value_toml: &str) -> String {
+fn upsert_section_key(raw: &str, section: &str, key: &str, value_toml: &str) -> String {
+    let section_header = format!("[{section}]");
     let new_line = format!("{key} = {value_toml}");
     if raw.trim().is_empty() {
-        return format!("[general]\n{new_line}\n");
+        return format!("{section_header}\n{new_line}\n");
     }
 
     let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
@@ -358,7 +374,7 @@ fn upsert_general_key(raw: &str, key: &str, value_toml: &str) -> String {
                 section_end = idx;
                 break;
             }
-            if code == "[general]" {
+            if code == section_header {
                 section_start = Some(idx);
             }
         }
@@ -392,11 +408,11 @@ fn upsert_general_key(raw: &str, key: &str, value_toml: &str) -> String {
             lines.insert(start + 1, new_line);
         }
     } else {
-        // Append at EOF so existing root-level keys are never re-parented into `[general]`.
+        // Append at EOF so existing root-level keys are never re-parented into the section.
         if lines.last().is_some_and(|l| !l.trim().is_empty()) {
             lines.push(String::new());
         }
-        lines.push("[general]".to_owned());
+        lines.push(section_header);
         lines.push(new_line);
     }
 
@@ -408,7 +424,7 @@ fn upsert_general_key(raw: &str, key: &str, value_toml: &str) -> String {
 #[cfg(test)]
 fn upsert_general_theme(raw: &str, theme_id: &str) -> String {
     let escaped = theme_id.replace('\\', "\\\\").replace('"', "\\\"");
-    upsert_general_key(raw, "theme", &format!("\"{escaped}\""))
+    upsert_section_key(raw, "general", "theme", &format!("\"{escaped}\""))
 }
 
 #[cfg(test)]
@@ -495,5 +511,18 @@ mod tests {
         assert_eq!(themes[0].id, "my-ocean");
         assert_eq!(themes[0].accent.as_deref(), Some("#00d4ff"));
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn save_search_setting_updates_search_section_without_clobbering_general() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        save_general_setting(&path, "reduced_motion", "true").unwrap();
+        save_search_setting(&path, "smart_case", "false").unwrap();
+        save_search_setting(&path, "normalize_latin", "false").unwrap();
+        let loaded = load_config(Some(&path));
+        assert!(loaded.config.general.reduced_motion);
+        assert!(!loaded.config.search.smart_case);
+        assert!(!loaded.config.search.normalize_latin);
     }
 }

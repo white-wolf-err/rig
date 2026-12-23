@@ -10,15 +10,16 @@ use ratatui_widgets::block::{Block, Padding};
 use ratatui_widgets::borders::{BorderType, Borders};
 use ratatui_widgets::clear::Clear;
 use ratatui_widgets::paragraph::{Paragraph, Wrap};
+use rig_core::config::ExecMode;
 use rig_core::{BackendId, FilterTerm, IconMode, Package, PkgKey, Tab, format_bytes_iec};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::keymap::Action;
 use crate::progress_view::{format_signed_bytes_iec, format_subcell_bar, render_exec_modal};
 use crate::state::{
-    AppState, AurCatalogState, AurHelperPickerState, ChipFilter, ConfirmModalState,
-    FlatpakCatalogState, FocusPane, MissingSourceModalState, ModalState, PasswordModalState,
-    PkgbuildModalState,
+    AddRepoModalState, AppState, AurCatalogState, AurHelperPickerState, ChipFilter,
+    ConfirmModalState, FlatpakCatalogState, FocusPane, MissingSourceModalState, ModalState,
+    PasswordModalState, PkgbuildModalState, SettingId, SettingsModalState, SnapCatalogState,
 };
 
 mod chrome;
@@ -40,8 +41,9 @@ use list::{
 #[cfg(test)]
 use list::{highlight_spans, test_column_widths};
 use modals::{
-    render_aur_helper_picker_modal, render_confirm_modal, render_help_modal,
+    render_add_repo_modal, render_aur_helper_picker_modal, render_confirm_modal, render_help_modal,
     render_missing_source_modal, render_password_modal, render_pkgbuild_modal,
+    render_settings_modal,
 };
 
 pub use detail::detail_max_scroll;
@@ -401,6 +403,12 @@ pub fn view(state: &AppState, frame: &mut Frame<'_>) {
             }
             ModalState::AurHelperPicker(picker) => {
                 render_aur_helper_picker_modal(state, picker, area, frame.buffer_mut());
+            }
+            ModalState::Settings(settings) => {
+                render_settings_modal(state, settings, area, frame.buffer_mut());
+            }
+            ModalState::AddRepo(repo) => {
+                render_add_repo_modal(state, repo, area, frame.buffer_mut());
             }
             ModalState::Pkgbuild(pb) => {
                 render_pkgbuild_modal(state, pb, area, frame.buffer_mut());

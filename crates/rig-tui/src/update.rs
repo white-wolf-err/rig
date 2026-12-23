@@ -3,11 +3,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rig_core::config::{AurHelperMode, ExecMode, MissingSourceKind};
+use rig_core::config::{AurHelperMode, ExecMode, IconMode, MissingSourceKind};
 use rig_core::{
-    AppliedChange, BackendId, Catalog, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind, PhaseStatus, PkgDetail, PkgKey, QueryAst, Tab, TermSnapshot, ThemeId, TxOp,
-    TxPlan, TxRequest, parse_query,
+    AppliedChange, BackendId, Catalog, HostRepoCaps, KeyCode, KeyEvent, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventKind, PhaseStatus, PkgDetail, PkgKey, PlannedRepoCommand, QueryAst, Tab,
+    TermSnapshot, ThemeId, TxOp, TxPlan, TxRequest, parse_query, plan_add_repo,
 };
 use tui_input::InputRequest;
 use zeroize::Zeroizing;
@@ -16,10 +16,12 @@ use crate::keymap::Action;
 use crate::progress_view::{exec_header_height, exec_term_inner_size_for};
 use crate::search::filter_indices_with_chip;
 use crate::state::{
-    AppState, AurCatalogState, AurHelperPickerState, ChipFilter, ConfirmModalState, ExecCompletion,
-    ExecModalState, FlatpakCatalogState, FocusPane, MissingSourceModalState, ModalState,
-    PasswordBuffer, PasswordModalState, PkgbuildModalState, RemoveFilter, SourceStatus,
+    AddRepoModalState, AppState, AurCatalogState, AurHelperPickerState, ChipFilter,
+    ConfirmModalState, ExecCompletion, ExecModalState, FlatpakCatalogState, FocusPane,
+    MissingSourceModalState, ModalState, PasswordBuffer, PasswordModalState, PkgbuildModalState,
+    RemoveFilter, SettingId, SettingsModalState, SnapCatalogState, SourceStatus,
 };
+use crate::theme::IconSet;
 use crate::view::{
     HitTarget, LayoutBreakpoint, confirm_max_scroll, detail_max_scroll, hit_test,
     pkgbuild_max_scroll, point_in_detail_pane,
@@ -34,9 +36,10 @@ use actions::{apply_action, handle_search_input, map_text_input_request, move_se
 #[cfg(test)]
 use modals::encode_key_for_pty;
 use modals::{
-    handle_aur_helper_picker_key, handle_confirm_modal_key, handle_detail_overlay_key,
-    handle_exec_modal_key, handle_missing_source_modal_key, handle_password_modal_key,
-    handle_pkgbuild_modal_key, scroll_detail_by,
+    handle_add_repo_modal_key, handle_aur_helper_picker_key, handle_confirm_modal_key,
+    handle_detail_overlay_key, handle_exec_modal_key, handle_missing_source_modal_key,
+    handle_password_modal_key, handle_pkgbuild_modal_key, handle_settings_modal_key,
+    scroll_detail_by,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +104,16 @@ pub enum Msg {
     FlatpakCatalogFailed {
         reason: String,
     },
+    SnapCatalogProgress {
+        phase: String,
+    },
+    SnapCatalogLoaded {
+        count: usize,
+    },
+    SnapCatalogFailed {
+        reason: String,
+    },
+    IconsResolved(IconSet),
     PkgbuildLoaded {
         name: String,
         content: String,
@@ -111,6 +124,7 @@ pub enum Msg {
         reason: String,
     },
     SourceStatusUpdated(SourceStatus),
+    RepoCapsUpdated(HostRepoCaps),
     OpenMissingSourcePrompt {
         kind: MissingSourceKind,
         aur_in_repo: bool,
@@ -136,10 +150,26 @@ pub enum Msg {
     Quit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingChange {
+    Icons(IconMode),
+    ReducedMotion(bool),
+    ShowTerminalPane(bool),
+    DefaultExecMode(ExecMode),
+    PkgbuildReview(bool),
+    TerminalProgress(bool),
+    TerminalOsc52(bool),
+    ScrollbackRows(usize),
+    SearchSmartCase(bool),
+    SearchNormalizeLatin(bool),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum Effect {
     SaveTheme(ThemeId),
     SetAurHelper(AurHelperMode),
+    SaveSetting(SettingChange),
+    AddCustomRepo(PlannedRepoCommand),
     InstallMissingSource {
         kind: MissingSourceKind,
         aur_mode: AurHelperMode,
@@ -161,6 +191,9 @@ pub enum Effect {
         force_refresh: bool,
     },
     LoadFlatpakCatalog {
+        force_refresh: bool,
+    },
+    LoadSnapCatalog {
         force_refresh: bool,
     },
     FetchPkgbuild {
@@ -197,6 +230,8 @@ impl fmt::Debug for Effect {
         match self {
             Self::SaveTheme(id) => f.debug_tuple("SaveTheme").field(id).finish(),
             Self::SetAurHelper(mode) => f.debug_tuple("SetAurHelper").field(mode).finish(),
+            Self::SaveSetting(change) => f.debug_tuple("SaveSetting").field(change).finish(),
+            Self::AddCustomRepo(cmd) => f.debug_tuple("AddCustomRepo").field(cmd).finish(),
             Self::InstallMissingSource { kind, aur_mode } => f
                 .debug_struct("InstallMissingSource")
                 .field("kind", kind)
@@ -229,6 +264,10 @@ impl fmt::Debug for Effect {
                 .finish(),
             Self::LoadFlatpakCatalog { force_refresh } => f
                 .debug_struct("LoadFlatpakCatalog")
+                .field("force_refresh", force_refresh)
+                .finish(),
+            Self::LoadSnapCatalog { force_refresh } => f
+                .debug_struct("LoadSnapCatalog")
                 .field("force_refresh", force_refresh)
                 .finish(),
             Self::FetchPkgbuild {
@@ -429,6 +468,10 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.recompute_chips();
             state.dirty = true;
         }
+        Msg::RepoCapsUpdated(caps) => {
+            state.repo_caps = caps;
+            state.dirty = true;
+        }
         Msg::OpenMissingSourcePrompt {
             kind,
             aur_in_repo,
@@ -604,6 +647,38 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.status_notice = Some(format!("Flatpak: {reason}"));
             state.dirty = true;
         }
+        Msg::SnapCatalogProgress { phase } => {
+            state.snap_catalog_state = SnapCatalogState::Loading { phase };
+            state.dirty = true;
+        }
+        Msg::SnapCatalogLoaded { count } => {
+            state.snap_catalog_state = SnapCatalogState::Ready { count };
+            if state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Refreshing Snap") || n.starts_with("Snap:"))
+            {
+                state.status_notice = None;
+            }
+            state.dirty = true;
+        }
+        Msg::SnapCatalogFailed { reason } => {
+            let has_installed_snap = state
+                .catalog
+                .packages
+                .iter()
+                .any(|p| p.key.backend == BackendId::Snap && p.installed);
+            state.snap_catalog_state = SnapCatalogState::Failed {
+                reason: reason.clone(),
+                has_installed_snap,
+            };
+            state.status_notice = Some(format!("Snap: {reason}"));
+            state.dirty = true;
+        }
+        Msg::IconsResolved(icons) => {
+            state.icons = icons;
+            state.dirty = true;
+        }
         Msg::PkgbuildLoaded {
             name,
             content,
@@ -639,6 +714,7 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                     state.flatpak_catalog_state,
                     FlatpakCatalogState::Loading { .. }
                 )
+                || matches!(state.snap_catalog_state, SnapCatalogState::Loading { .. })
                 || matches!(&state.modal, Some(ModalState::Pkgbuild(p)) if p.loading);
             if busy && !state.reduced_motion {
                 state.spinner_frame = state.spinner_frame.wrapping_add(1);
@@ -737,6 +813,12 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                 exec.running = false;
                 exec.interactive = false;
                 exec.confirm_cancel = false;
+                // Auto-switch from the live PTY to the Summary screen unless the user is
+                // actively reading scrollback history.
+                if exec.scroll_offset == 0 {
+                    exec.term_expanded = false;
+                    exec.full_log_view = false;
+                }
                 for phase in &mut exec.progress.phases {
                     if matches!(phase.status, PhaseStatus::Active(_)) {
                         phase.status = if success {
@@ -793,6 +875,14 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             }
             if matches!(state.modal, Some(ModalState::AurHelperPicker(_))) {
                 handle_aur_helper_picker_key(state, key, &mut effects);
+                return effects;
+            }
+            if matches!(state.modal, Some(ModalState::Settings(_))) {
+                handle_settings_modal_key(state, key, &mut effects);
+                return effects;
+            }
+            if matches!(state.modal, Some(ModalState::AddRepo(_))) {
+                handle_add_repo_modal_key(state, key, &mut effects);
                 return effects;
             }
             if matches!(state.modal, Some(ModalState::Pkgbuild(_))) {
@@ -853,6 +943,23 @@ fn handle_paste_event(state: &mut AppState, text: &str, effects: &mut Vec<Effect
                     changed = true;
                 }
                 if changed {
+                    state.dirty = true;
+                }
+            }
+            ModalState::AddRepo(repo) => {
+                let mut changed = false;
+                for ch in text.chars() {
+                    if ch == '\r' || ch == '\n' || ch.is_control() {
+                        continue;
+                    }
+                    if let Some(c) = repo.input.handle(InputRequest::InsertChar(ch))
+                        && (c.value || c.cursor)
+                    {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    repo.preview = plan_add_repo(repo.input.value(), &state.repo_caps);
                     state.dirty = true;
                 }
             }
@@ -933,7 +1040,9 @@ fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent, effects: &mut Vec
                     | ModalState::Confirm(_)
                     | ModalState::Password(_)
                     | ModalState::MissingSource(_)
-                    | ModalState::AurHelperPicker(_),
+                    | ModalState::AurHelperPicker(_)
+                    | ModalState::Settings(_)
+                    | ModalState::AddRepo(_),
                 ) => {
                     // Never leak wheel events into the background list.
                 }
@@ -1052,6 +1161,16 @@ fn maybe_trigger_lazy_catalog_load(state: &mut AppState, effects: &mut Vec<Effec
             phase: "Checking Flatpak catalog cache...".to_owned(),
         };
         effects.push(Effect::LoadFlatpakCatalog {
+            force_refresh: false,
+        });
+    } else if state.active_chip == ChipFilter::Snap
+        && state.has_snap
+        && matches!(state.snap_catalog_state, SnapCatalogState::Idle)
+    {
+        state.snap_catalog_state = SnapCatalogState::Loading {
+            phase: "Querying featured Snap Store packages...".to_owned(),
+        };
+        effects.push(Effect::LoadSnapCatalog {
             force_refresh: false,
         });
     }

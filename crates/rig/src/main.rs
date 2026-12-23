@@ -1179,6 +1179,7 @@ async fn async_main(
     state.has_flatpak = host_backends.flatpak.is_some();
     state.has_snap = host_backends.snap.is_some();
     state.source_status = runtime::build_source_status(&host_backends, &cfg, is_arch);
+    state.repo_caps = runtime::build_repo_caps(&host_backends);
     state.recompute_chips();
     if let Some(stale) = ops::check_stale_active_run(app_paths.state_dir.as_deref()) {
         startup_warnings.push(stale);

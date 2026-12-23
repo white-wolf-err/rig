@@ -125,6 +125,18 @@ pub(super) fn apply_action(state: &mut AppState, action: Action, effects: &mut V
                 effects.push(Effect::LoadFlatpakCatalog {
                     force_refresh: true,
                 });
+            } else if state.active_tab == Tab::Install
+                && state.active_chip == ChipFilter::Snap
+                && state.has_snap
+            {
+                state.snap_catalog_state = SnapCatalogState::Loading {
+                    phase: "Querying featured Snap Store packages...".to_owned(),
+                };
+                state.status_notice = Some("Refreshing Snap catalog...".to_owned());
+                state.dirty = true;
+                effects.push(Effect::LoadSnapCatalog {
+                    force_refresh: true,
+                });
             } else {
                 state.catalog_loading = true;
                 state.status_notice = Some("Refreshing package catalog...".to_owned());
@@ -135,6 +147,16 @@ pub(super) fn apply_action(state: &mut AppState, action: Action, effects: &mut V
         Action::ReloadConfig => {
             state.dirty = true;
             effects.push(Effect::ReloadConfig);
+        }
+        Action::OpenSettings => {
+            state.modal = Some(ModalState::Settings(SettingsModalState { selected: 0 }));
+            state.dirty = true;
+        }
+        Action::OpenAddRepo => {
+            let input = tui_input::Input::default();
+            let preview = plan_add_repo(input.value(), &state.repo_caps);
+            state.modal = Some(ModalState::AddRepo(AddRepoModalState { input, preview }));
+            state.dirty = true;
         }
         Action::OpenAurHelperPicker => {
             if state.source_status.populated && !state.source_status.is_arch {

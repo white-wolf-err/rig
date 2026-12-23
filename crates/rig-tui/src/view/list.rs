@@ -247,8 +247,86 @@ fn catalog_banner_lines(state: &AppState, max_w: usize) -> Vec<Line<'static>> {
     match state.active_chip {
         ChipFilter::Aur => aur_banner_lines(state, max_w),
         ChipFilter::Flatpak => flatpak_banner_lines(state, max_w),
+        ChipFilter::Snap => snap_banner_lines(state, max_w),
         _ => Vec::new(),
     }
+}
+
+fn snap_banner_lines(state: &AppState, max_w: usize) -> Vec<Line<'static>> {
+    let t = &state.theme;
+    let ascii = is_ascii(state);
+    let mut lines = Vec::new();
+    match &state.snap_catalog_state {
+        SnapCatalogState::Idle => {}
+        SnapCatalogState::Loading { phase } => {
+            let spinner = if state.reduced_motion {
+                state.icons.reduced_motion_busy
+            } else {
+                state.icons.spinner_frames[state.spinner_frame % state.icons.spinner_frames.len()]
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {spinner} "), Style::default().fg(t.info)),
+                Span::styled(phase.clone(), Style::default().fg(t.text)),
+            ]));
+            lines.push(Line::from(Span::styled(
+                hrule_char(state).repeat(max_w.min(240)),
+                Style::default().fg(t.border),
+            )));
+        }
+        SnapCatalogState::Ready { count } => {
+            if state.parsed_query.free_text.is_empty() {
+                let msg = if ascii {
+                    format!(
+                        " {} Featured Snap Store packages ({}) - press / to search all snaps (r refresh)",
+                        state.icons.pending,
+                        fmt_count(*count)
+                    )
+                } else {
+                    format!(
+                        " {} Featured Snap Store packages ({}) — press / to search all snaps (r refresh)",
+                        state.icons.pending,
+                        fmt_count(*count)
+                    )
+                };
+                let clipped = if msg.width() > max_w && max_w > 0 {
+                    pad_trunc_mode(&msg, max_w, ascii)
+                } else {
+                    msg
+                };
+                lines.push(Line::from(Span::styled(clipped, t.muted_style())));
+                lines.push(Line::from(Span::styled(
+                    hrule_char(state).repeat(max_w.min(240)),
+                    Style::default().fg(t.border),
+                )));
+            }
+        }
+        SnapCatalogState::Failed {
+            reason,
+            has_installed_snap,
+        } => {
+            let msg = format!(" {} {reason}", state.icons.warning);
+            let clipped = if msg.width() > max_w && max_w > 0 {
+                pad_trunc_mode(&msg, max_w, ascii)
+            } else {
+                msg
+            };
+            lines.push(Line::from(Span::styled(
+                clipped,
+                Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+            )));
+            let hint = if *has_installed_snap {
+                "   Showing installed snaps below. Press r to retry."
+            } else {
+                "   Press r to retry, or / to search once snapd is reachable."
+            };
+            lines.push(Line::from(Span::styled(hint.to_owned(), t.muted_style())));
+            lines.push(Line::from(Span::styled(
+                hrule_char(state).repeat(max_w.min(240)),
+                Style::default().fg(t.border),
+            )));
+        }
+    }
+    lines
 }
 
 fn flatpak_banner_lines(state: &AppState, max_w: usize) -> Vec<Line<'static>> {
@@ -325,12 +403,20 @@ fn flatpak_banner_lines(state: &AppState, max_w: usize) -> Vec<Line<'static>> {
                 clipped,
                 Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
             )));
-            let hint = if *has_installed_flatpak {
+            let lower = reason.to_ascii_lowercase();
+            let hint = if lower.contains("no flatpak remotes") {
+                "   Press a and type flathub (or run: flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo)"
+            } else if *has_installed_flatpak {
                 "   Showing installed Flatpak apps below. Press r to retry."
             } else {
                 "   Check your internet connection and press r to retry."
             };
-            lines.push(Line::from(Span::styled(hint.to_owned(), t.muted_style())));
+            let hint_clipped = if hint.width() > max_w && max_w > 0 {
+                pad_trunc_mode(hint, max_w, ascii)
+            } else {
+                hint.to_owned()
+            };
+            lines.push(Line::from(Span::styled(hint_clipped, t.muted_style())));
             lines.push(Line::from(Span::styled(
                 hrule_char(state).repeat(max_w.min(240)),
                 Style::default().fg(t.border),
@@ -448,12 +534,20 @@ fn aur_banner_lines(state: &AppState, max_w: usize) -> Vec<Line<'static>> {
                 clipped,
                 Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
             )));
-            let hint = if *has_installed_aur {
+            let lower = reason.to_ascii_lowercase();
+            let hint = if lower.contains("not installed") || lower.contains("no aur helper") {
+                "   Install paru or yay, or press A to change AUR helper setting."
+            } else if *has_installed_aur {
                 "   Showing installed AUR packages below. Press r to retry."
             } else {
                 "   Check your internet connection and press r to retry."
             };
-            lines.push(Line::from(Span::styled(hint.to_owned(), t.muted_style())));
+            let hint_clipped = if hint.width() > max_w && max_w > 0 {
+                pad_trunc_mode(hint, max_w, ascii)
+            } else {
+                hint.to_owned()
+            };
+            lines.push(Line::from(Span::styled(hint_clipped, t.muted_style())));
             lines.push(Line::from(Span::styled(
                 hrule_char(state).repeat(max_w.min(240)),
                 Style::default().fg(t.border),
@@ -465,7 +559,10 @@ fn aur_banner_lines(state: &AppState, max_w: usize) -> Vec<Line<'static>> {
 
 pub(super) fn catalog_banner_row_count(state: &AppState, max_w: usize) -> usize {
     if state.active_tab != Tab::Install
-        || !matches!(state.active_chip, ChipFilter::Aur | ChipFilter::Flatpak)
+        || !matches!(
+            state.active_chip,
+            ChipFilter::Aur | ChipFilter::Flatpak | ChipFilter::Snap
+        )
     {
         return 0;
     }
@@ -622,13 +719,13 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
                         Style::default().fg(t.repo_thirdparty),
                     ),
                     Span::styled(
-                        "Snap Store is queried on demand.",
+                        "No Snap packages returned yet.",
                         Style::default().fg(t.text),
                     ),
                 ]));
                 lines.push(Line::raw(""));
                 lines.push(Line::from(Span::styled(
-                    "    Press / and type 2+ characters to search Snap packages.",
+                    "    Press r to fetch featured snaps, or / to search the Snap Store.",
                     t.muted_style(),
                 )));
                 Paragraph::new(lines)
