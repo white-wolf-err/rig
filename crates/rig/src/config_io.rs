@@ -108,6 +108,7 @@ fn find_unknown_config_keys(raw: &str) -> Vec<String> {
         "sudo_askpass_mode",
         "aur_helper",
         "aur_eager_preload",
+        "pkgbuild_review",
         "ignore_missing_aur_helper",
         "ignore_missing_flatpak",
         "terminal_progress",

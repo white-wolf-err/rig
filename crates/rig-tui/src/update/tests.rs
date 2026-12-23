@@ -1280,8 +1280,126 @@ fn aur_helper_picker_selects_and_persists_or_rejects_off_arch() {
 }
 
 #[test]
+fn pkgbuild_review_disabled_by_default_and_skips_confirm_gate() {
+    let mut state = test_state();
+    assert!(!state.pkgbuild_review);
+    state.has_aur_helper = true;
+    let aur_key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "demo-git");
+    let plan = TxPlan {
+        explicit_targets: vec![aur_key.clone()],
+        to_install: vec![aur_key.clone()],
+        ..TxPlan::default()
+    };
+    let req = TxRequest {
+        install: vec![aur_key],
+        remove: Vec::new(),
+        upgrade: false,
+    };
+    state.modal = Some(ModalState::Confirm(Box::new(ConfirmModalState {
+        request: req,
+        plan: plan.clone(),
+        protected_targets: Vec::new(),
+        confirm_input: tui_input::Input::default(),
+        scroll_offset: 0,
+        default_interactive: false,
+    })));
+
+    // `v` does not open the PKGBUILD modal when disabled in config.
+    let eff_v = update(&mut state, Msg::Key(KeyEvent::ch('v')));
+    assert!(eff_v.is_empty());
+    assert!(matches!(state.modal, Some(ModalState::Confirm(_))));
+    assert!(
+        state
+            .status_notice
+            .as_deref()
+            .is_some_and(|s| s.contains("pkgbuild_review = true"))
+    );
+
+    // `Enter` proceeds directly to ExecutePlan without requiring PKGBUILD review.
+    let eff_enter = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(matches!(
+        eff_enter.as_slice(),
+        [Effect::ExecutePlan { plan: p, interactive: false }] if p == &plan
+    ));
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn pkgbuild_review_opt_in_gates_confirm_until_all_aur_targets_approved() {
+    let mut state = test_state();
+    state.pkgbuild_review = true;
+    state.has_aur_helper = true;
+    let a = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "alpha-git");
+    let b = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "beta-git");
+    let plan = TxPlan {
+        explicit_targets: vec![a.clone(), b.clone()],
+        to_install: vec![a.clone(), b.clone()],
+        ..TxPlan::default()
+    };
+    let req = TxRequest {
+        install: vec![a, b],
+        remove: Vec::new(),
+        upgrade: false,
+    };
+    state.modal = Some(ModalState::Confirm(Box::new(ConfirmModalState {
+        request: req,
+        plan: plan.clone(),
+        protected_targets: Vec::new(),
+        confirm_input: tui_input::Input::default(),
+        scroll_offset: 0,
+        default_interactive: false,
+    })));
+
+    let eff = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::FetchPkgbuild { name, force_refresh: false }] if name == "alpha-git"
+    ));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Pkgbuild(pb)) if pb.pending_exec_interactive == Some(false)
+    ));
+
+    update(
+        &mut state,
+        Msg::PkgbuildLoaded {
+            name: "alpha-git".to_owned(),
+            content: "pkgname=alpha-git\npkgver=1\n".to_owned(),
+            previous: None,
+        },
+    );
+    let eff_next = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(matches!(
+        eff_next.as_slice(),
+        [
+            Effect::SavePkgbuildBaseline { name: n1, .. },
+            Effect::FetchPkgbuild { name: n2, force_refresh: false }
+        ] if n1 == "alpha-git" && n2 == "beta-git"
+    ));
+
+    update(
+        &mut state,
+        Msg::PkgbuildLoaded {
+            name: "beta-git".to_owned(),
+            content: "pkgname=beta-git\npkgver=1\n".to_owned(),
+            previous: None,
+        },
+    );
+    let eff_go = update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Enter)));
+    assert!(matches!(
+        eff_go.as_slice(),
+        [
+            Effect::SavePkgbuildBaseline { name, .. },
+            Effect::ExecutePlan { plan: p, interactive: false }
+        ] if name == "beta-git" && p == &plan
+    ));
+    assert!(state.modal.is_none());
+}
+
+#[test]
 fn pkgbuild_modal_opens_from_confirm_toggles_diff_saves_baseline_and_restores_confirm() {
     let mut state = test_state();
+    state.pkgbuild_review = true;
     state.has_aur_helper = true;
     let aur_key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "demo-git");
     let plan = TxPlan {

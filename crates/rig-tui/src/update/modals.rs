@@ -223,6 +223,24 @@ pub(super) fn handle_detail_overlay_key(
     }
 }
 
+fn aur_plan_targets(plan: &TxPlan) -> Vec<String> {
+    let mut aur_targets: Vec<String> = Vec::new();
+    for k in plan
+        .to_install
+        .iter()
+        .chain(plan.to_upgrade.iter())
+        .chain(plan.explicit_targets.iter())
+    {
+        if k.backend == BackendId::Aur {
+            let s = k.name.to_string();
+            if !aur_targets.contains(&s) {
+                aur_targets.push(s);
+            }
+        }
+    }
+    aur_targets
+}
+
 pub(super) fn handle_confirm_modal_key(
     state: &mut AppState,
     key: KeyEvent,
@@ -244,6 +262,36 @@ pub(super) fn handle_confirm_modal_key(
 
     if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
         if confirm.can_confirm() {
+            let aur_targets = if state.pkgbuild_review {
+                aur_plan_targets(&confirm.plan)
+            } else {
+                Vec::new()
+            };
+            if !aur_targets.is_empty() {
+                let first = aur_targets[0].clone();
+                let interactive = confirm.default_interactive;
+                let saved = confirm.clone();
+                state.modal = Some(ModalState::Pkgbuild(Box::new(PkgbuildModalState {
+                    pkg_name: first.clone(),
+                    aur_targets,
+                    target_idx: 0,
+                    loading: true,
+                    error: None,
+                    content: None,
+                    previous: None,
+                    show_diff: false,
+                    scroll_offset: 0,
+                    return_confirm: Some(saved),
+                    pending_exec_interactive: Some(interactive),
+                    baseline_saved: false,
+                })));
+                state.dirty = true;
+                effects.push(Effect::FetchPkgbuild {
+                    name: first,
+                    force_refresh: false,
+                });
+                return;
+            }
             let plan = confirm.plan.clone();
             let interactive = confirm.default_interactive;
             state.last_exec_plan = Some(plan.clone());
@@ -265,6 +313,35 @@ pub(super) fn handle_confirm_modal_key(
         && key.modifiers == KeyModifiers::NONE
         && confirm.can_confirm()
     {
+        let aur_targets = if state.pkgbuild_review {
+            aur_plan_targets(&confirm.plan)
+        } else {
+            Vec::new()
+        };
+        if !aur_targets.is_empty() {
+            let first = aur_targets[0].clone();
+            let saved = confirm.clone();
+            state.modal = Some(ModalState::Pkgbuild(Box::new(PkgbuildModalState {
+                pkg_name: first.clone(),
+                aur_targets,
+                target_idx: 0,
+                loading: true,
+                error: None,
+                content: None,
+                previous: None,
+                show_diff: false,
+                scroll_offset: 0,
+                return_confirm: Some(saved),
+                pending_exec_interactive: Some(true),
+                baseline_saved: false,
+            })));
+            state.dirty = true;
+            effects.push(Effect::FetchPkgbuild {
+                name: first,
+                force_refresh: false,
+            });
+            return;
+        }
         let plan = confirm.plan.clone();
         state.last_exec_plan = Some(plan.clone());
         state.modal = None;
@@ -280,22 +357,16 @@ pub(super) fn handle_confirm_modal_key(
         && key.modifiers == KeyModifiers::NONE
         && !confirm.requires_confirm_word()
     {
-        let mut aur_targets: Vec<String> = Vec::new();
-        for k in confirm
-            .plan
-            .to_install
-            .iter()
-            .chain(confirm.plan.to_upgrade.iter())
-            .chain(confirm.plan.explicit_targets.iter())
-        {
-            if k.backend == BackendId::Aur {
-                let s = k.name.to_string();
-                if !aur_targets.contains(&s) {
-                    aur_targets.push(s);
-                }
-            }
-        }
+        let aur_targets = aur_plan_targets(&confirm.plan);
         if !aur_targets.is_empty() {
+            if !state.pkgbuild_review {
+                state.status_notice = Some(
+                    "PKGBUILD review is disabled (set pkgbuild_review = true under [general] in config.toml and press R to reload)."
+                        .to_owned(),
+                );
+                state.dirty = true;
+                return;
+            }
             let first = aur_targets[0].clone();
             let saved = confirm.clone();
             state.modal = Some(ModalState::Pkgbuild(Box::new(PkgbuildModalState {
@@ -309,6 +380,7 @@ pub(super) fn handle_confirm_modal_key(
                 show_diff: false,
                 scroll_offset: 0,
                 return_confirm: Some(saved),
+                pending_exec_interactive: None,
                 baseline_saved: false,
             })));
             state.dirty = true;
@@ -390,6 +462,49 @@ pub(super) fn handle_pkgbuild_modal_key(
     }
 
     match (key.code, key.modifiers) {
+        (KeyCode::Enter, KeyModifiers::NONE) => {
+            let Some(interactive) = pb.pending_exec_interactive else {
+                return;
+            };
+            if pb.loading {
+                return;
+            }
+            if pb.error.is_some() {
+                state.status_notice =
+                    Some("Fetch the PKGBUILD (r) or cancel (Esc) before proceeding.".to_owned());
+                state.dirty = true;
+                return;
+            }
+            let Some(content) = pb.content.clone() else {
+                return;
+            };
+            effects.push(Effect::SavePkgbuildBaseline {
+                name: pb.pkg_name.clone(),
+                content,
+            });
+            if pb.target_idx + 1 < pb.aur_targets.len() {
+                pb.target_idx += 1;
+                let name = pb.aur_targets[pb.target_idx].clone();
+                pb.pkg_name = name.clone();
+                pb.loading = true;
+                pb.error = None;
+                pb.content = None;
+                pb.previous = None;
+                pb.baseline_saved = false;
+                pb.scroll_offset = 0;
+                state.dirty = true;
+                effects.push(Effect::FetchPkgbuild {
+                    name,
+                    force_refresh: false,
+                });
+            } else if let Some(confirm) = pb.return_confirm.take() {
+                let plan = confirm.plan;
+                state.last_exec_plan = Some(plan.clone());
+                state.modal = None;
+                state.dirty = true;
+                effects.push(Effect::ExecutePlan { plan, interactive });
+            }
+        }
         (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => {
             let next = pb.scroll_offset.saturating_add(1).min(max_scroll);
             if next != pb.scroll_offset {
@@ -470,7 +585,9 @@ pub(super) fn handle_pkgbuild_modal_key(
                 });
             }
         }
-        (KeyCode::Tab | KeyCode::Char(']'), KeyModifiers::NONE) if pb.aur_targets.len() > 1 => {
+        (KeyCode::Tab | KeyCode::Char(']'), KeyModifiers::NONE)
+            if pb.aur_targets.len() > 1 && pb.pending_exec_interactive.is_none() =>
+        {
             pb.target_idx = (pb.target_idx + 1) % pb.aur_targets.len();
             let name = pb.aur_targets[pb.target_idx].clone();
             pb.pkg_name = name.clone();
@@ -487,7 +604,7 @@ pub(super) fn handle_pkgbuild_modal_key(
             });
         }
         (KeyCode::BackTab, _) | (KeyCode::Char('['), KeyModifiers::NONE)
-            if pb.aur_targets.len() > 1 =>
+            if pb.aur_targets.len() > 1 && pb.pending_exec_interactive.is_none() =>
         {
             let len = pb.aur_targets.len();
             pb.target_idx = (pb.target_idx + len - 1) % len;

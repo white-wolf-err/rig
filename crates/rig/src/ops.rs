@@ -36,6 +36,8 @@ privilege_escalator = "auto"
 sudo_askpass_mode = "pty"
 # Arch only: auto | paru | yay | none
 aur_helper = "auto"
+# Opt-in PKGBUILD review/diff before installing or upgrading AUR packages
+pkgbuild_review = false
 ignore_missing_aur_helper = false
 ignore_missing_flatpak = false
 terminal_progress = true

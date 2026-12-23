@@ -311,7 +311,7 @@ pub(super) fn render_confirm_modal(
             .chain(confirm.plan.to_upgrade.iter())
             .chain(confirm.plan.explicit_targets.iter())
             .any(|k| k.backend == BackendId::Aur);
-        if has_aur {
+        if state.pkgbuild_review && has_aur {
             hints.push(Span::styled("v", t.keycap_style(false)));
             hints.push(Span::styled(" PKGBUILD   ", t.muted_style()));
         }
@@ -1196,7 +1196,17 @@ pub(super) fn render_pkgbuild_modal(
     }
 
     let rule_ch = hrule_char(state);
-    let mut hints = vec![
+    let mut hints = Vec::new();
+    if pb.pending_exec_interactive.is_some() {
+        let label = if pb.target_idx + 1 < pb.aur_targets.len() {
+            " Approve & next  "
+        } else {
+            " Approve & run  "
+        };
+        hints.push(Span::styled("Enter", t.keycap_style(true)));
+        hints.push(Span::styled(label, t.muted_style()));
+    }
+    hints.extend([
         Span::styled("j/k", t.keycap_style(false)),
         Span::styled(" Scroll  ", t.muted_style()),
         Span::styled("d", t.keycap_style(false)),
@@ -1210,8 +1220,8 @@ pub(super) fn render_pkgbuild_modal(
         Span::styled(" Refetch  ", t.muted_style()),
         Span::styled("y", t.keycap_style(false)),
         Span::styled(" Copy  ", t.muted_style()),
-    ];
-    if pb.aur_targets.len() > 1 {
+    ]);
+    if pb.aur_targets.len() > 1 && pb.pending_exec_interactive.is_none() {
         hints.push(Span::styled("[/]", t.keycap_style(false)));
         hints.push(Span::styled(" Pkg  ", t.muted_style()));
     }

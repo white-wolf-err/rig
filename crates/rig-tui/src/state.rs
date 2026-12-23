@@ -492,6 +492,7 @@ pub struct PkgbuildModalState {
     pub show_diff: bool,
     pub scroll_offset: usize,
     pub return_confirm: Option<Box<ConfirmModalState>>,
+    pub pending_exec_interactive: Option<bool>,
     pub baseline_saved: bool,
 }
 
@@ -668,6 +669,7 @@ pub struct AppState {
     pub show_terminal_pane: bool,
     pub terminal_progress: bool,
     pub terminal_osc52: bool,
+    pub pkgbuild_review: bool,
     pub default_exec_mode: ExecMode,
     pub remove_flags: Vec<String>,
     pub theme: ResolvedTheme,
@@ -737,6 +739,7 @@ impl AppState {
             show_terminal_pane: true,
             terminal_progress: true,
             terminal_osc52: true,
+            pkgbuild_review: false,
             default_exec_mode: ExecMode::NonInteractive,
             remove_flags: Vec::new(),
             theme,
@@ -761,6 +764,7 @@ impl AppState {
         self.show_terminal_pane = cfg.general.show_terminal_pane;
         self.terminal_progress = cfg.general.terminal_progress;
         self.terminal_osc52 = cfg.general.terminal_osc52;
+        self.pkgbuild_review = cfg.general.pkgbuild_review;
         self.default_exec_mode = cfg.general.default_exec_mode;
         self.remove_flags = cfg.general.remove_flags.clone();
         self.search_config = cfg.search.clone();

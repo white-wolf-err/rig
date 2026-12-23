@@ -55,7 +55,7 @@ Defined in a single source of truth ([keymap.rs](crates/rig-tui/src/keymap.rs));
 | `R` | Reload `config.toml` |
 | `y` / `Y` | Copy package name / full key via `OSC 52` |
 | `A` | Open AUR helper picker (Arch only) |
-| `v` | Review AUR `PKGBUILD` and unified diff vs saved baseline (also inside Confirm modal) |
+| `v` | Review AUR `PKGBUILD` and unified diff vs saved baseline (opt-in: `general.pkgbuild_review = true`) |
 | `/` | Focus search bar (inline DSL: `repo:`, `is:`, `size:`) |
 | `Tab` / `Shift+Tab` / `1-3` | Switch between `Install`, `Remove`, and `Updates` tabs |
 | `d` | Toggle detail overlay on medium/narrow viewports |

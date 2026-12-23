@@ -1090,7 +1090,7 @@ impl Backend for AurBackend {
             plan.explicit_targets.extend(req.install.iter().cloned());
             plan.to_install.extend(req.install.iter().cloned());
             plan.warnings.push(format!(
-                "AUR packages are built and installed as your user via {}. Review the PKGBUILD if you don't know the package.",
+                "AUR packages are built and installed as your user via {}.",
                 self.cfg.helper.as_str()
             ));
         }

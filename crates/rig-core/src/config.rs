@@ -234,6 +234,7 @@ pub struct GeneralConfig {
     pub sudo_askpass_mode: AskpassMode,
     pub aur_helper: AurHelperMode,
     pub aur_eager_preload: bool,
+    pub pkgbuild_review: bool,
     pub ignore_missing_aur_helper: bool,
     pub ignore_missing_flatpak: bool,
     #[serde(default = "default_true")]
@@ -258,6 +259,7 @@ impl Default for GeneralConfig {
             sudo_askpass_mode: AskpassMode::Pty,
             aur_helper: AurHelperMode::Auto,
             aur_eager_preload: false,
+            pkgbuild_review: false,
             ignore_missing_aur_helper: false,
             ignore_missing_flatpak: false,
             terminal_progress: true,

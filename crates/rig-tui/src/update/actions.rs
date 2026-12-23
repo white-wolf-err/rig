@@ -153,6 +153,14 @@ pub(super) fn apply_action(state: &mut AppState, action: Action, effects: &mut V
             state.dirty = true;
         }
         Action::ViewPkgbuild => {
+            if !state.pkgbuild_review {
+                state.status_notice = Some(
+                    "PKGBUILD review is disabled (set pkgbuild_review = true under [general] in config.toml and press R to reload)."
+                        .to_owned(),
+                );
+                state.dirty = true;
+                return;
+            }
             let Some((_, pkg)) = state.selected_package() else {
                 state.status_notice =
                     Some("Select an AUR package to view its PKGBUILD.".to_owned());
@@ -183,6 +191,7 @@ pub(super) fn apply_action(state: &mut AppState, action: Action, effects: &mut V
                 show_diff: false,
                 scroll_offset: 0,
                 return_confirm: None,
+                pending_exec_interactive: None,
                 baseline_saved: false,
             })));
             state.dirty = true;
