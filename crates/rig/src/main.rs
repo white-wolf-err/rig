@@ -405,6 +405,7 @@ async fn async_main(
                     primary.as_deref(),
                     aur.as_deref(),
                     host_backends.flatpak.as_deref(),
+                    host_backends.snap.as_deref(),
                     stamps,
                     app_paths.cache_file.as_deref(),
                     &distro,
@@ -457,6 +458,7 @@ async fn async_main(
                     primary.as_deref(),
                     aur.as_deref(),
                     host_backends.flatpak.as_deref(),
+                    host_backends.snap.as_deref(),
                     stamps,
                     app_paths.cache_file.as_deref(),
                     &distro,
@@ -496,6 +498,7 @@ async fn async_main(
                     primary.as_deref(),
                     aur.as_deref(),
                     host_backends.flatpak.as_deref(),
+                    host_backends.snap.as_deref(),
                     stamps,
                     app_paths.cache_file.as_deref(),
                     &distro,
@@ -653,6 +656,16 @@ async fn async_main(
                     upgrade: false,
                 };
                 multi_source::run_cli_flatpak_tx(fp, state_dir, &cfg, req, opts).await?
+            } else if let Some(s) = &host_backends.snap {
+                let req = TxRequest {
+                    install: packages
+                        .iter()
+                        .map(|n| PkgKey::new(BackendId::Snap, "snap", PkgScope::System, n.as_str()))
+                        .collect(),
+                    remove: Vec::new(),
+                    upgrade: false,
+                };
+                run_cli_non_arch_tx(s.as_ref(), None, state_dir, &cfg, req, opts).await?
             } else {
                 return Err(color_eyre::eyre::eyre!("No supported backend available"));
             };
@@ -807,6 +820,16 @@ async fn async_main(
                     upgrade: false,
                 };
                 multi_source::run_cli_flatpak_tx(fp, state_dir, &cfg, req, opts).await?
+            } else if let Some(s) = &host_backends.snap {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: packages
+                        .iter()
+                        .map(|n| PkgKey::new(BackendId::Snap, "snap", PkgScope::System, n.as_str()))
+                        .collect(),
+                    upgrade: false,
+                };
+                run_cli_non_arch_tx(s.as_ref(), None, state_dir, &cfg, req, opts).await?
             } else {
                 return Err(color_eyre::eyre::eyre!("No supported backend available"));
             };
@@ -924,6 +947,13 @@ async fn async_main(
                     upgrade: true,
                 };
                 multi_source::run_cli_flatpak_tx(fp, state_dir, &cfg, req, opts).await?
+            } else if let Some(s) = &host_backends.snap {
+                let req = TxRequest {
+                    install: Vec::new(),
+                    remove: Vec::new(),
+                    upgrade: true,
+                };
+                run_cli_non_arch_tx(s.as_ref(), None, state_dir, &cfg, req, opts).await?
             } else {
                 return Err(color_eyre::eyre::eyre!("No supported backend available"));
             };
@@ -1147,6 +1177,7 @@ async fn async_main(
     state.reduced_motion = reduced_motion;
     state.has_aur_helper = aur_label.is_some();
     state.has_flatpak = host_backends.flatpak.is_some();
+    state.has_snap = host_backends.snap.is_some();
     state.source_status = runtime::build_source_status(&host_backends, &cfg, is_arch);
     state.recompute_chips();
     if let Some(stale) = ops::check_stale_active_run(app_paths.state_dir.as_deref()) {
@@ -1168,9 +1199,9 @@ async fn async_main(
             .is_some_and(|b| matches!(b.to_ascii_lowercase().as_str(), "pacman" | "arch"))
     {
         TuiSourceMode::Official
-    } else if is_arch && host_backends.aur.is_some() {
-        // Interactive TUI on Arch lazy-loads installed AUR packages in background and
-        // queries live AUR search on demand (never in non-TUI CLI mode unless --aur/--all).
+    } else if (is_arch && host_backends.aur.is_some()) || host_backends.snap.is_some() {
+        // Interactive TUI lazy-loads installed AUR/Snap packages in background and
+        // queries live remote search on demand (never in non-TUI CLI mode unless --aur/--all).
         TuiSourceMode::Default
     } else {
         TuiSourceMode::Official
@@ -1178,12 +1209,14 @@ async fn async_main(
     if tui_mode == TuiSourceMode::Official {
         state.has_aur_helper = false;
         state.has_flatpak = false;
+        state.has_snap = false;
         state.recompute_chips();
         if cli.official && startup_warnings.is_empty() {
             state.status_notice = Some("Official repositories only (--official).".to_owned());
         }
     } else if tui_mode == TuiSourceMode::Aur {
         state.has_flatpak = false;
+        state.has_snap = false;
         state.recompute_chips();
     }
     let mut missing = state.source_status.unignored_missing();

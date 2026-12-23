@@ -127,6 +127,7 @@ pub fn matches_chip_filter(chip: &ChipFilter, pkg: &Package) -> bool {
         ChipFilter::Repo(repo) => pkg.key.repo.eq_ignore_ascii_case(repo),
         ChipFilter::Aur => pkg.key.backend == BackendId::Aur,
         ChipFilter::Flatpak => pkg.key.backend == BackendId::Flatpak,
+        ChipFilter::Snap => pkg.key.backend == BackendId::Snap,
     }
 }
 

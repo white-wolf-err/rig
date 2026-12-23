@@ -83,6 +83,16 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
         .as_ref()
         .map(|a| a.helper_kind().as_str().to_owned());
     let has_flatpak = services.backends.flatpak.is_some();
+    let has_snap = services.backends.snap.is_some();
+    let snap_opt = if matches!(
+        services.tui_mode,
+        TuiSourceMode::Default | TuiSourceMode::All
+    ) && primary.id() != BackendId::Snap
+    {
+        services.backends.snap.clone()
+    } else {
+        None
+    };
     let cache_file = services.cache_file.clone();
     let distro = services.distro_id.clone();
     let tx = services.msg_tx.clone();
@@ -101,6 +111,7 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
                 BackendId::Zypper => "zypper",
                 BackendId::Apk => "apk",
                 BackendId::Flatpak => "flatpak",
+                BackendId::Snap => "snap",
                 _ => "backend",
             };
             let mut label = format!("{name} ({ver})");
@@ -109,6 +120,9 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
             }
             if has_flatpak {
                 label.push_str(" · flatpak");
+            }
+            if has_snap {
+                label.push_str(" · snap");
             }
             let _ = tx.send(Msg::BackendsUpdated(label)).await;
         } else {
@@ -158,13 +172,22 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
             })
             .await;
 
-        if aur_opt.is_some() || fp_opt.is_some() {
+        if aur_opt.is_some() || fp_opt.is_some() || snap_opt.is_some() {
             let ctx = QueryContext::new();
             let mut merged = (*arc_cat).clone();
             let mut seen: std::collections::BTreeSet<PkgKey> =
                 merged.packages.iter().map(|p| p.key.clone()).collect();
             if let Some(f) = &fp_opt
                 && let Ok(snap) = f.sync_snapshot(&ctx, &cancel).await
+            {
+                for pkg in snap.packages {
+                    if seen.insert(pkg.key.clone()) {
+                        merged.packages.push(pkg);
+                    }
+                }
+            }
+            if let Some(s) = &snap_opt
+                && let Ok(snap) = s.sync_snapshot(&ctx, &cancel).await
             {
                 for pkg in snap.packages {
                     if seen.insert(pkg.key.clone()) {
@@ -543,7 +566,14 @@ pub(super) fn spawn_remote_search(services: &mut LoopServices, query: String) {
     } else {
         None
     };
-    if aur.is_none() && flatpak.is_none() {
+    let snap = if services.last_search_chip == ChipFilter::Snap
+        || services.tui_mode == TuiSourceMode::All
+    {
+        services.backends.snap.clone()
+    } else {
+        None
+    };
+    if aur.is_none() && flatpak.is_none() && snap.is_none() {
         return;
     }
 
@@ -570,7 +600,13 @@ pub(super) fn spawn_remote_search(services: &mut LoopServices, query: String) {
                 None => Ok(Vec::new()),
             }
         };
-        let (aur_res, fp_res) = tokio::join!(aur_fut, fp_fut);
+        let snap_fut = async {
+            match snap {
+                Some(s) => s.search_snap(&trimmed, &cancel).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let (aur_res, fp_res, snap_res) = tokio::join!(aur_fut, fp_fut, snap_fut);
         if cancel.is_cancelled() || latest_gen.load(Ordering::Acquire) != req_gen {
             return;
         }
@@ -592,10 +628,19 @@ pub(super) fn spawn_remote_search(services: &mut LoopServices, query: String) {
                 Vec::new()
             }
         };
+        let snap_hits = match snap_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = tx
+                    .send(Msg::StatusNotice(format!("Snap search: {err}")))
+                    .await;
+                Vec::new()
+            }
+        };
         let mut merged = (*base).clone();
         let mut seen: std::collections::BTreeSet<PkgKey> =
             merged.packages.iter().map(|p| p.key.clone()).collect();
-        for pkg in aur_hits.into_iter().chain(fp_hits) {
+        for pkg in aur_hits.into_iter().chain(fp_hits).chain(snap_hits) {
             if seen.insert(pkg.key.clone()) {
                 merged.packages.push(pkg);
             }
@@ -725,6 +770,13 @@ pub(super) fn spawn_inspect(services: &mut LoopServices, key: PkgKey) {
             .clone()
             .map(|f| f as Arc<dyn Backend>)
             .or_else(|| services.primary.clone())
+    } else if key.backend == BackendId::Snap {
+        services
+            .backends
+            .snap
+            .clone()
+            .map(|s| s as Arc<dyn Backend>)
+            .or_else(|| services.primary.clone())
     } else {
         services.primary.clone()
     };
@@ -743,6 +795,55 @@ pub(super) fn spawn_inspect(services: &mut LoopServices, key: PkgKey) {
                     detail: Box::new(detail),
                 })
                 .await;
+        }
+    });
+}
+
+pub(super) fn spawn_pkgbuild_fetch(services: &mut LoopServices, name: String) {
+    if let Some(prev) = services.pkgbuild_cancel.take() {
+        prev.cancel();
+    }
+    let Some(aur) = services.backends.aur.clone() else {
+        let _ = services.msg_tx.try_send(Msg::PkgbuildFailed {
+            name,
+            reason: "No AUR helper (paru/yay) available".to_owned(),
+        });
+        return;
+    };
+    let cancel = CancellationToken::new();
+    services.pkgbuild_cancel = Some(cancel.clone());
+    let req_gen = services
+        .latest_pkgbuild_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let latest_gen = Arc::clone(&services.latest_pkgbuild_gen);
+    let state_dir = services.state_dir.clone();
+    let tx = services.msg_tx.clone();
+
+    tokio::spawn(async move {
+        let previous = crate::ops::read_pkgbuild_baseline(state_dir.as_deref(), &name);
+        match aur.fetch_pkgbuild(&name, &cancel).await {
+            Ok(content) => {
+                if !cancel.is_cancelled() && latest_gen.load(Ordering::Acquire) == req_gen {
+                    let _ = tx
+                        .send(Msg::PkgbuildLoaded {
+                            name,
+                            content,
+                            previous,
+                        })
+                        .await;
+                }
+            }
+            Err(err) => {
+                if !cancel.is_cancelled() && latest_gen.load(Ordering::Acquire) == req_gen {
+                    let _ = tx
+                        .send(Msg::PkgbuildFailed {
+                            name,
+                            reason: err.to_string(),
+                        })
+                        .await;
+                }
+            }
         }
     });
 }

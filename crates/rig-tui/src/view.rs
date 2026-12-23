@@ -18,6 +18,7 @@ use crate::progress_view::{format_signed_bytes_iec, format_subcell_bar, render_e
 use crate::state::{
     AppState, AurCatalogState, AurHelperPickerState, ChipFilter, ConfirmModalState,
     FlatpakCatalogState, FocusPane, MissingSourceModalState, ModalState, PasswordModalState,
+    PkgbuildModalState,
 };
 
 mod chrome;
@@ -40,11 +41,11 @@ use list::{
 };
 use modals::{
     render_aur_helper_picker_modal, render_confirm_modal, render_help_modal,
-    render_missing_source_modal, render_password_modal,
+    render_missing_source_modal, render_password_modal, render_pkgbuild_modal,
 };
 
 pub use detail::detail_max_scroll;
-pub use modals::confirm_max_scroll;
+pub use modals::{confirm_max_scroll, pkgbuild_max_scroll};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabHit {
@@ -400,6 +401,9 @@ pub fn view(state: &AppState, frame: &mut Frame<'_>) {
             }
             ModalState::AurHelperPicker(picker) => {
                 render_aur_helper_picker_modal(state, picker, area, frame.buffer_mut());
+            }
+            ModalState::Pkgbuild(pb) => {
+                render_pkgbuild_modal(state, pb, area, frame.buffer_mut());
             }
         }
     }

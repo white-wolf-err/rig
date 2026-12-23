@@ -13,7 +13,7 @@ use rig_backends::{
     AUR_CATALOG_CACHE_FILE, ApkBackend, AptBackend, AptStatusFdExtractor, ArchBackend, AurBackend,
     Backend, BackendError, BackendRegistry, CacheReadOutcome, CachedCatalog, CommandSpec,
     DnfBackend, ExecOpts, FLATPAK_CATALOG_CACHE_FILE, FlatpakBackend, ProgressExtractor,
-    QueryContext, SourceStamp, ZypperBackend, load_catalog_validated, read_os_release,
+    QueryContext, SnapBackend, SourceStamp, ZypperBackend, load_catalog_validated, read_os_release,
     with_validated_archive, with_validated_archive_allow_stale, write_catalog_atomic,
 };
 use rig_core::{
@@ -72,6 +72,7 @@ pub struct HostBackends {
     pub zypper: Option<Arc<ZypperBackend>>,
     pub apk: Option<Arc<ApkBackend>>,
     pub flatpak: Option<Arc<FlatpakBackend>>,
+    pub snap: Option<Arc<SnapBackend>>,
     pub aur_scoped: bool,
 }
 
@@ -93,6 +94,7 @@ impl HostBackends {
                     zypper: None,
                     apk: None,
                     flatpak: None,
+                    snap: None,
                     aur_scoped: false,
                 },
                 "aur" => Self {
@@ -103,6 +105,7 @@ impl HostBackends {
                     zypper: None,
                     apk: None,
                     flatpak: None,
+                    snap: None,
                     aur_scoped: true,
                 },
                 "apt" => Self {
@@ -113,6 +116,7 @@ impl HostBackends {
                     zypper: None,
                     apk: None,
                     flatpak: None,
+                    snap: None,
                     aur_scoped: false,
                 },
                 "dnf" | "dnf5" | "dnf4" => Self {
@@ -123,6 +127,7 @@ impl HostBackends {
                     zypper: None,
                     apk: None,
                     flatpak: None,
+                    snap: None,
                     aur_scoped: false,
                 },
                 "zypper" => Self {
@@ -133,6 +138,7 @@ impl HostBackends {
                     zypper: ZypperBackend::probe_system().map(Arc::new),
                     apk: None,
                     flatpak: None,
+                    snap: None,
                     aur_scoped: false,
                 },
                 "apk" => Self {
@@ -143,6 +149,7 @@ impl HostBackends {
                     zypper: None,
                     apk: ApkBackend::probe_system().map(Arc::new),
                     flatpak: None,
+                    snap: None,
                     aur_scoped: false,
                 },
                 "flatpak" => Self {
@@ -153,6 +160,18 @@ impl HostBackends {
                     zypper: None,
                     apk: None,
                     flatpak: FlatpakBackend::probe_system().map(Arc::new),
+                    snap: None,
+                    aur_scoped: false,
+                },
+                "snap" | "snapd" => Self {
+                    arch: None,
+                    aur: None,
+                    apt: None,
+                    dnf: None,
+                    zypper: None,
+                    apk: None,
+                    flatpak: None,
+                    snap: SnapBackend::probe_system().map(Arc::new),
                     aur_scoped: false,
                 },
                 _ => Self {
@@ -163,6 +182,7 @@ impl HostBackends {
                     zypper: None,
                     apk: None,
                     flatpak: None,
+                    snap: None,
                     aur_scoped: false,
                 },
             };
@@ -207,6 +227,7 @@ impl HostBackends {
             None
         };
         let flatpak = FlatpakBackend::probe_system().map(Arc::new);
+        let snap = SnapBackend::probe_system().map(Arc::new);
 
         Self {
             arch,
@@ -216,6 +237,7 @@ impl HostBackends {
             zypper,
             apk,
             flatpak,
+            snap,
             aur_scoped: false,
         }
     }
@@ -244,10 +266,13 @@ impl HostBackends {
         if let Some(f) = &self.flatpak {
             reg.register(f.clone() as Arc<dyn Backend>);
         }
+        if let Some(s) = &self.snap {
+            reg.register(s.clone() as Arc<dyn Backend>);
+        }
         reg
     }
 
-    /// Returns the primary system backend (`arch` -> `apt` -> `dnf` -> `zypper` -> `apk` -> `flatpak`).
+    /// Returns the primary system backend (`arch` -> `apt` -> `dnf` -> `zypper` -> `apk` -> `flatpak` -> `snap`).
     #[must_use]
     pub fn primary_backend(&self) -> Option<Arc<dyn Backend>> {
         if let Some(a) = &self.arch {
@@ -267,6 +292,9 @@ impl HostBackends {
         }
         if let Some(f) = &self.flatpak {
             return Some(f.clone() as Arc<dyn Backend>);
+        }
+        if let Some(s) = &self.snap {
+            return Some(s.clone() as Arc<dyn Backend>);
         }
         None
     }

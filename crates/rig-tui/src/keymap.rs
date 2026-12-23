@@ -49,6 +49,7 @@ pub enum Action {
     RefreshCatalog,
     ReloadConfig,
     OpenAurHelperPicker,
+    ViewPkgbuild,
     CopyPackageName,
     CopyInstallCommand,
     CycleRemoveFilter,
@@ -89,6 +90,7 @@ impl Action {
             "refresh_catalog" => Some(Self::RefreshCatalog),
             "reload_config" => Some(Self::ReloadConfig),
             "aur_helper" | "open_aur_helper_picker" => Some(Self::OpenAurHelperPicker),
+            "view_pkgbuild" | "pkgbuild" => Some(Self::ViewPkgbuild),
             "copy_name" | "copy_package_name" => Some(Self::CopyPackageName),
             "copy_install" | "copy_install_command" => Some(Self::CopyInstallCommand),
             "cycle_remove_filter" => Some(Self::CycleRemoveFilter),
@@ -116,6 +118,7 @@ impl Action {
             | Self::PrimaryAction
             | Self::SystemUpgrade
             | Self::RefreshCatalog
+            | Self::ViewPkgbuild
             | Self::CopyPackageName
             | Self::CopyInstallCommand
             | Self::CycleRemoveFilter => KeyContext::List,
@@ -293,6 +296,14 @@ pub const KEYBINDINGS: &[KeyBinding] = &[
     },
     KeyBinding {
         context: KeyContext::List,
+        keys_label: "v",
+        short_label: "PKGBUILD",
+        description: "Review AUR PKGBUILD / diff",
+        show_in_footer: false,
+        action: Action::ViewPkgbuild,
+    },
+    KeyBinding {
+        context: KeyContext::List,
         keys_label: "y",
         short_label: "Copy",
         description: "Copy selected package name",
@@ -464,6 +475,7 @@ pub fn lookup_action(in_search: bool, has_modal: bool, key: &KeyEvent) -> Option
         (KeyCode::Char('r'), KeyModifiers::NONE) => Some(Action::RefreshCatalog),
         (KeyCode::Char('R'), _) => Some(Action::ReloadConfig),
         (KeyCode::Char('A'), _) => Some(Action::OpenAurHelperPicker),
+        (KeyCode::Char('v'), KeyModifiers::NONE) => Some(Action::ViewPkgbuild),
         (KeyCode::Char('y'), KeyModifiers::NONE) => Some(Action::CopyPackageName),
         (KeyCode::Char('Y'), _) => Some(Action::CopyInstallCommand),
         (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Action::CycleRemoveFilter),

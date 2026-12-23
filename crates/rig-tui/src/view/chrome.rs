@@ -239,6 +239,12 @@ pub(super) fn render_header(state: &AppState, bp: LayoutBreakpoint, area: Rect, 
                     Style::default().fg(color).bg(t.surface),
                 ));
             }
+            if let Some((label, _)) = state.source_status.snap_badge() {
+                spans.push(Span::styled(
+                    format!("{label} {} ", sep_dot(state)),
+                    Style::default().fg(t.text_muted).bg(t.surface),
+                ));
+            }
             spans.push(Span::styled(
                 format!("{} pkgs ", fmt_count(state.counts.total)),
                 Style::default().fg(t.text_muted).bg(t.surface),
@@ -540,7 +546,7 @@ pub(super) fn render_filter_bar(state: &AppState, area: Rect, bordered: bool, bu
             }
         } else if matches!(chip, ChipFilter::Aur) {
             Style::default().fg(t.repo_aur).bg(t.bg)
-        } else if matches!(chip, ChipFilter::Flatpak) {
+        } else if matches!(chip, ChipFilter::Flatpak | ChipFilter::Snap) {
             Style::default().fg(t.repo_thirdparty).bg(t.bg)
         } else if let ChipFilter::Repo(r) = chip {
             Style::default().fg(t.repo_color(r)).bg(t.bg)

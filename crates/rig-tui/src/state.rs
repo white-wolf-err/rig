@@ -385,6 +385,7 @@ pub struct SourceStatus {
     pub aur_mode: AurHelperMode,
     pub active_aur_helper: Option<CompactString>,
     pub has_flatpak: bool,
+    pub has_snap: bool,
     pub ignore_missing_aur_helper: bool,
     pub ignore_missing_flatpak: bool,
 }
@@ -440,6 +441,14 @@ impl SourceStatus {
             Some((CompactString::const_new("flatpak:missing"), true))
         }
     }
+
+    #[must_use]
+    pub fn snap_badge(&self) -> Option<(CompactString, bool)> {
+        if !self.populated || !self.has_snap {
+            return None;
+        }
+        Some((CompactString::const_new("snap"), false))
+    }
 }
 
 /// Interactive prompt shown when an optional source (AUR helper or Flatpak) is missing.
@@ -470,6 +479,22 @@ pub struct AurHelperPickerState {
     pub selected: usize,
 }
 
+/// Interactive AUR `PKGBUILD` review and unified-diff modal (`v`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkgbuildModalState {
+    pub pkg_name: String,
+    pub aur_targets: Vec<String>,
+    pub target_idx: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub content: Option<String>,
+    pub previous: Option<String>,
+    pub show_diff: bool,
+    pub scroll_offset: usize,
+    pub return_confirm: Option<Box<ConfirmModalState>>,
+    pub baseline_saved: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
@@ -479,6 +504,7 @@ pub enum ModalState {
     Exec(Box<ExecModalState>),
     MissingSource(MissingSourceModalState),
     AurHelperPicker(AurHelperPickerState),
+    Pkgbuild(Box<PkgbuildModalState>),
 }
 
 /// Precomputed real counts derived from the loaded `Catalog` (recomputed only on data change).
@@ -533,6 +559,7 @@ pub enum ChipFilter {
     Repo(CompactString),
     Aur,
     Flatpak,
+    Snap,
 }
 
 impl ChipFilter {
@@ -549,6 +576,7 @@ impl ChipFilter {
             Self::Repo(repo) => repo.clone(),
             Self::Aur => CompactString::const_new("AUR"),
             Self::Flatpak => CompactString::const_new("Flatpak"),
+            Self::Snap => CompactString::const_new("Snap"),
         }
     }
 }
@@ -609,6 +637,7 @@ pub struct AppState {
     pub aur_catalog_state: AurCatalogState,
     pub has_flatpak: bool,
     pub flatpak_catalog_state: FlatpakCatalogState,
+    pub has_snap: bool,
     pub source_status: SourceStatus,
     pub catalog: Arc<Catalog>,
     pub catalog_id: u64,
@@ -677,6 +706,7 @@ impl AppState {
             aur_catalog_state: AurCatalogState::Idle,
             has_flatpak: false,
             flatpak_catalog_state: FlatpakCatalogState::Idle,
+            has_snap: false,
             source_status: SourceStatus::default(),
             catalog: Arc::new(Catalog::default()),
             catalog_id: 0,
@@ -807,6 +837,9 @@ impl AppState {
                 if self.has_flatpak {
                     chips.push(ChipFilter::Flatpak);
                 }
+                if self.has_snap {
+                    chips.push(ChipFilter::Snap);
+                }
                 if self.counts.total == 0 || self.counts.installed > 0 {
                     chips.push(ChipFilter::Installed);
                 }
@@ -824,6 +857,9 @@ impl AppState {
                         continue;
                     }
                     if self.has_flatpak && repo.repo.eq_ignore_ascii_case("flatpak") {
+                        continue;
+                    }
+                    if self.has_snap && repo.repo.eq_ignore_ascii_case("snap") {
                         continue;
                     }
                     chips.push(ChipFilter::Repo(repo.repo.clone()));

@@ -606,6 +606,18 @@ impl AurHelperKind {
     }
 }
 
+/// Validates an Arch/AUR package name before passing it to external tools or filesystem caches.
+/// Rejects empty names, leading `-`, path separators, `..`, whitespace, and control characters.
+#[must_use]
+pub fn validate_aur_pkg_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'+' | b'-'))
+}
+
 /// Reports which AUR helper binaries are currently installed in `$PATH`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AurHelperAvailability {
@@ -737,6 +749,37 @@ impl AurBackend {
             return Err(BackendError::Command(err_line.to_owned()));
         }
         Ok(parse_aur_search_output(&out.stdout))
+    }
+
+    /// Fetches the raw `PKGBUILD` for an AUR package using `paru`/`yay -Gp -- <name>`.
+    /// Always runs unprivileged with askpass/secret env vars scrubbed (`F-01` / `RT-18`).
+    pub async fn fetch_pkgbuild(
+        &self,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, BackendError> {
+        let trimmed = name.trim();
+        let trimmed = trimmed.strip_prefix("aur/").unwrap_or(trimmed);
+        if !validate_aur_pkg_name(trimmed) {
+            return Err(BackendError::Command(format!(
+                "invalid AUR package name '{trimmed}'"
+            )));
+        }
+        let args = vec![
+            "--color".to_string(),
+            "never".to_string(),
+            "-Gp".to_string(),
+            "--".to_string(),
+            trimmed.to_string(),
+        ];
+        let out = run_capture_scrubbed(&self.cfg.helper_bin, &args, &[0], cancel).await?;
+        let text = out.stdout.trim_start_matches(['\r', '\n']);
+        if text.trim().is_empty() {
+            return Err(BackendError::Command(format!(
+                "no PKGBUILD returned for '{trimmed}'"
+            )));
+        }
+        Ok(text.to_owned())
     }
 
     /// Builds an explicit full native + AUR upgrade command (`paru`/`yay -Syu`),
@@ -1647,5 +1690,18 @@ aur/baz 3.0.0-1 [+1 ~0.00] [Installed]
         assert!(classify_curl_error(28, 500_000, "").contains("stalled after"));
         assert!(classify_curl_error(22, 0, "").contains("HTTP error"));
         assert!(classify_curl_error(35, 0, "").contains("TLS/SSL"));
+    }
+
+    #[test]
+    fn validate_aur_pkg_name_rejects_traversal_and_flags() {
+        assert!(validate_aur_pkg_name("paru-bin"));
+        assert!(validate_aur_pkg_name("lib32-gcc-libs"));
+        assert!(validate_aur_pkg_name("foo+bar_1.0@test"));
+        assert!(!validate_aur_pkg_name(""));
+        assert!(!validate_aur_pkg_name("-Syu"));
+        assert!(!validate_aur_pkg_name("../etc/passwd"));
+        assert!(!validate_aur_pkg_name("aur/paru-bin"));
+        assert!(!validate_aur_pkg_name("foo bar"));
+        assert!(!validate_aur_pkg_name("foo\0bar"));
     }
 }

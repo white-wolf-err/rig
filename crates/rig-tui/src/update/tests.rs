@@ -1174,6 +1174,7 @@ fn missing_source_modal_install_no_ignore_and_helper_toggle() {
         aur_mode: AurHelperMode::Auto,
         active_aur_helper: None,
         has_flatpak: false,
+        has_snap: false,
         ignore_missing_aur_helper: false,
         ignore_missing_flatpak: false,
     };
@@ -1260,6 +1261,7 @@ fn aur_helper_picker_selects_and_persists_or_rejects_off_arch() {
         aur_mode: AurHelperMode::Auto,
         active_aur_helper: Some("paru".into()),
         has_flatpak: true,
+        has_snap: false,
         ignore_missing_aur_helper: false,
         ignore_missing_flatpak: false,
     };
@@ -1275,4 +1277,98 @@ fn aur_helper_picker_selects_and_persists_or_rejects_off_arch() {
     ));
     assert_eq!(arch.source_status.aur_mode, AurHelperMode::Yay);
     assert!(arch.modal.is_none());
+}
+
+#[test]
+fn pkgbuild_modal_opens_from_confirm_toggles_diff_saves_baseline_and_restores_confirm() {
+    let mut state = test_state();
+    state.has_aur_helper = true;
+    let aur_key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "demo-git");
+    let plan = TxPlan {
+        explicit_targets: vec![aur_key.clone()],
+        to_install: vec![aur_key.clone()],
+        ..TxPlan::default()
+    };
+    let req = TxRequest {
+        install: vec![aur_key],
+        remove: Vec::new(),
+        upgrade: false,
+    };
+    state.modal = Some(ModalState::Confirm(Box::new(ConfirmModalState {
+        request: req.clone(),
+        plan: plan.clone(),
+        protected_targets: Vec::new(),
+        confirm_input: tui_input::Input::default(),
+        scroll_offset: 0,
+        default_interactive: false,
+    })));
+
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('v')));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::FetchPkgbuild { name, force_refresh: false }] if name == "demo-git"
+    ));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Pkgbuild(pb)) if pb.loading && pb.return_confirm.is_some()
+    ));
+
+    update(
+        &mut state,
+        Msg::PkgbuildLoaded {
+            name: "demo-git".to_owned(),
+            content: "pkgname=demo-git\npkgver=2.0\n".to_owned(),
+            previous: Some("pkgname=demo-git\npkgver=1.0\n".to_owned()),
+        },
+    );
+    update(&mut state, Msg::Key(KeyEvent::ch('d')));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Pkgbuild(pb)) if pb.show_diff
+    ));
+
+    let eff_save = update(&mut state, Msg::Key(KeyEvent::ch('a')));
+    assert!(matches!(
+        eff_save.as_slice(),
+        [Effect::SavePkgbuildBaseline { name, content }]
+            if name == "demo-git" && content.contains("pkgver=2.0")
+    ));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Pkgbuild(pb)) if pb.baseline_saved
+    ));
+
+    // Closing PKGBUILD returns cleanly to the preserved Confirm modal.
+    update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Confirm(c)) if c.plan == plan && c.request == req
+    ));
+}
+
+#[test]
+fn snap_chip_shows_only_when_installed_and_dedups_repo_chip() {
+    let mut state = test_state();
+    state.repo_counts = vec![rig_core::RepoSummary {
+        backend: BackendId::Snap,
+        repo: "snap".into(),
+        count: 2,
+    }];
+    state.has_snap = true;
+    state.recompute_chips();
+    assert!(state.available_chips.contains(&ChipFilter::Snap));
+    assert!(
+        !state
+            .available_chips
+            .contains(&ChipFilter::Repo("snap".into()))
+    );
+    state.source_status = SourceStatus {
+        populated: true,
+        has_snap: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        state.source_status.snap_badge(),
+        Some(("snap".into(), false))
+    );
 }

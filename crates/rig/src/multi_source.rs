@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rig_backends::{
     ArchBackend, AurBackend, Backend, BackendError, ExecOpts, FlatpakBackend, QueryContext,
-    SourceStamp,
+    SnapBackend, SourceStamp,
 };
 use rig_core::{
     AurHelperMode, BackendId, Catalog, Config, MissingSourceKind, Package, PkgKey, PkgScope,
@@ -406,6 +406,7 @@ fn format_source_tag(key: &PkgKey) -> String {
                 format!("{}/{}{scope}", key.repo, key.name)
             }
         }
+        BackendId::Snap => format!("snap/{}", key.name),
         _ => {
             if key.repo.is_empty() {
                 key.name.to_string()
@@ -439,6 +440,7 @@ pub async fn run_cli_all_search(
     primary: Option<&dyn Backend>,
     aur: Option<&AurBackend>,
     flatpak: Option<&FlatpakBackend>,
+    snap: Option<&SnapBackend>,
     stamps: Vec<SourceStamp>,
     cache_file: Option<&Path>,
     distro_id: &str,
@@ -466,7 +468,14 @@ pub async fn run_cli_all_search(
             None => Ok(Vec::new()),
         }
     };
-    let (native_res, aur_res, flatpak_res) = tokio::join!(native_fut, aur_fut, flatpak_fut);
+    let snap_fut = async {
+        match snap {
+            Some(s) => s.search_snap(query, &cancel).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let (native_res, aur_res, flatpak_res, snap_res) =
+        tokio::join!(native_fut, aur_fut, flatpak_fut, snap_fut);
 
     let mut total = 0usize;
     let mut out = io::stdout().lock();
@@ -535,6 +544,26 @@ pub async fn run_cli_all_search(
         _ => {}
     }
 
+    match snap_res {
+        Ok(pkgs) if !pkgs.is_empty() => {
+            let _ = writeln!(out, "=== Snap ===");
+            for pkg in pkgs.iter().take(40) {
+                let _ = writeln!(
+                    out,
+                    "  {} {} — {}",
+                    format_source_tag(&pkg.key),
+                    pkg.version,
+                    pkg.desc
+                );
+                total += 1;
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "warning: Snap search failed: {err}");
+        }
+        _ => {}
+    }
+
     let _ = writeln!(out, "({total} matches across enabled sources)");
     Ok(())
 }
@@ -559,6 +588,7 @@ pub async fn run_cli_all_list(
     primary: Option<&dyn Backend>,
     aur: Option<&AurBackend>,
     flatpak: Option<&FlatpakBackend>,
+    snap: Option<&SnapBackend>,
     stamps: Vec<SourceStamp>,
     cache_file: Option<&Path>,
     distro_id: &str,
@@ -635,6 +665,22 @@ pub async fn run_cli_all_list(
         }
     }
 
+    if let Some(s) = snap
+        && !opts.orphans
+        && !opts.foreign
+        && let Ok(listed) = s.sync_snapshot(&ctx, &cancel).await
+    {
+        for pkg in &listed.packages {
+            if opts.updates && !pkg.has_update {
+                continue;
+            }
+            if writeln!(out, "snap/{} {}", pkg.key.name, pkg.version).is_err() {
+                return Ok(());
+            }
+            count += 1;
+        }
+    }
+
     let _ = writeln!(out, "({count} packages)");
     Ok(())
 }
@@ -653,6 +699,7 @@ pub async fn run_cli_info_all(
     primary: Option<&dyn Backend>,
     aur: Option<&AurBackend>,
     flatpak: Option<&FlatpakBackend>,
+    snap: Option<&SnapBackend>,
     stamps: Vec<SourceStamp>,
     cache_file: Option<&Path>,
     distro_id: &str,
@@ -667,6 +714,13 @@ pub async fn run_cli_info_all(
         let fp = flatpak.ok_or_else(|| color_eyre::eyre::eyre!("flatpak is not installed"))?;
         let key = PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, rest);
         let detail = fp.inspect(&key, &cancel).await?;
+        print_pkg_detail(&key, detail);
+        return Ok(());
+    }
+    if let Some(rest) = package.strip_prefix("snap/") {
+        let s = snap.ok_or_else(|| color_eyre::eyre::eyre!("snap is not installed"))?;
+        let key = PkgKey::new(BackendId::Snap, "snap", PkgScope::System, rest);
+        let detail = s.inspect(&key, &cancel).await?;
         print_pkg_detail(&key, detail);
         return Ok(());
     }
@@ -707,9 +761,20 @@ pub async fn run_cli_info_all(
             found_any = true;
         }
     }
+    if let Some(s) = snap {
+        let key = PkgKey::new(BackendId::Snap, "snap", PkgScope::System, package);
+        if let Ok(detail) = s.inspect(&key, &cancel).await {
+            if found_any {
+                println!();
+            }
+            println!("=== Snap ===");
+            print_pkg_detail(&key, detail);
+            found_any = true;
+        }
+    }
     if !found_any {
         return Err(color_eyre::eyre::eyre!(
-            "Package '{package}' was not found in official repos, AUR, or Flatpak."
+            "Package '{package}' was not found in official repos, AUR, Flatpak, or Snap."
         ));
     }
     Ok(())
@@ -854,6 +919,7 @@ pub async fn run_cli_install_all(
     let mut native_targets = Vec::new();
     let mut aur_targets = Vec::new();
     let mut flatpak_targets = Vec::new();
+    let mut snap_targets = Vec::new();
 
     for raw in packages {
         if let Some(name) = raw.strip_prefix("aur/") {
@@ -867,6 +933,10 @@ pub async fn run_cli_install_all(
                 PkgScope::System,
                 app_id,
             ));
+            continue;
+        }
+        if let Some(name) = raw.strip_prefix("snap/") {
+            snap_targets.push(PkgKey::new(BackendId::Snap, "snap", PkgScope::System, name));
             continue;
         }
         if let Some((repo, name)) = raw.split_once('/') {
@@ -971,6 +1041,7 @@ pub async fn run_cli_install_all(
             match key.backend {
                 BackendId::Aur => aur_targets.push(key),
                 BackendId::Flatpak => flatpak_targets.push(key),
+                BackendId::Snap => snap_targets.push(key),
                 _ => native_targets.push(key),
             }
         }
@@ -1034,6 +1105,33 @@ pub async fn run_cli_install_all(
             cfg,
             TxRequest {
                 install: flatpak_targets,
+                remove: Vec::new(),
+                upgrade: false,
+            },
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+        if exit_code != 0 {
+            return Ok(CliTxOutcome {
+                exit_code,
+                executed,
+            });
+        }
+    }
+    if !snap_targets.is_empty() {
+        let s = backends
+            .snap
+            .as_deref()
+            .ok_or_else(|| color_eyre::eyre::eyre!("snap is not installed"))?;
+        let outcome = run_cli_non_arch_tx(
+            s,
+            None,
+            state_dir,
+            cfg,
+            TxRequest {
+                install: snap_targets,
                 remove: Vec::new(),
                 upgrade: false,
             },
@@ -1369,6 +1467,29 @@ pub async fn run_cli_update_all(
     if let Some(fp) = &backends.flatpak {
         let outcome = run_cli_flatpak_tx(
             fp,
+            state_dir,
+            cfg,
+            TxRequest {
+                install: Vec::new(),
+                remove: Vec::new(),
+                upgrade: true,
+            },
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+        if exit_code != 0 {
+            return Ok(CliTxOutcome {
+                exit_code,
+                executed,
+            });
+        }
+    }
+    if let Some(s) = &backends.snap {
+        let outcome = run_cli_non_arch_tx(
+            s.as_ref(),
+            None,
             state_dir,
             cfg,
             TxRequest {

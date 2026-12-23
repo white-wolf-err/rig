@@ -19,6 +19,7 @@ fn pty_auth_does_not_drop_noninteractive_pm_flags() {
         zypper: None,
         apk: None,
         flatpak: None,
+        snap: None,
         aur_scoped: false,
     };
     let plan = TxPlan {
@@ -62,6 +63,7 @@ fn pure_aur_plan_steps_do_not_require_root_elevation() {
         zypper: None,
         apk: None,
         flatpak: None,
+        snap: None,
         aur_scoped: true,
     };
     let plan = TxPlan {

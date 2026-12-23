@@ -18,11 +18,11 @@ use crate::search::filter_indices_with_chip;
 use crate::state::{
     AppState, AurCatalogState, AurHelperPickerState, ChipFilter, ConfirmModalState, ExecCompletion,
     ExecModalState, FlatpakCatalogState, FocusPane, MissingSourceModalState, ModalState,
-    PasswordBuffer, PasswordModalState, RemoveFilter, SourceStatus,
+    PasswordBuffer, PasswordModalState, PkgbuildModalState, RemoveFilter, SourceStatus,
 };
 use crate::view::{
     HitTarget, LayoutBreakpoint, confirm_max_scroll, detail_max_scroll, hit_test,
-    point_in_detail_pane,
+    pkgbuild_max_scroll, point_in_detail_pane,
 };
 
 mod actions;
@@ -36,7 +36,7 @@ use modals::encode_key_for_pty;
 use modals::{
     handle_aur_helper_picker_key, handle_confirm_modal_key, handle_detail_overlay_key,
     handle_exec_modal_key, handle_missing_source_modal_key, handle_password_modal_key,
-    scroll_detail_by,
+    handle_pkgbuild_modal_key, scroll_detail_by,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +101,15 @@ pub enum Msg {
     FlatpakCatalogFailed {
         reason: String,
     },
+    PkgbuildLoaded {
+        name: String,
+        content: String,
+        previous: Option<String>,
+    },
+    PkgbuildFailed {
+        name: String,
+        reason: String,
+    },
     SourceStatusUpdated(SourceStatus),
     OpenMissingSourcePrompt {
         kind: MissingSourceKind,
@@ -153,6 +162,14 @@ pub enum Effect {
     },
     LoadFlatpakCatalog {
         force_refresh: bool,
+    },
+    FetchPkgbuild {
+        name: String,
+        force_refresh: bool,
+    },
+    SavePkgbuildBaseline {
+        name: String,
+        content: String,
     },
     RefreshCatalog,
     PlanTransaction(TxRequest),
@@ -213,6 +230,18 @@ impl fmt::Debug for Effect {
             Self::LoadFlatpakCatalog { force_refresh } => f
                 .debug_struct("LoadFlatpakCatalog")
                 .field("force_refresh", force_refresh)
+                .finish(),
+            Self::FetchPkgbuild {
+                name,
+                force_refresh,
+            } => f
+                .debug_struct("FetchPkgbuild")
+                .field("name", name)
+                .field("force_refresh", force_refresh)
+                .finish(),
+            Self::SavePkgbuildBaseline { name, .. } => f
+                .debug_struct("SavePkgbuildBaseline")
+                .field("name", name)
                 .finish(),
             Self::RefreshCatalog => f.write_str("RefreshCatalog"),
             Self::PlanTransaction(req) => f.debug_tuple("PlanTransaction").field(req).finish(),
@@ -395,6 +424,7 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
         Msg::SourceStatusUpdated(status) => {
             state.has_aur_helper = status.active_aur_helper.is_some();
             state.has_flatpak = status.has_flatpak;
+            state.has_snap = status.has_snap;
             state.source_status = status;
             state.recompute_chips();
             state.dirty = true;
@@ -574,6 +604,32 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.status_notice = Some(format!("Flatpak: {reason}"));
             state.dirty = true;
         }
+        Msg::PkgbuildLoaded {
+            name,
+            content,
+            previous,
+        } => {
+            if let Some(ModalState::Pkgbuild(pb)) = &mut state.modal
+                && pb.pkg_name == name
+            {
+                pb.loading = false;
+                pb.error = None;
+                pb.content = Some(content);
+                pb.previous = previous;
+                pb.baseline_saved = false;
+                pb.scroll_offset = 0;
+                state.dirty = true;
+            }
+        }
+        Msg::PkgbuildFailed { name, reason } => {
+            if let Some(ModalState::Pkgbuild(pb)) = &mut state.modal
+                && pb.pkg_name == name
+            {
+                pb.loading = false;
+                pb.error = Some(reason);
+                state.dirty = true;
+            }
+        }
         Msg::SpinnerTick => {
             let busy = state.catalog_loading
                 || state.search_running
@@ -582,7 +638,8 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                 || matches!(
                     state.flatpak_catalog_state,
                     FlatpakCatalogState::Loading { .. }
-                );
+                )
+                || matches!(&state.modal, Some(ModalState::Pkgbuild(p)) if p.loading);
             if busy && !state.reduced_motion {
                 state.spinner_frame = state.spinner_frame.wrapping_add(1);
                 state.dirty = true;
@@ -738,6 +795,10 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                 handle_aur_helper_picker_key(state, key, &mut effects);
                 return effects;
             }
+            if matches!(state.modal, Some(ModalState::Pkgbuild(_))) {
+                handle_pkgbuild_modal_key(state, key, &mut effects);
+                return effects;
+            }
 
             let in_search = state.focus == FocusPane::Search;
             let has_modal = state.modal.is_some();
@@ -849,6 +910,23 @@ fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent, effects: &mut Vec
                 Some(ModalState::DetailOverlay) => {
                     let delta = if down { 2 } else { -2 };
                     scroll_detail_by(state, delta);
+                }
+                Some(ModalState::Pkgbuild(_)) => {
+                    let max_scroll = match &state.modal {
+                        Some(ModalState::Pkgbuild(pb)) => pkgbuild_max_scroll(state, pb),
+                        _ => 0,
+                    };
+                    if let Some(ModalState::Pkgbuild(pb)) = &mut state.modal {
+                        let next = if down {
+                            pb.scroll_offset.saturating_add(3).min(max_scroll)
+                        } else {
+                            pb.scroll_offset.saturating_sub(3)
+                        };
+                        if next != pb.scroll_offset {
+                            pb.scroll_offset = next;
+                            state.dirty = true;
+                        }
+                    }
                 }
                 Some(
                     ModalState::Help

@@ -152,6 +152,45 @@ pub(super) fn apply_action(state: &mut AppState, action: Action, effects: &mut V
             }));
             state.dirty = true;
         }
+        Action::ViewPkgbuild => {
+            let Some((_, pkg)) = state.selected_package() else {
+                state.status_notice =
+                    Some("Select an AUR package to view its PKGBUILD.".to_owned());
+                state.dirty = true;
+                return;
+            };
+            if pkg.key.backend != BackendId::Aur {
+                state.status_notice =
+                    Some("PKGBUILD review is available for AUR packages.".to_owned());
+                state.dirty = true;
+                return;
+            }
+            if !state.has_aur_helper {
+                state.status_notice =
+                    Some("No AUR helper (paru/yay) available to fetch PKGBUILD.".to_owned());
+                state.dirty = true;
+                return;
+            }
+            let name = pkg.key.name.to_string();
+            state.modal = Some(ModalState::Pkgbuild(Box::new(PkgbuildModalState {
+                pkg_name: name.clone(),
+                aur_targets: vec![name.clone()],
+                target_idx: 0,
+                loading: true,
+                error: None,
+                content: None,
+                previous: None,
+                show_diff: false,
+                scroll_offset: 0,
+                return_confirm: None,
+                baseline_saved: false,
+            })));
+            state.dirty = true;
+            effects.push(Effect::FetchPkgbuild {
+                name,
+                force_refresh: false,
+            });
+        }
         Action::CopyPackageName => {
             if !state.terminal_osc52 {
                 state.status_notice = Some("Clipboard copy disabled in config.".to_owned());

@@ -16,7 +16,8 @@ All notable changes to `rig` are documented in this file.
 - Privilege isolation: Unix-socket `SUDO_ASKPASS` (`SecretString`, `SO_PEERCRED`), `doas` PTY fallback, `sudo-rs` compatibility, and scrubbed askpass env vars for AUR helpers and remote metadata loaders.
 - Distro backends verified across a 7-distro rootless `podman` matrix:
   - **Arch (`pacman`)**: `expac`/`-Si`/`-Sl`, `-Q*`, `checkupdates`/`-Qu`, `pacman-conf`, `/proc` lock checks, partial-upgrade prevention (`no -Sy <pkg>`).
-  - **AUR (`paru`/`yay`)**: lazy `-Qm`/`-Qe`, on-demand `-Ssa`, `-Sia` with `-Qi` fallback, mixed native-before-AUR ordering, helper picker (`A` / `--aur-helper`), and lazy full `aur-catalog.rkyv` loader with HTTP `ETag`/`304`, real byte progress, and offline/mid-download stale-cache fallback.
+  - **AUR (`paru`/`yay`)**: lazy `-Qm`/`-Qe`, on-demand `-Ssa`, `-Sia` with `-Qi` fallback, mixed native-before-AUR ordering, helper picker (`A` / `--aur-helper`), lazy full `aur-catalog.rkyv` loader with HTTP `ETag`/`304`, real byte progress, offline/mid-download stale-cache fallback, and `PKGBUILD` review/diff viewer (`v` in list and Confirm modal, unified diff vs saved `0700`/`0600` baseline under `$XDG_STATE_HOME/rig/pkgbuilds/`, factual pattern notes).
+  - **Snap (`snapd`)**: `SnapBackend` (`snap list`/`find`/`info`/`refresh --list`, dynamic column parsing, automatic `--classic` detection with non-sandboxed warning, protected base snaps, `needs_root: true`, honest indeterminate progress, opportunistic `Snap` chip and CLI `--backend snap` / `--all` routing). Unit-tested; live `snapd` PTY capture pending.
   - **Debian/Ubuntu (`apt`)**: `dpkg-query`/`apt-cache`/`apt-mark`/`apt-get -s`, `APT::Status-Fd=3` private FIFO, live `pmconffile:` capture, phased-update / reboot-required helpers, `fcntl(F_GETLK)` locks, verified with `sudo-rs`.
   - **Fedora/Rocky (`dnf5`/`dnf4`)**: `dnf5 check-upgrade --json`, `--assumeno` solver plans, honest indeterminate progress, `fcntl(F_GETLK)` locks; both `dnf5` and `dnf4` verified.
   - **Alpine (`apk-tools 3.x`)**: `ApkBackend` with simulate/list/info/upgradable parsers.
@@ -32,4 +33,5 @@ All notable changes to `rig` are documented in this file.
 
 ### Security & Verification
 - SIMD `crc32fast` + `rkyv::access` (`bytecheck`) atomic cache validation (`RIGCAT02`), `find_in_path` (`EXEC_OK`), `cargo deny check`, `cargo audit`, CI honesty/purity gate, compiled-binary `e2e_tui` PTY test, and static `x86_64-unknown-linux-musl` binary verification.
-- Still unverified / deferred: live AUR build/install PTY capture, live Flatpak install mutation, `snapd` backend, `PKGBUILD` diff/review UI, and `aarch64` CI build job.
+- Fixed `rt04` PTY drain test race on POSIX `dash` by setting `trap '' HUP` before background subshell fork.
+- Still unverified / deferred: live AUR build/install PTY capture, live Flatpak install mutation, live `snapd` PTY capture, and `aarch64` CI build job.

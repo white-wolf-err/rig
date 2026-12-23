@@ -31,12 +31,18 @@ pub(super) fn spawn_plan(services: &mut LoopServices, req: TxRequest, catalog: A
 
     let arch = services.backends.arch.clone();
     let flatpak = services.backends.flatpak.clone();
+    let snap = services.backends.snap.clone();
     let has_aur = req.install.iter().any(|k| k.backend == BackendId::Aur);
     let has_flatpak = req
         .install
         .iter()
         .chain(req.remove.iter())
         .any(|k| k.backend == BackendId::Flatpak);
+    let has_snap = req
+        .install
+        .iter()
+        .chain(req.remove.iter())
+        .any(|k| k.backend == BackendId::Snap);
     let tx = services.msg_tx.clone();
 
     tokio::spawn(async move {
@@ -51,18 +57,22 @@ pub(super) fn spawn_plan(services: &mut LoopServices, req: TxRequest, catalog: A
             None
         };
 
-        let result = if has_aur || has_flatpak {
+        let result = if has_aur || has_flatpak || has_snap {
             let native_req = TxRequest {
                 install: req
                     .install
                     .iter()
-                    .filter(|k| k.backend != BackendId::Aur && k.backend != BackendId::Flatpak)
+                    .filter(|k| {
+                        k.backend != BackendId::Aur
+                            && k.backend != BackendId::Flatpak
+                            && k.backend != BackendId::Snap
+                    })
                     .cloned()
                     .collect(),
                 remove: req
                     .remove
                     .iter()
-                    .filter(|k| k.backend != BackendId::Flatpak)
+                    .filter(|k| k.backend != BackendId::Flatpak && k.backend != BackendId::Snap)
                     .cloned()
                     .collect(),
                 upgrade: req.upgrade,
@@ -122,6 +132,33 @@ pub(super) fn spawn_plan(services: &mut LoopServices, req: TxRequest, catalog: A
                     Err(err) => p.conflicts.push(err.to_string()),
                 }
             }
+            if has_snap && let Some(s) = &snap {
+                let snap_req = TxRequest {
+                    install: req
+                        .install
+                        .iter()
+                        .filter(|k| k.backend == BackendId::Snap)
+                        .cloned()
+                        .collect(),
+                    remove: req
+                        .remove
+                        .iter()
+                        .filter(|k| k.backend == BackendId::Snap)
+                        .cloned()
+                        .collect(),
+                    upgrade: false,
+                };
+                match s.plan_tx(&snap_req, &cancel).await {
+                    Ok(snap_plan) => {
+                        p.explicit_targets.extend(snap_plan.explicit_targets);
+                        p.to_install.extend(snap_plan.to_install);
+                        p.to_remove.extend(snap_plan.to_remove);
+                        p.conflicts.extend(snap_plan.conflicts);
+                        p.warnings.extend(snap_plan.warnings);
+                    }
+                    Err(err) => p.conflicts.push(err.to_string()),
+                }
+            }
             Ok(p)
         } else {
             primary.plan_tx(&req, &cancel).await
@@ -174,36 +211,54 @@ pub(super) fn build_steps_for_plan(
         .chain(plan.to_upgrade.iter())
         .chain(plan.to_remove.iter())
         .any(|k| k.backend == BackendId::Flatpak);
+    let has_snap = plan
+        .to_install
+        .iter()
+        .chain(plan.to_upgrade.iter())
+        .chain(plan.to_remove.iter())
+        .any(|k| k.backend == BackendId::Snap);
     let opts = ExecOpts {
         interactive: pm_interactive,
         no_color,
     };
 
-    if has_aur || has_flatpak {
+    if has_aur || has_flatpak || has_snap {
         let mut steps = Vec::new();
         let native_plan = TxPlan {
             explicit_targets: plan
                 .explicit_targets
                 .iter()
-                .filter(|k| k.backend != BackendId::Aur && k.backend != BackendId::Flatpak)
+                .filter(|k| {
+                    k.backend != BackendId::Aur
+                        && k.backend != BackendId::Flatpak
+                        && k.backend != BackendId::Snap
+                })
                 .cloned()
                 .collect(),
             to_install: plan
                 .to_install
                 .iter()
-                .filter(|k| k.backend != BackendId::Aur && k.backend != BackendId::Flatpak)
+                .filter(|k| {
+                    k.backend != BackendId::Aur
+                        && k.backend != BackendId::Flatpak
+                        && k.backend != BackendId::Snap
+                })
                 .cloned()
                 .collect(),
             to_upgrade: plan
                 .to_upgrade
                 .iter()
-                .filter(|k| k.backend != BackendId::Aur && k.backend != BackendId::Flatpak)
+                .filter(|k| {
+                    k.backend != BackendId::Aur
+                        && k.backend != BackendId::Flatpak
+                        && k.backend != BackendId::Snap
+                })
                 .cloned()
                 .collect(),
             to_remove: plan
                 .to_remove
                 .iter()
-                .filter(|k| k.backend != BackendId::Flatpak)
+                .filter(|k| k.backend != BackendId::Flatpak && k.backend != BackendId::Snap)
                 .cloned()
                 .collect(),
             ..TxPlan::default()
@@ -298,6 +353,48 @@ pub(super) fn build_steps_for_plan(
                     is_apt_fifo: false,
                     cmd,
                     plan_slice: fp_plan.clone(),
+                });
+            }
+        }
+        if has_snap {
+            let s = backends
+                .snap
+                .as_ref()
+                .ok_or_else(|| "snap is not installed".to_owned())?;
+            let snap_plan = TxPlan {
+                explicit_targets: plan
+                    .explicit_targets
+                    .iter()
+                    .filter(|k| k.backend == BackendId::Snap)
+                    .cloned()
+                    .collect(),
+                to_install: plan
+                    .to_install
+                    .iter()
+                    .filter(|k| k.backend == BackendId::Snap)
+                    .cloned()
+                    .collect(),
+                to_upgrade: plan
+                    .to_upgrade
+                    .iter()
+                    .filter(|k| k.backend == BackendId::Snap)
+                    .cloned()
+                    .collect(),
+                to_remove: plan
+                    .to_remove
+                    .iter()
+                    .filter(|k| k.backend == BackendId::Snap)
+                    .cloned()
+                    .collect(),
+                ..TxPlan::default()
+            };
+            for cmd in s.build_tx_commands(&snap_plan, &opts) {
+                steps.push(PendingStep {
+                    pm_interactive: false,
+                    pty_interactive: true,
+                    is_apt_fifo: false,
+                    cmd,
+                    plan_slice: snap_plan.clone(),
                 });
             }
         }

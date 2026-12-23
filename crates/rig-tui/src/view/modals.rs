@@ -304,6 +304,17 @@ pub(super) fn render_confirm_modal(
             Span::styled("i", t.keycap_style(false)),
             Span::styled(" Interactive PTY   ", t.muted_style()),
         ];
+        let has_aur = confirm
+            .plan
+            .to_install
+            .iter()
+            .chain(confirm.plan.to_upgrade.iter())
+            .chain(confirm.plan.explicit_targets.iter())
+            .any(|k| k.backend == BackendId::Aur);
+        if has_aur {
+            hints.push(Span::styled("v", t.keycap_style(false)));
+            hints.push(Span::styled(" PKGBUILD   ", t.muted_style()));
+        }
         if max_scroll > 0 {
             let arrow_lbl = if is_ascii(state) {
                 "Up/Down"
@@ -884,4 +895,341 @@ pub(super) fn render_aur_helper_picker_modal(
         Style::default().fg(t.text_muted),
     )));
     Paragraph::new(lines).render(inner, buf);
+}
+
+fn build_pkgbuild_lines(state: &AppState, pb: &PkgbuildModalState) -> Vec<Line<'static>> {
+    let t = &state.theme;
+    let Some(content) = pb.content.as_deref() else {
+        return Vec::new();
+    };
+    if pb.show_diff {
+        let Some(prev) = pb.previous.as_deref() else {
+            return vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    format!(
+                        "No previously saved PKGBUILD baseline for '{}'.",
+                        pb.pkg_name
+                    ),
+                    Style::default().fg(t.warning),
+                )),
+                Line::from(Span::styled(
+                    "Press [a] to save this version as the baseline for future diffs, or [d] for full source.",
+                    t.muted_style(),
+                )),
+            ];
+        };
+        let diff = crate::pkgbuild::compute_unified_diff(prev, content, 3);
+        if diff.lines.is_empty() {
+            return vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "No changes since last saved PKGBUILD baseline.",
+                    Style::default().fg(t.success),
+                )),
+                Line::from(Span::styled(
+                    "Press [d] to view the full PKGBUILD source.",
+                    t.muted_style(),
+                )),
+            ];
+        }
+        let mut out = Vec::with_capacity(diff.lines.len() + 2);
+        let summary = if diff.truncated {
+            format!(
+                "+{} / -{} lines (large file: replacement block)",
+                diff.added, diff.removed
+            )
+        } else {
+            format!(
+                "+{} / -{} lines vs saved baseline",
+                diff.added, diff.removed
+            )
+        };
+        out.push(Line::from(Span::styled(
+            summary,
+            Style::default().fg(t.info),
+        )));
+        out.push(Line::raw(""));
+        for dl in diff.lines {
+            match dl.kind {
+                crate::pkgbuild::DiffLineKind::HunkHeader => {
+                    out.push(Line::from(Span::styled(
+                        dl.text,
+                        Style::default().fg(t.info).add_modifier(Modifier::BOLD),
+                    )));
+                }
+                crate::pkgbuild::DiffLineKind::Added => {
+                    let ln = dl
+                        .new_lineno
+                        .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+                    out.push(Line::from(vec![
+                        Span::styled(format!("    {ln} "), t.muted_style()),
+                        Span::styled(format!("+{}", dl.text), Style::default().fg(t.success)),
+                    ]));
+                }
+                crate::pkgbuild::DiffLineKind::Removed => {
+                    let ln = dl
+                        .old_lineno
+                        .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+                    out.push(Line::from(vec![
+                        Span::styled(format!("{ln}      "), t.muted_style()),
+                        Span::styled(format!("-{}", dl.text), Style::default().fg(t.danger)),
+                    ]));
+                }
+                crate::pkgbuild::DiffLineKind::Context => {
+                    let oln = dl
+                        .old_lineno
+                        .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+                    let nln = dl
+                        .new_lineno
+                        .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+                    out.push(Line::from(vec![
+                        Span::styled(format!("{oln} {nln} "), t.muted_style()),
+                        Span::styled(format!(" {}", dl.text), Style::default().fg(t.text)),
+                    ]));
+                }
+            }
+        }
+        return out;
+    }
+
+    let mut out = Vec::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let lineno = format!("{:>4} ", idx + 1);
+        let trimmed = raw_line.trim_start();
+        let line_span = if trimmed.starts_with('#') {
+            Span::styled(raw_line.to_owned(), t.muted_style())
+        } else if (trimmed.contains("()") && trimmed.ends_with('{'))
+            || matches!(
+                trimmed.split('(').next(),
+                Some("prepare" | "build" | "check" | "package" | "pkgver")
+            ) && trimmed.contains("()")
+        {
+            Span::styled(
+                raw_line.to_owned(),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            )
+        } else if let Some((k, v)) = raw_line.split_once('=')
+            && !k.is_empty()
+            && !k.trim().contains(' ')
+            && k.trim()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            out.push(Line::from(vec![
+                Span::styled(lineno, t.muted_style()),
+                Span::styled(format!("{k}="), Style::default().fg(t.info)),
+                Span::styled(v.to_owned(), Style::default().fg(t.text)),
+            ]));
+            continue;
+        } else {
+            Span::styled(raw_line.to_owned(), Style::default().fg(t.text))
+        };
+        out.push(Line::from(vec![
+            Span::styled(lineno, t.muted_style()),
+            line_span,
+        ]));
+    }
+    out
+}
+
+fn pkgbuild_popup_rect(area: Rect) -> Rect {
+    let h = area.height.saturating_sub(2).clamp(10, 36);
+    centered_rect(92, h, area)
+}
+
+/// Computes the maximum vertical scroll offset for an open `PkgbuildModalState`.
+#[must_use]
+pub fn pkgbuild_max_scroll(state: &AppState, pb: &PkgbuildModalState) -> usize {
+    if state.viewport.0 == 0 || state.viewport.1 == 0 {
+        return 0;
+    }
+    let area = Rect::new(0, 0, state.viewport.0, state.viewport.1);
+    let popup = pkgbuild_popup_rect(area);
+    let inner = rect_inner_padded(popup, 1);
+    if inner.width == 0 || inner.height <= 4 {
+        return 0;
+    }
+    let header_h = if pb.content.is_some() { 2u16 } else { 0u16 };
+    let body_h = usize::from(inner.height.saturating_sub(header_h + 2));
+    if body_h == 0 {
+        return 0;
+    }
+    let lines = build_pkgbuild_lines(state, pb);
+    wrapped_line_count(&lines, inner.width).saturating_sub(body_h)
+}
+
+pub(super) fn render_pkgbuild_modal(
+    state: &AppState,
+    pb: &PkgbuildModalState,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let popup = pkgbuild_popup_rect(area);
+    Clear.render(popup, buf);
+
+    let t = &state.theme;
+    let mode_lbl = if pb.show_diff { "DIFF" } else { "SOURCE" };
+    let multi_lbl = if pb.aur_targets.len() > 1 {
+        format!(" [{}/{}]", pb.target_idx + 1, pb.aur_targets.len())
+    } else {
+        String::new()
+    };
+    let title = format!(" PKGBUILD: {}{multi_lbl} [{mode_lbl}] ", pb.pkg_name);
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(t.repo_aur).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(border_type(state))
+        .border_style(t.border_style(true))
+        .style(t.surface_style())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let footer_h = 2u16.min(inner.height);
+    let header_h = if pb.content.is_some() && inner.height > 4 {
+        2u16
+    } else {
+        0u16
+    };
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_h),
+            Constraint::Min(1),
+            Constraint::Length(footer_h),
+        ])
+        .split(inner);
+
+    if header_h > 0
+        && let Some(content) = pb.content.as_deref()
+    {
+        let notes = crate::pkgbuild::scan_pkgbuild_notes(content);
+        let mut top_spans = vec![Span::styled(
+            format!(
+                "{} Review carefully {} PKGBUILDs run shell code as your user.",
+                state.icons.warning,
+                em_dash(state)
+            ),
+            Style::default().fg(t.warning),
+        )];
+        if pb.baseline_saved {
+            top_spans.push(Span::styled(
+                "   [baseline saved]",
+                Style::default().fg(t.success).add_modifier(Modifier::BOLD),
+            ));
+        }
+        let note_line = if notes.is_empty() {
+            Line::from(Span::styled(
+                "No flagged shell patterns matched (still review manually).",
+                t.muted_style(),
+            ))
+        } else {
+            let preview: Vec<String> = notes
+                .iter()
+                .take(4)
+                .map(|n| format!("L{}: {}", n.lineno, n.label))
+                .collect();
+            let extra = if notes.len() > 4 {
+                format!(" (+{} more)", notes.len() - 4)
+            } else {
+                String::new()
+            };
+            Line::from(Span::styled(
+                format!(
+                    "Review notes ({}): {}{extra}",
+                    notes.len(),
+                    preview.join(", ")
+                ),
+                Style::default().fg(t.danger),
+            ))
+        };
+        Paragraph::new(vec![Line::from(top_spans), note_line]).render(sections[0], buf);
+    }
+
+    if pb.loading {
+        let spinner = if state.reduced_motion {
+            state.icons.reduced_motion_busy
+        } else {
+            state.icons.spinner_frames[state.spinner_frame % state.icons.spinner_frames.len()]
+        };
+        Paragraph::new(vec![
+            Line::raw(""),
+            Line::from(vec![
+                Span::styled(format!(" {spinner} "), Style::default().fg(t.info)),
+                Span::styled(
+                    format!("Fetching PKGBUILD for '{}'...", pb.pkg_name),
+                    Style::default().fg(t.text),
+                ),
+            ]),
+        ])
+        .render(sections[1], buf);
+    } else if let Some(err) = &pb.error {
+        Paragraph::new(vec![
+            Line::raw(""),
+            Line::from(Span::styled(
+                format!("{} {err}", state.icons.warning),
+                Style::default().fg(t.danger),
+            )),
+            Line::from(Span::styled(
+                "Press [r] to retry or [Esc] to close.",
+                t.muted_style(),
+            )),
+        ])
+        .wrap(Wrap { trim: false })
+        .render(sections[1], buf);
+    } else {
+        let lines = build_pkgbuild_lines(state, pb);
+        let body_h = usize::from(sections[1].height);
+        let max_scroll = wrapped_line_count(&lines, sections[1].width).saturating_sub(body_h);
+        let scroll = pb.scroll_offset.min(max_scroll);
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0))
+            .render(sections[1], buf);
+    }
+
+    let rule_ch = hrule_char(state);
+    let mut hints = vec![
+        Span::styled("j/k", t.keycap_style(false)),
+        Span::styled(" Scroll  ", t.muted_style()),
+        Span::styled("d", t.keycap_style(false)),
+        Span::styled(
+            if pb.show_diff { " Source  " } else { " Diff  " },
+            t.muted_style(),
+        ),
+        Span::styled("a", t.keycap_style(false)),
+        Span::styled(" Save baseline  ", t.muted_style()),
+        Span::styled("r", t.keycap_style(false)),
+        Span::styled(" Refetch  ", t.muted_style()),
+        Span::styled("y", t.keycap_style(false)),
+        Span::styled(" Copy  ", t.muted_style()),
+    ];
+    if pb.aur_targets.len() > 1 {
+        hints.push(Span::styled("[/]", t.keycap_style(false)));
+        hints.push(Span::styled(" Pkg  ", t.muted_style()));
+    }
+    hints.push(Span::styled("Esc", t.keycap_style(false)));
+    hints.push(Span::styled(
+        if pb.return_confirm.is_some() {
+            " Back"
+        } else {
+            " Close"
+        },
+        t.muted_style(),
+    ));
+    let footer_lines = vec![
+        Line::from(Span::styled(
+            rule_ch.repeat(usize::from(sections[2].width)),
+            Style::default().fg(t.border),
+        )),
+        Line::from(hints),
+    ];
+    Paragraph::new(footer_lines).render(sections[2], buf);
 }

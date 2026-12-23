@@ -597,10 +597,34 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
     if state.filtered.is_empty() {
         let mut lines = vec![header_line, divider_line, Line::raw("")];
 
-        if matches!(state.active_chip, ChipFilter::Aur | ChipFilter::Flatpak) {
+        if matches!(
+            state.active_chip,
+            ChipFilter::Aur | ChipFilter::Flatpak | ChipFilter::Snap
+        ) {
             let banner = catalog_banner_lines(state, inner_w);
             if !banner.is_empty() {
                 lines.extend(banner);
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .render(inner, buf);
+                return;
+            }
+            if matches!(state.active_chip, ChipFilter::Snap) {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {} ", state.icons.pending),
+                        Style::default().fg(t.repo_thirdparty),
+                    ),
+                    Span::styled(
+                        "Snap Store is queried on demand.",
+                        Style::default().fg(t.text),
+                    ),
+                ]));
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "    Press / and type 2+ characters to search Snap packages.",
+                    t.muted_style(),
+                )));
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: false })
                     .render(inner, buf);

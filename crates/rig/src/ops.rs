@@ -170,6 +170,57 @@ pub fn check_stale_active_run(state_dir: Option<&Path>) -> Option<String> {
     ))
 }
 
+/// Reads the previously saved PKGBUILD baseline for `name` (if any), refusing symlinks.
+#[must_use]
+pub fn read_pkgbuild_baseline(state_dir: Option<&Path>, name: &str) -> Option<String> {
+    let dir = state_dir?;
+    if !rig_backends::validate_aur_pkg_name(name) {
+        return None;
+    }
+    let path = dir.join("pkgbuilds").join(format!("{name}.PKGBUILD"));
+    let fd = rustix::fs::open(&path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty()).ok()?;
+    let mut f = File::from(fd);
+    let mut out = String::new();
+    f.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+/// Atomically persists a reviewed PKGBUILD baseline under `$XDG_STATE_HOME/rig/pkgbuilds/` (`0700`/`0600`).
+pub fn save_pkgbuild_baseline(
+    state_dir: Option<&Path>,
+    name: &str,
+    content: &str,
+) -> io::Result<()> {
+    let Some(dir) = state_dir else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no state directory available",
+        ));
+    };
+    if !rig_backends::validate_aur_pkg_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid AUR package name '{name}'"),
+        ));
+    }
+    let pb_dir = dir.join("pkgbuilds");
+    ensure_state_dir(&pb_dir);
+    let dest = pb_dir.join(format!("{name}.PKGBUILD"));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".pkgbuild.")
+        .tempfile_in(&pb_dir)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(content.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Reads recent transaction history from `history.jsonl`.
 pub fn run_cli_history(
     state_dir: Option<&Path>,
@@ -441,6 +492,9 @@ pub async fn run_cli_doctor(
             "installed": backends.flatpak.is_some(),
             "ignored": cfg.general.ignore_missing_flatpak,
         },
+        "snap": {
+            "installed": backends.snap.is_some(),
+        },
         "pacman_conf": pacman_conf.as_ref().map(|pc| json!({
             "db_path": pc.db_path,
             "cache_dirs": pc.cache_dirs,
@@ -502,6 +556,9 @@ pub async fn run_cli_doctor(
         },
         cfg.general.ignore_missing_flatpak
     );
+    if backends.snap.is_some() {
+        println!("  snap        : installed");
+    }
     println!("  locks       :");
     for l in lock_reports {
         println!(

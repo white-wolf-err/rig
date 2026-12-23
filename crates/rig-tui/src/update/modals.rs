@@ -276,6 +276,50 @@ pub(super) fn handle_confirm_modal_key(
         return;
     }
 
+    if key.code == KeyCode::Char('v')
+        && key.modifiers == KeyModifiers::NONE
+        && !confirm.requires_confirm_word()
+    {
+        let mut aur_targets: Vec<String> = Vec::new();
+        for k in confirm
+            .plan
+            .to_install
+            .iter()
+            .chain(confirm.plan.to_upgrade.iter())
+            .chain(confirm.plan.explicit_targets.iter())
+        {
+            if k.backend == BackendId::Aur {
+                let s = k.name.to_string();
+                if !aur_targets.contains(&s) {
+                    aur_targets.push(s);
+                }
+            }
+        }
+        if !aur_targets.is_empty() {
+            let first = aur_targets[0].clone();
+            let saved = confirm.clone();
+            state.modal = Some(ModalState::Pkgbuild(Box::new(PkgbuildModalState {
+                pkg_name: first.clone(),
+                aur_targets,
+                target_idx: 0,
+                loading: true,
+                error: None,
+                content: None,
+                previous: None,
+                show_diff: false,
+                scroll_offset: 0,
+                return_confirm: Some(saved),
+                baseline_saved: false,
+            })));
+            state.dirty = true;
+            effects.push(Effect::FetchPkgbuild {
+                name: first,
+                force_refresh: false,
+            });
+            return;
+        }
+    }
+
     let scroll_delta: Option<isize> = match (key.code, key.modifiers) {
         (KeyCode::Down, KeyModifiers::NONE) => Some(1),
         (KeyCode::Up, KeyModifiers::NONE) => Some(-1),
@@ -321,6 +365,147 @@ pub(super) fn handle_confirm_modal_key(
         && (changed.value || changed.cursor)
     {
         state.dirty = true;
+    }
+}
+
+pub(super) fn handle_pkgbuild_modal_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    let max_scroll = match &state.modal {
+        Some(ModalState::Pkgbuild(pb)) => pkgbuild_max_scroll(state, pb),
+        _ => return,
+    };
+    let Some(ModalState::Pkgbuild(pb)) = &mut state.modal else {
+        return;
+    };
+
+    if matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+        || (key.modifiers.ctrl && matches!(key.code, KeyCode::Char('c')))
+    {
+        state.modal = pb.return_confirm.take().map(ModalState::Confirm);
+        state.dirty = true;
+        return;
+    }
+
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => {
+            let next = pb.scroll_offset.saturating_add(1).min(max_scroll);
+            if next != pb.scroll_offset {
+                pb.scroll_offset = next;
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => {
+            let next = pb.scroll_offset.saturating_sub(1);
+            if next != pb.scroll_offset {
+                pb.scroll_offset = next;
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Char('d'), KeyModifiers::CTRL) | (KeyCode::PageDown, _) => {
+            let next = pb.scroll_offset.saturating_add(12).min(max_scroll);
+            if next != pb.scroll_offset {
+                pb.scroll_offset = next;
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Char('u'), KeyModifiers::CTRL) | (KeyCode::PageUp, _) => {
+            let next = pb.scroll_offset.saturating_sub(12);
+            if next != pb.scroll_offset {
+                pb.scroll_offset = next;
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Char('g') | KeyCode::Home, KeyModifiers::NONE) => {
+            if pb.scroll_offset != 0 {
+                pb.scroll_offset = 0;
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Char('G'), _) | (KeyCode::End, _) => {
+            if pb.scroll_offset != max_scroll {
+                pb.scroll_offset = max_scroll;
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Char('d'), KeyModifiers::NONE) => {
+            pb.show_diff = !pb.show_diff;
+            pb.scroll_offset = 0;
+            state.dirty = true;
+        }
+        (KeyCode::Char('a'), KeyModifiers::NONE) => {
+            if let Some(content) = pb.content.clone() {
+                let name = pb.pkg_name.clone();
+                pb.previous = Some(content.clone());
+                pb.baseline_saved = true;
+                state.status_notice = Some(format!("Saved PKGBUILD baseline for '{name}'."));
+                state.dirty = true;
+                effects.push(Effect::SavePkgbuildBaseline { name, content });
+            }
+        }
+        (KeyCode::Char('r'), KeyModifiers::NONE) => {
+            let name = pb.pkg_name.clone();
+            pb.loading = true;
+            pb.error = None;
+            pb.scroll_offset = 0;
+            state.dirty = true;
+            effects.push(Effect::FetchPkgbuild {
+                name,
+                force_refresh: true,
+            });
+        }
+        (KeyCode::Char('y'), KeyModifiers::NONE) => {
+            if !state.terminal_osc52 {
+                state.status_notice = Some("Clipboard copy disabled in config.".to_owned());
+                state.dirty = true;
+            } else if let Some(content) = pb.content.clone() {
+                let label = format!("PKGBUILD ({})", pb.pkg_name);
+                state.status_notice = Some(format!("Copied {label}"));
+                state.dirty = true;
+                effects.push(Effect::CopyToClipboard {
+                    label,
+                    text: content,
+                });
+            }
+        }
+        (KeyCode::Tab | KeyCode::Char(']'), KeyModifiers::NONE) if pb.aur_targets.len() > 1 => {
+            pb.target_idx = (pb.target_idx + 1) % pb.aur_targets.len();
+            let name = pb.aur_targets[pb.target_idx].clone();
+            pb.pkg_name = name.clone();
+            pb.loading = true;
+            pb.error = None;
+            pb.content = None;
+            pb.previous = None;
+            pb.baseline_saved = false;
+            pb.scroll_offset = 0;
+            state.dirty = true;
+            effects.push(Effect::FetchPkgbuild {
+                name,
+                force_refresh: false,
+            });
+        }
+        (KeyCode::BackTab, _) | (KeyCode::Char('['), KeyModifiers::NONE)
+            if pb.aur_targets.len() > 1 =>
+        {
+            let len = pb.aur_targets.len();
+            pb.target_idx = (pb.target_idx + len - 1) % len;
+            let name = pb.aur_targets[pb.target_idx].clone();
+            pb.pkg_name = name.clone();
+            pb.loading = true;
+            pb.error = None;
+            pb.content = None;
+            pb.previous = None;
+            pb.baseline_saved = false;
+            pb.scroll_offset = 0;
+            state.dirty = true;
+            effects.push(Effect::FetchPkgbuild {
+                name,
+                force_refresh: false,
+            });
+        }
+        _ => {}
     }
 }
 

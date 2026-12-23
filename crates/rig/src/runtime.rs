@@ -67,8 +67,8 @@ mod tests;
 
 use catalog_loads::{
     handle_aur_load_event, handle_flatpak_load_event, merge_aur_catalog, merge_flatpak_catalog,
-    spawn_aur_catalog_load, spawn_flatpak_catalog_load, spawn_inspect, spawn_refresh,
-    spawn_remote_search, spawn_startup_load,
+    spawn_aur_catalog_load, spawn_flatpak_catalog_load, spawn_inspect, spawn_pkgbuild_fetch,
+    spawn_refresh, spawn_remote_search, spawn_startup_load,
 };
 #[cfg(test)]
 use exec::build_steps_for_plan;
@@ -223,6 +223,8 @@ struct LoopServices {
     latest_sync_gen: Arc<AtomicU64>,
     latest_plan_gen: Arc<AtomicU64>,
     latest_inspect_gen: Arc<AtomicU64>,
+    latest_pkgbuild_gen: Arc<AtomicU64>,
+    pkgbuild_cancel: Option<CancellationToken>,
     latest_remote_search_gen: Arc<AtomicU64>,
     remote_search_debounce: Option<(String, Instant)>,
     remote_search_cancel: Option<CancellationToken>,
@@ -380,6 +382,8 @@ pub async fn run_event_loop(
         latest_sync_gen: Arc::new(AtomicU64::new(0)),
         latest_plan_gen: Arc::new(AtomicU64::new(0)),
         latest_inspect_gen: Arc::new(AtomicU64::new(0)),
+        latest_pkgbuild_gen: Arc::new(AtomicU64::new(0)),
+        pkgbuild_cancel: None,
         latest_remote_search_gen: Arc::new(AtomicU64::new(0)),
         remote_search_debounce: None,
         remote_search_cancel: None,
@@ -445,7 +449,8 @@ pub async fn run_event_loop(
                 || matches!(
                     state.flatpak_catalog_state,
                     FlatpakCatalogState::Loading { .. }
-                ));
+                )
+                || matches!(&state.modal, Some(ModalState::Pkgbuild(p)) if p.loading));
         let spinner_sleep = if async_busy {
             Some(tokio::time::sleep(SPINNER_TICK_INTERVAL))
         } else {
@@ -636,6 +641,9 @@ pub async fn run_event_loop(
     if let Some(cancel) = services.flatpak_catalog_cancel.take() {
         cancel.cancel();
     }
+    if let Some(cancel) = services.pkgbuild_cancel.take() {
+        cancel.cancel();
+    }
     if last_osc94.is_some() {
         let _ = terminal.backend_mut().write_all(b"\x1b]9;4;0\x1b\\");
         let _ = terminal.backend_mut().flush();
@@ -670,6 +678,7 @@ pub fn build_source_status(backends: &HostBackends, cfg: &Config, is_arch: bool)
             .as_ref()
             .map(|a| CompactString::new(a.helper_kind().as_str())),
         has_flatpak: backends.flatpak.is_some(),
+        has_snap: backends.snap.is_some(),
         ignore_missing_aur_helper: cfg.general.ignore_missing_aur_helper,
         ignore_missing_flatpak: cfg.general.ignore_missing_flatpak,
     }
@@ -1097,6 +1106,21 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
             }
             Effect::LoadFlatpakCatalog { force_refresh } => {
                 spawn_flatpak_catalog_load(services, force_refresh);
+            }
+            Effect::FetchPkgbuild { name, .. } => {
+                spawn_pkgbuild_fetch(services, name);
+            }
+            Effect::SavePkgbuildBaseline { name, content } => {
+                if let Err(err) = crate::ops::save_pkgbuild_baseline(
+                    services.state_dir.as_deref(),
+                    &name,
+                    &content,
+                ) {
+                    let _ = update(
+                        state,
+                        Msg::StatusNotice(format!("Failed saving PKGBUILD baseline: {err}")),
+                    );
+                }
             }
             Effect::RefreshCatalog => {
                 spawn_refresh(services);

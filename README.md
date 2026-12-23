@@ -12,9 +12,9 @@ rig               Composition root: clap CLI, tokio runtime, 60 fps event loop, 
 ├── rig-tui       Pure TEA UI: AppState, update(), view(), KeyBinding registry, themes, SearchEngine
 │   ├── update/{actions,modals,tests}.rs
 │   ├── view/{chrome,list,detail,modals,tests}.rs
-│   └── keymap.rs, progress_view.rs, search.rs, state.rs, term_pane.rs, theme.rs
+│   └── keymap.rs, pkgbuild.rs, progress_view.rs, search.rs, state.rs, term_pane.rs, theme.rs
 ├── rig-backends  Backend trait, Registry, QueryContext, atomic rkyv cache, distro backends
-│   └── apk.rs, apt.rs, arch.rs, aur.rs, dnf.rs, flatpak.rs, zypper.rs
+│   └── apk.rs, apt.rs, arch.rs, aur.rs, dnf.rs, flatpak.rs, snap.rs, zypper.rs
 ├── rig-exec      Unified PTY + VT engine (avt + pty-process), instance flock, privilege isolation, locks
 └── rig-core      Pure domain types (zero I/O, zero async): PkgKey, TxOp, QueryAst, ProgressState, Config
 ```
@@ -32,8 +32,9 @@ rig               Composition root: clap CLI, tokio runtime, 60 fps event loop, 
 | Alpine (`apk`) | `ApkBackend` (`apk-tools 3.x` list, info, upgradable, simulate parsers, multi-line conflict errors) | Verified in rootless `podman` on `alpine:latest` (`apk-tools 3.0.12-r0`). |
 | openSUSE (`zypper`) | `ZypperBackend` (`--xmlout` dry-run `<install-summary>` byte totals, exit codes `100`–`106`, files/owns) | Verified in rootless `podman` on `opensuse/tumbleweed:latest` (`zypper 1.14.103`). |
 | Flatpak | `FlatpakBackend` (canonical `(flatpak, remote, scope, app_id)` identity for `--system` and `--user`, lazy `flatpak-catalog.rkyv` loader with `--cached` fast path + live refresh + offline fallback) | Listing, lazy 6,981-entry catalog cache (`system` + `user`), and CLI completion verified live on host (`flatpak 1.18.6`). Live install mutation not yet executed. |
+| Snap | `SnapBackend` (`snap list`/`find`/`info`/`refresh --list`, automatic `--classic` detection with warning, protected base snaps, `needs_root: true`, honest indeterminate progress, opportunistic `Snap` chip) | Unit-tested against documented CLI formats (`snap` is not installed on host or containers, so live `snapd` PTY capture is still unverified). |
 
-`snapd`, `PKGBUILD` review/diff UI, and `aarch64` CI build jobs are not yet implemented.
+`aarch64` CI build jobs are not yet implemented. Live AUR build/install, live Flatpak install, and live `snapd` captures remain unverified.
 
 ## Keybindings (TUI)
 
@@ -54,6 +55,7 @@ Defined in a single source of truth ([keymap.rs](crates/rig-tui/src/keymap.rs));
 | `R` | Reload `config.toml` |
 | `y` / `Y` | Copy package name / full key via `OSC 52` |
 | `A` | Open AUR helper picker (Arch only) |
+| `v` | Review AUR `PKGBUILD` and unified diff vs saved baseline (also inside Confirm modal) |
 | `/` | Focus search bar (inline DSL: `repo:`, `is:`, `size:`) |
 | `Tab` / `Shift+Tab` / `1-3` | Switch between `Install`, `Remove`, and `Updates` tabs |
 | `d` | Toggle detail overlay on medium/narrow viewports |

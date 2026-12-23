@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod keymap;
+pub mod pkgbuild;
 pub mod progress_view;
 pub mod search;
 pub mod state;
@@ -13,6 +14,9 @@ pub use keymap::{
     Action, KEYBINDINGS, KeyBinding, KeyContext, Keymap, ResolvedKeyBinding, footer_hints,
     format_key_event, help_sections, lookup_action, parse_key_spec,
 };
+pub use pkgbuild::{
+    DiffLine, DiffLineKind, PkgbuildDiff, PkgbuildNote, compute_unified_diff, scan_pkgbuild_notes,
+};
 pub use progress_view::{
     exec_term_inner_size, exec_term_inner_size_for, format_speed_sparkline, format_subcell_bar,
 };
@@ -24,8 +28,8 @@ pub use search::{
 pub use state::{
     AppState, AurCatalogState, AurHelperPickerState, CatalogCounts, ChipFilter, ConfirmModalState,
     ExecCompletion, ExecModalState, FlatpakCatalogState, FocusPane, MAX_DETAIL_CACHE_ENTRIES,
-    MissingSourceModalState, ModalState, PasswordBuffer, PasswordModalState, RemoveFilter,
-    SourceStatus,
+    MissingSourceModalState, ModalState, PasswordBuffer, PasswordModalState, PkgbuildModalState,
+    RemoveFilter, SourceStatus,
 };
 pub use term_pane::TermPaneWidget;
 pub use theme::{
@@ -36,5 +40,5 @@ pub use theme::{
 pub use update::{Effect, Msg, update};
 pub use view::{
     ChipHit, HitTarget, LayoutBreakpoint, LayoutRects, TabHit, confirm_max_scroll,
-    detail_max_scroll, hit_test, point_in_detail_pane, view,
+    detail_max_scroll, hit_test, pkgbuild_max_scroll, point_in_detail_pane, view,
 };

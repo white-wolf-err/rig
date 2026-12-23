@@ -8,6 +8,7 @@ pub mod backend;
 pub mod cache;
 pub mod dnf;
 pub mod flatpak;
+pub mod snap;
 pub mod util;
 pub mod zypper;
 
@@ -30,7 +31,7 @@ pub use aur::{
     AUR_CACHE_FRESH_SECS, AUR_CATALOG_CACHE_FILE, AUR_META_URL, AurBackend, AurBackendConfig,
     AurCatalogLoadResult, AurCatalogProgress, AurHelperAvailability, AurHelperKind,
     AurProgressExtractor, classify_curl_error, load_aur_catalog_cached, parse_aur_meta_json_reader,
-    parse_aur_search_output, parse_http_headers,
+    parse_aur_search_output, parse_http_headers, validate_aur_pkg_name,
 };
 pub use backend::{
     Backend, BackendCaps, BackendDetection, BackendError, BackendRegistry, BackendSnapshot,
@@ -53,6 +54,11 @@ pub use flatpak::{
     classify_flatpak_error, default_flatpak_source_stamps, load_flatpak_catalog_cached,
     parse_flatpak_list_output, parse_flatpak_remote_info_detail, parse_flatpak_remote_ls_output,
     parse_flatpak_remotes_output, parse_flatpak_search_output,
+};
+pub use snap::{
+    SnapBackend, SnapBackendConfig, SnapInfoParsed, SnapProgressExtractor,
+    is_protected_snap_package, parse_snap_find_output, parse_snap_info, parse_snap_list_output,
+    parse_snap_refresh_list_output,
 };
 pub use util::{
     OsReleaseInfo, is_running_kernel_package, parse_os_release, read_os_release,

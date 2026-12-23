@@ -814,8 +814,8 @@ mod tests {
         spec.args = vec![
             "-c".into(),
             // Parent exits immediately after spawning background subshell holding stdout open for 400ms.
-            // Ignore HUP so POSIX shells like dash don't kill the subshell when the session leader exits.
-            "(trap '' HUP; sleep 0.4; printf 'TAIL_OK\\n') & exit 0".into(),
+            // Ignore HUP *before* fork so POSIX shells like dash inherit SIG_IGN atomically without racing.
+            "trap '' HUP; (sleep 0.4; printf 'TAIL_OK\\n') & exit 0".into(),
         ];
         spec.post_exit_silence_timeout = Duration::from_secs(2);
         let handle = PtyHandle::spawn(spec).unwrap();
@@ -888,7 +888,7 @@ mod tests {
             "-c".into(),
             // Child emits nothing for 600ms (> 450ms timeout), then spawns a grandchild that prints 250ms after exit.
             // Ignore HUP so POSIX shells like dash don't kill the subshell when the session leader exits.
-            "sleep 0.6; (trap '' HUP; sleep 0.25; printf 'LATE_OK\\n') & exit 0".into(),
+            "sleep 0.6; trap '' HUP; (sleep 0.25; printf 'LATE_OK\\n') & exit 0".into(),
         ];
         spec.post_exit_silence_timeout = Duration::from_millis(450);
         let handle = PtyHandle::spawn(spec).unwrap();
