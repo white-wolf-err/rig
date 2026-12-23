@@ -235,41 +235,45 @@ rc_has_dir() {
 
 maybe_add_to_path() {
     [ -z "$dest_root" ] || return 0
+    norm_bin_dir="$dest_bin_dir"
+    while [ "$norm_bin_dir" != "/" ] && [ "${norm_bin_dir%/}" != "$norm_bin_dir" ]; do
+        norm_bin_dir="${norm_bin_dir%/}"
+    done
     case ":${PATH-}:" in
-        *":$dest_bin_dir:"*)
+        *":$norm_bin_dir:"*)
             return 0
             ;;
     esac
 
-    path_config_target "$dest_bin_dir"
+    path_config_target "$norm_bin_dir"
 
     if [ "$modify_path" -eq 0 ]; then
-        log "Note: '$dest_bin_dir' is not in your PATH."
+        log "Note: '$norm_bin_dir' is not in your PATH."
         log "Add it with: $rc_line"
         return 0
     fi
 
     if [ "$dry_run" -eq 1 ]; then
-        if rc_has_dir "$rc_file" "$dest_bin_dir"; then
-            log "Would leave $rc_file unchanged ('$dest_bin_dir' already configured)"
+        if rc_has_dir "$rc_file" "$norm_bin_dir"; then
+            log "Would leave $rc_file unchanged ('$norm_bin_dir' already configured)"
         else
-            log "Would add '$dest_bin_dir' to PATH in $rc_file"
+            log "Would add '$norm_bin_dir' to PATH in $rc_file"
         fi
         return 0
     fi
 
-    if rc_has_dir "$rc_file" "$dest_bin_dir"; then
-        log "Note: '$dest_bin_dir' is already configured in $rc_file."
+    if rc_has_dir "$rc_file" "$norm_bin_dir"; then
+        log "Note: '$norm_bin_dir' is already configured in $rc_file."
         log "Restart your shell or run: $rc_source"
         return 0
     fi
 
     rc_dir="$(dirname -- "$rc_file")"
     if mkdir -p "$rc_dir" 2>/dev/null && printf '\n# Added by rig install.sh\n%s\n' "$rc_line" >> "$rc_file" 2>/dev/null; then
-        log "Added '$dest_bin_dir' to PATH in $rc_file"
+        log "Added '$norm_bin_dir' to PATH in $rc_file"
         log "Restart your shell or run: $rc_source"
     else
-        log "Note: '$dest_bin_dir' is not in your PATH and could not update $rc_file."
+        log "Note: '$norm_bin_dir' is not in your PATH and could not update $rc_file."
         log "Add it manually with: $rc_line"
     fi
 }

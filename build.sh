@@ -118,6 +118,53 @@ fi
 
 command -v cargo >/dev/null 2>&1 || die "cargo not found in PATH; install Rust >= 1.88 (https://rustup.rs)"
 
+linker_hint() {
+    if [ -r /etc/os-release ]; then
+        os_id="$(. /etc/os-release && printf '%s %s' "${ID:-}" "${ID_LIKE:-}")"
+        case "$os_id" in
+            *debian*|*ubuntu*)
+                printf '%s\n' "sudo apt update && sudo apt install -y build-essential"
+                return 0
+                ;;
+            *arch*)
+                printf '%s\n' "sudo pacman -S --needed base-devel"
+                return 0
+                ;;
+            *fedora*|*rhel*|*centos*|*rocky*)
+                printf '%s\n' "sudo dnf install -y gcc"
+                return 0
+                ;;
+            *alpine*)
+                printf '%s\n' "sudo apk add build-base"
+                return 0
+                ;;
+            *suse*)
+                printf '%s\n' "sudo zypper install -y gcc"
+                return 0
+                ;;
+        esac
+    fi
+    printf '%s\n' "install a C compiler/linker (e.g. build-essential, base-devel, or gcc)"
+}
+
+check_linker() {
+    # Skip if the user configured an explicit linker or CC override.
+    if [ -n "${CC:-}" ]; then
+        return 0
+    fi
+    if [ -n "$target" ]; then
+        env_target="$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')"
+        if env | grep -q "^CARGO_TARGET_${env_target}_LINKER="; then
+            return 0
+        fi
+    fi
+    if ! command -v cc >/dev/null 2>&1; then
+        die "C linker 'cc' not found in PATH; run: $(linker_hint)"
+    fi
+}
+
+check_linker
+
 if [ -n "$target" ]; then
     if command -v rustup >/dev/null 2>&1; then
         if ! rustup target list --installed 2>/dev/null | grep -Fxq "$target"; then
