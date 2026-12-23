@@ -17,6 +17,7 @@ Install options:
   --bin-dir <dir>     Install binary directly into <dir> (overrides PREFIX/bin)
   --skip-build        Install the already-built binary without running a build
   --completions       Also install zsh, bash, and fish completions
+  --no-modify-path    Do not add the install directory to your shell config
   --dry-run           Show what would be done without building or copying files
   -h, --help          Show this help message
 
@@ -47,6 +48,7 @@ prefix="${PREFIX:-${HOME:?HOME is not set}/.local}"
 bin_dir=""
 skip_build=0
 install_completions=0
+modify_path=1
 dry_run=0
 
 # Forwarded build options stored as newline-free flags reconstructed safely.
@@ -80,6 +82,9 @@ while [ "$#" -gt 0 ]; do
             ;;
         --completions)
             install_completions=1
+            ;;
+        --no-modify-path)
+            modify_path=0
             ;;
         --dry-run)
             dry_run=1
@@ -142,6 +147,133 @@ if [ "$build_no_verify" -eq 1 ]; then
     set -- "$@" --no-verify
 fi
 
+# Choose the shell startup file and PATH line format for the current user's shell.
+path_config_target() {
+    target_dir="$1"
+    # Normalize trailing slash (except root "/") so matching stays consistent.
+    while [ "$target_dir" != "/" ] && [ "${target_dir%/}" != "$target_dir" ]; do
+        target_dir="${target_dir%/}"
+    done
+
+    case "${target_dir}" in
+        "$HOME")
+            portable_dir='$HOME'
+            ;;
+        "$HOME"/*)
+            portable_dir="\$HOME/${target_dir#"$HOME"/}"
+            ;;
+        *)
+            portable_dir="$target_dir"
+            ;;
+    esac
+
+    # Escape characters that are special inside double quotes (leave our leading \$HOME intact).
+    escaped_rest="$(printf '%s' "${portable_dir#\$HOME}" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g')"
+    case "$portable_dir" in
+        \$HOME*)
+            dq_dir="\$HOME${escaped_rest}"
+            ;;
+        *)
+            dq_dir="$escaped_rest"
+            ;;
+    esac
+
+    shell_name="$(basename -- "${SHELL:-sh}")"
+    case "$shell_name" in
+        zsh)
+            rc_file="${ZDOTDIR:-$HOME}/.zshrc"
+            rc_line="export PATH=\"${dq_dir}:\$PATH\""
+            rc_source="source \"$rc_file\""
+            ;;
+        fish)
+            rc_file="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+            rc_line="fish_add_path -g \"${dq_dir}\""
+            rc_source="source \"$rc_file\""
+            ;;
+        bash)
+            rc_file="$HOME/.bashrc"
+            rc_line="export PATH=\"${dq_dir}:\$PATH\""
+            rc_source="source \"$rc_file\""
+            ;;
+        *)
+            rc_file="$HOME/.profile"
+            rc_line="export PATH=\"${dq_dir}:\$PATH\""
+            rc_source=". \"$rc_file\""
+            ;;
+    esac
+}
+
+ere_escape() {
+    printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'
+}
+
+rc_has_dir() {
+    rc_path="$1"
+    raw_dir="$2"
+    [ -f "$rc_path" ] || return 1
+    case "$raw_dir" in
+        "$HOME"/*)
+            home_rel="\$HOME/${raw_dir#"$HOME"/}"
+            tilde_rel="~/${raw_dir#"$HOME"/}"
+            ;;
+        "$HOME")
+            home_rel='$HOME'
+            tilde_rel='~'
+            ;;
+        *)
+            home_rel="$raw_dir"
+            tilde_rel="$raw_dir"
+            ;;
+    esac
+    e_raw="$(ere_escape "$raw_dir")"
+    e_home="$(ere_escape "$home_rel")"
+    e_tilde="$(ere_escape "$tilde_rel")"
+    # Match exact uncommented PATH / fish_add_path lines referencing this directory.
+    grep -Eq "^[[:space:]]*(export[[:space:]]+)?PATH=.*(${e_raw}|${e_home}|${e_tilde})([:/\"'[:space:]]|\$)" "$rc_path" \
+        || grep -Eq "^[[:space:]]*fish_add_path[[:space:]].*(${e_raw}|${e_home}|${e_tilde})([/\"'[:space:]]|\$)" "$rc_path"
+}
+
+maybe_add_to_path() {
+    [ -z "$dest_root" ] || return 0
+    case ":${PATH-}:" in
+        *":$dest_bin_dir:"*)
+            return 0
+            ;;
+    esac
+
+    path_config_target "$dest_bin_dir"
+
+    if [ "$modify_path" -eq 0 ]; then
+        log "Note: '$dest_bin_dir' is not in your PATH."
+        log "Add it with: $rc_line"
+        return 0
+    fi
+
+    if [ "$dry_run" -eq 1 ]; then
+        if rc_has_dir "$rc_file" "$dest_bin_dir"; then
+            log "Would leave $rc_file unchanged ('$dest_bin_dir' already configured)"
+        else
+            log "Would add '$dest_bin_dir' to PATH in $rc_file"
+        fi
+        return 0
+    fi
+
+    if rc_has_dir "$rc_file" "$dest_bin_dir"; then
+        log "Note: '$dest_bin_dir' is already configured in $rc_file."
+        log "Restart your shell or run: $rc_source"
+        return 0
+    fi
+
+    rc_dir="$(dirname -- "$rc_file")"
+    if mkdir -p "$rc_dir" 2>/dev/null && printf '\n# Added by rig install.sh\n%s\n' "$rc_line" >> "$rc_file" 2>/dev/null; then
+        log "Added '$dest_bin_dir' to PATH in $rc_file"
+        log "Restart your shell or run: $rc_source"
+    else
+        log "Note: '$dest_bin_dir' is not in your PATH and could not update $rc_file."
+        log "Add it manually with: $rc_line"
+    fi
+}
+
 if [ "$dry_run" -eq 1 ]; then
     expected_bin="$(sh "$BUILD_SCRIPT" --path-only "$@")"
     if [ "$skip_build" -eq 1 ]; then
@@ -154,6 +286,7 @@ if [ "$dry_run" -eq 1 ]; then
     if [ "$install_completions" -eq 1 ]; then
         log "Would install zsh/bash/fish completions under ${dest_root}${prefix}/share/"
     fi
+    maybe_add_to_path
     exit 0
 fi
 
@@ -187,14 +320,5 @@ if [ "$install_completions" -eq 1 ]; then
     fi
 fi
 
-# Print a friendly hint if the installed directory is missing from PATH (ignore staged DESTDIR installs).
-if [ -z "$dest_root" ]; then
-    case ":${PATH-}:" in
-        *":$dest_bin_dir:"*)
-            ;;
-        *)
-            log "Note: '$dest_bin_dir' is not in your PATH."
-            log "Add it with: export PATH=\"$dest_bin_dir:\$PATH\""
-            ;;
-    esac
-fi
+# Ensure the installed directory is available in PATH for future shells (skip staged DESTDIR installs).
+maybe_add_to_path
