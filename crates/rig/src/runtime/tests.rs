@@ -301,3 +301,225 @@ fn merge_flatpak_catalog_preserves_scopes_and_installed_metadata() {
     assert!(!usr.installed);
     assert!(merged.packages.iter().any(|p| p.key == local_key));
 }
+
+#[test]
+fn merge_installed_aur_replacing_local_eliminates_duplicate_and_carries_metadata() {
+    let base = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: PkgKey::new(
+                    BackendId::Arch,
+                    "local",
+                    PkgScope::System,
+                    "antigravity-ide",
+                ),
+                version: "1.2.3-1".into(),
+                installed_version: Some("1.2.3-1".into()),
+                desc: "Agentic IDE".into(),
+                installed_size: Some(rig_core::ByteSize(596_744_601)),
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: true,
+                has_update: true,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Arch, "local", PkgScope::System, "sideload-only"),
+                version: "0.1-1".into(),
+                installed_version: Some("0.1-1".into()),
+                desc: "Not on AUR".into(),
+                installed_size: Some(rig_core::ByteSize(1024)),
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: true,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "antigravity-ide"),
+                version: "1.2.3-1".into(),
+                installed_version: None,
+                desc: CompactString::default(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: false,
+                orphan: false,
+                foreign: true,
+                has_update: false,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    let aur_installed = vec![Package {
+        key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "antigravity-ide"),
+        version: "1.2.3-1".into(),
+        installed_version: Some("1.2.3-1".into()),
+        desc: CompactString::default(),
+        installed_size: None,
+        download_size: None,
+        installed: true,
+        explicit: false,
+        orphan: false,
+        foreign: true,
+        has_update: false,
+    }];
+
+    let merged = merge_installed_aur_replacing_local(&base, &aur_installed);
+    let ag: Vec<&Package> = merged
+        .packages
+        .iter()
+        .filter(|p| p.key.name == "antigravity-ide")
+        .collect();
+    assert_eq!(ag.len(), 1, "expected single deduped row, got {ag:?}");
+    assert_eq!(ag[0].key.backend, BackendId::Aur);
+    assert_eq!(ag[0].key.repo, "aur");
+    assert_eq!(ag[0].installed_size, Some(rig_core::ByteSize(596_744_601)));
+    assert_eq!(ag[0].desc.as_str(), "Agentic IDE");
+    assert!(ag[0].explicit);
+    assert!(ag[0].has_update);
+    assert!(
+        merged
+            .packages
+            .iter()
+            .any(|p| p.key.backend == BackendId::Arch
+                && p.key.repo == "local"
+                && p.key.name == "sideload-only")
+    );
+}
+
+#[test]
+fn merge_aur_catalog_folds_foreign_local_row_without_duplicate() {
+    let base = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: PkgKey::new(
+                    BackendId::Arch,
+                    "local",
+                    PkgScope::System,
+                    "antigravity-ide",
+                ),
+                version: "1.2.3-1".into(),
+                installed_version: Some("1.2.3-1".into()),
+                desc: CompactString::default(),
+                installed_size: Some(rig_core::ByteSize(596_744_601)),
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: true,
+                has_update: true,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Arch, "local", PkgScope::System, "keep-local"),
+                version: "1.0-1".into(),
+                installed_version: Some("1.0-1".into()),
+                desc: "Keep me".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: true,
+                has_update: false,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    let aur_meta = vec![Package {
+        key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "antigravity-ide"),
+        version: "1.2.3-1".into(),
+        installed_version: None,
+        desc: "Remote AUR desc".into(),
+        installed_size: None,
+        download_size: None,
+        installed: false,
+        explicit: false,
+        orphan: false,
+        foreign: false,
+        has_update: false,
+    }];
+
+    let merged = merge_aur_catalog(&base, &aur_meta);
+    let ag: Vec<&Package> = merged
+        .packages
+        .iter()
+        .filter(|p| p.key.name == "antigravity-ide")
+        .collect();
+    assert_eq!(ag.len(), 1);
+    assert_eq!(ag[0].key.backend, BackendId::Aur);
+    assert_eq!(ag[0].installed_size, Some(rig_core::ByteSize(596_744_601)));
+    assert_eq!(ag[0].desc.as_str(), "Remote AUR desc");
+    assert!(ag[0].installed);
+    assert!(ag[0].explicit);
+    assert!(ag[0].has_update);
+    assert!(
+        merged
+            .packages
+            .iter()
+            .any(|p| p.key.repo == "local" && p.key.name == "keep-local")
+    );
+}
+
+#[test]
+fn merge_remote_search_hits_strips_unauthoritative_aur_installed_flag() {
+    let base = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![Package {
+            key: PkgKey::new(
+                BackendId::Arch,
+                "cachyos",
+                PkgScope::System,
+                "antigravity-cli",
+            ),
+            version: "1.6.1-1".into(),
+            installed_version: Some("1.6.1-1".into()),
+            desc: "Native package".into(),
+            installed_size: Some(rig_core::ByteSize(370_000_000)),
+            download_size: None,
+            installed: true,
+            explicit: true,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        }],
+        repo_counts: Vec::new(),
+    };
+    let aur_hits = vec![Package {
+        key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "antigravity-cli"),
+        version: "1.6.1_5833254750781440-1".into(),
+        installed_version: Some("1.6.1-1".into()),
+        desc: "AUR package with [installed: 1.6.1-1] annotation".into(),
+        installed_size: None,
+        download_size: None,
+        installed: true,
+        explicit: true,
+        orphan: false,
+        foreign: true,
+        has_update: true,
+    }];
+
+    let merged = super::catalog_loads::merge_remote_search_hits(&base, aur_hits, vec![], vec![]);
+    let native = merged
+        .packages
+        .iter()
+        .find(|p| p.key.backend == BackendId::Arch)
+        .expect("native row kept");
+    assert!(native.installed);
+
+    let aur = merged
+        .packages
+        .iter()
+        .find(|p| p.key.backend == BackendId::Aur)
+        .expect("aur row added as available");
+    assert!(!aur.installed);
+    assert!(aur.installed_version.is_none());
+    assert!(!aur.explicit);
+    assert!(!aur.orphan);
+    assert!(!aur.foreign);
+    assert!(!aur.has_update);
+}

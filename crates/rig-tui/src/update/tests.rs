@@ -1490,3 +1490,93 @@ fn snap_chip_shows_only_when_installed_and_dedups_repo_chip() {
         Some(("snap".into(), false))
     );
 }
+
+#[test]
+fn switch_tab_clears_marked_queue_and_cycle_chip_resets_selected_idx() {
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
+
+    let mut state = test_state();
+    let k1 = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "7zip");
+    let k2 = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "bash");
+    let k3 = PkgKey::new(BackendId::Arch, "core", PkgScope::System, "curl");
+    let cat = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: k1.clone(),
+                version: "24.09-2".into(),
+                installed_version: Some("24.09-1".into()),
+                desc: "File archiver".into(),
+                installed_size: Some(rig_core::ByteSize(10_485_760)),
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: true,
+            },
+            Package {
+                key: k2,
+                version: "5.3-1".into(),
+                installed_version: Some("5.2-1".into()),
+                desc: "Shell".into(),
+                installed_size: Some(rig_core::ByteSize(2_097_152)),
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: true,
+            },
+            Package {
+                key: k3,
+                version: "8.11-1".into(),
+                installed_version: Some("8.10-1".into()),
+                desc: "URL tool".into(),
+                installed_size: Some(rig_core::ByteSize(1_048_576)),
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: true,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    update(&mut state, Msg::CatalogLoaded(Box::new(Arc::new(cat))));
+
+    // Mark 7zip on Remove tab and verify queue size is tracked.
+    update(&mut state, Msg::SwitchTab(Tab::Remove));
+    update(&mut state, Msg::Key(KeyEvent::ch(' ')));
+    assert!(state.marked.contains(&k1));
+    assert!(state.queue_size_cache.is_some());
+
+    // Move selection away from index 0, then cycle chip -> must reset to Some(0).
+    state.selected_idx = Some(2);
+    update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    assert_eq!(state.selected_idx, Some(0));
+
+    // Switch to Updates tab: marked queue must NOT leak as "Selected to Upgrade".
+    update(&mut state, Msg::SwitchTab(Tab::Updates));
+    assert!(state.marked.is_empty());
+    assert!(state.queue_size_cache.is_none());
+    assert_eq!(state.selected_idx, Some(0));
+
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| crate::view::view(&state, f)).unwrap();
+    let rendered = term.backend().to_string();
+    assert!(
+        !rendered.contains("Selected to Upgrade"),
+        "got:\n{rendered}"
+    );
+    assert!(!rendered.contains("Selected to Remove"), "got:\n{rendered}");
+
+    // Mark on Updates, switch to Install -> also cleared.
+    update(&mut state, Msg::Key(KeyEvent::ch(' ')));
+    assert_eq!(state.marked.len(), 1);
+    update(&mut state, Msg::SwitchTab(Tab::Install));
+    assert!(state.marked.is_empty());
+    assert!(state.queue_size_cache.is_none());
+}

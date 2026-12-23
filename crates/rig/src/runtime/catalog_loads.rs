@@ -198,11 +198,7 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
             if let Some(a) = &aur_opt
                 && let Ok(snap) = a.sync_snapshot(&ctx, &cancel).await
             {
-                for pkg in snap.packages {
-                    if seen.insert(pkg.key.clone()) {
-                        merged.packages.push(pkg);
-                    }
-                }
+                merged = merge_installed_aur_replacing_local(&merged, &snap.packages);
             }
             merged.recompute_repo_counts();
             if !cancel.is_cancelled() && latest_sync_gen.load(Ordering::Acquire) == sync_gen {
@@ -221,39 +217,126 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
     });
 }
 
+/// Replaces `(Arch, "local", System, name)` foreign duplicates with `(Aur, "aur", System, name)`,
+/// carrying over real `installed_size`, `desc`, `orphan`, `explicit`, and `has_update` metadata.
+pub(super) fn merge_installed_aur_replacing_local(
+    base: &Catalog,
+    aur_installed: &[Package],
+) -> Catalog {
+    let mut aur_by_name: std::collections::HashMap<&str, Package> =
+        std::collections::HashMap::with_capacity(aur_installed.len());
+    for pkg in aur_installed {
+        aur_by_name.insert(pkg.key.name.as_str(), pkg.clone());
+    }
+
+    let mut packages = Vec::with_capacity(base.packages.len() + aur_installed.len());
+    let mut placed_aur: std::collections::HashSet<CompactString> = std::collections::HashSet::new();
+    for pkg in &base.packages {
+        if pkg.key.backend == BackendId::Arch
+            && pkg.key.repo == "local"
+            && pkg.foreign
+            && let Some(mut aur_pkg) = aur_by_name.get(pkg.key.name.as_str()).cloned()
+        {
+            if aur_pkg.installed_size.is_none() {
+                aur_pkg.installed_size = pkg.installed_size;
+            }
+            if aur_pkg.download_size.is_none() {
+                aur_pkg.download_size = pkg.download_size;
+            }
+            if aur_pkg.desc.is_empty() && !pkg.desc.is_empty() {
+                aur_pkg.desc = pkg.desc.clone();
+            }
+            if aur_pkg.installed_version.is_none() {
+                aur_pkg.installed_version = pkg.installed_version.clone();
+            }
+            aur_pkg.explicit |= pkg.explicit;
+            aur_pkg.orphan |= pkg.orphan;
+            aur_pkg.has_update |= pkg.has_update;
+            placed_aur.insert(aur_pkg.key.name.clone());
+            packages.push(aur_pkg);
+            continue;
+        }
+        if pkg.key.backend == BackendId::Aur && aur_by_name.contains_key(pkg.key.name.as_str()) {
+            continue;
+        }
+        packages.push(pkg.clone());
+    }
+
+    for pkg in aur_installed {
+        if !placed_aur.contains(&pkg.key.name) {
+            packages.push(pkg.clone());
+        }
+    }
+
+    let mut catalog = Catalog {
+        distro_id: base.distro_id.clone(),
+        packages,
+        repo_counts: Vec::new(),
+    };
+    catalog.recompute_repo_counts();
+    catalog
+}
+
 pub(super) fn merge_aur_catalog(base: &Catalog, aur_packages: &[Package]) -> Catalog {
-    let mut installed_aur: std::collections::HashMap<&str, &Package> =
+    let aur_names: std::collections::HashSet<&str> =
+        aur_packages.iter().map(|p| p.key.name.as_str()).collect();
+    let mut installed_aur: std::collections::HashMap<&str, Package> =
         std::collections::HashMap::new();
     let mut packages = Vec::with_capacity(base.packages.len() + aur_packages.len());
     for pkg in &base.packages {
         if pkg.key.backend == BackendId::Aur {
-            installed_aur.insert(pkg.key.name.as_str(), pkg);
+            installed_aur.insert(pkg.key.name.as_str(), pkg.clone());
+        } else if pkg.key.backend == BackendId::Arch
+            && pkg.key.repo == "local"
+            && pkg.foreign
+            && aur_names.contains(pkg.key.name.as_str())
+        {
+            let entry = installed_aur
+                .entry(pkg.key.name.as_str())
+                .or_insert_with(|| Package {
+                    key: PkgKey::new(
+                        BackendId::Aur,
+                        "aur",
+                        PkgScope::System,
+                        pkg.key.name.clone(),
+                    ),
+                    ..pkg.clone()
+                });
+            if entry.installed_size.is_none() {
+                entry.installed_size = pkg.installed_size;
+            }
+            if entry.download_size.is_none() {
+                entry.download_size = pkg.download_size;
+            }
+            if entry.desc.is_empty() && !pkg.desc.is_empty() {
+                entry.desc = pkg.desc.clone();
+            }
+            if entry.installed_version.is_none() {
+                entry.installed_version = pkg.installed_version.clone();
+            }
+            entry.explicit |= pkg.explicit;
+            entry.orphan |= pkg.orphan;
+            entry.has_update |= pkg.has_update;
         } else {
             packages.push(pkg.clone());
         }
     }
 
-    let mut seen_aur: std::collections::HashSet<&str> =
-        std::collections::HashSet::with_capacity(aur_packages.len());
     for aur_pkg in aur_packages {
         let name = aur_pkg.key.name.as_str();
-        seen_aur.insert(name);
-        if let Some(inst) = installed_aur.get(name) {
-            let mut merged = (*inst).clone();
-            if merged.desc.is_empty() && !aur_pkg.desc.is_empty() {
-                merged.desc = aur_pkg.desc.clone();
+        if let Some(mut inst) = installed_aur.remove(name) {
+            if inst.desc.is_empty() && !aur_pkg.desc.is_empty() {
+                inst.desc = aur_pkg.desc.clone();
             }
-            packages.push(merged);
+            packages.push(inst);
         } else {
             packages.push(aur_pkg.clone());
         }
     }
 
     // Keep any locally installed foreign package that no longer appears in the AUR metadata dump.
-    for (name, inst) in installed_aur {
-        if !seen_aur.contains(name) {
-            packages.push((*inst).clone());
-        }
+    for (_, inst) in installed_aur {
+        packages.push(inst);
     }
 
     let mut catalog = Catalog {
@@ -637,19 +720,43 @@ pub(super) fn spawn_remote_search(services: &mut LoopServices, query: String) {
                 Vec::new()
             }
         };
-        let mut merged = (*base).clone();
-        let mut seen: std::collections::BTreeSet<PkgKey> =
-            merged.packages.iter().map(|p| p.key.clone()).collect();
-        for pkg in aur_hits.into_iter().chain(fp_hits).chain(snap_hits) {
-            if seen.insert(pkg.key.clone()) {
-                merged.packages.push(pkg);
-            }
-        }
-        merged.recompute_repo_counts();
+        let merged = merge_remote_search_hits(&base, aur_hits, fp_hits, snap_hits);
         let _ = tx
             .send(Msg::CatalogLoaded(Box::new(Arc::new(merged))))
             .await;
     });
+}
+
+/// Merges on-demand remote search results into `base` without trusting AUR `-Ssa` `[installed]`
+/// annotations, which fire for same-named native repo packages (e.g. `cachyos/antigravity-cli`).
+pub(super) fn merge_remote_search_hits(
+    base: &Catalog,
+    aur_hits: Vec<Package>,
+    fp_hits: Vec<Package>,
+    snap_hits: Vec<Package>,
+) -> Catalog {
+    let mut merged = base.clone();
+    let mut seen: std::collections::BTreeSet<PkgKey> =
+        merged.packages.iter().map(|p| p.key.clone()).collect();
+    for mut pkg in aur_hits {
+        if seen.insert(pkg.key.clone()) {
+            // `base` already holds authoritative `paru -Qm`/`yay -Qm` installed state.
+            pkg.installed = false;
+            pkg.installed_version = None;
+            pkg.explicit = false;
+            pkg.orphan = false;
+            pkg.foreign = false;
+            pkg.has_update = false;
+            merged.packages.push(pkg);
+        }
+    }
+    for pkg in fp_hits.into_iter().chain(snap_hits) {
+        if seen.insert(pkg.key.clone()) {
+            merged.packages.push(pkg);
+        }
+    }
+    merged.recompute_repo_counts();
+    merged
 }
 
 pub(super) fn spawn_remote_updates_refresh(

@@ -535,6 +535,7 @@ fn merge_rpm_installed(
 #[must_use]
 pub fn parse_dnf_repoquery(stdout: &str) -> Vec<Package> {
     let mut pkgs = Vec::new();
+    let mut seen: HashSet<(CompactString, CompactString, CompactString)> = HashSet::new();
     for line in stdout.lines() {
         let mut fields = line.splitn(6, '\t');
         let (Some(name), Some(evr), Some(repo), Some(dl_s), Some(inst_s), Some(summary)) = (
@@ -547,14 +548,19 @@ pub fn parse_dnf_repoquery(stdout: &str) -> Vec<Package> {
         ) else {
             continue;
         };
-        let repo_name = if repo.trim().is_empty() {
-            "dnf"
-        } else {
-            repo.trim()
-        };
+        let raw_repo = repo.trim().strip_prefix('@').unwrap_or(repo.trim());
+        let repo_name = if raw_repo.is_empty() { "dnf" } else { raw_repo };
+        let repo_cs = CompactString::new(repo_name);
+        let name_cs = CompactString::new(name);
+        let evr_cs = CompactString::new(evr);
+        // Deduplicate identical multilib (`x86_64` + `i686`) rows sharing `(repo, name, evr)`
+        // while keeping distinct repos or versions (e.g. `fedora/4.2.1` vs `updates/4.2.2`).
+        if !seen.insert((repo_cs.clone(), name_cs.clone(), evr_cs.clone())) {
+            continue;
+        }
         pkgs.push(Package {
-            key: PkgKey::new(BackendId::Dnf, repo_name, PkgScope::System, name),
-            version: CompactString::new(evr),
+            key: PkgKey::new(BackendId::Dnf, repo_cs, PkgScope::System, name_cs),
+            version: evr_cs,
             installed_version: None,
             desc: CompactString::new(summary.trim()),
             installed_size: inst_s.trim().parse::<u64>().ok().map(ByteSize),
@@ -1410,6 +1416,62 @@ old-pkg.x86_64    1.0-1.fc45       updates
         );
         assert!(!updates.contains_key("old-pkg"));
         assert!(!updates.contains_key("Updating"));
+    }
+
+    #[test]
+    fn parse_dnf_repoquery_deduplicates_multilib_rows_preserving_distinct_repos_and_evrs() {
+        let out = "\
+audit-libs\t4.2.1-2.fc45\tfedora\t120000\t350000\tDynamic library for libaudit
+audit-libs\t4.2.1-2.fc45\tfedora\t118000\t340000\tDynamic library for libaudit
+audit-libs\t4.2.2-1.fc45\tupdates\t121000\t352000\tDynamic library for libaudit
+audit-libs\t4.2.1-1.fc45\tfedora\t119000\t348000\tDynamic library for libaudit
+audit-libs\t3.1.5-9.el9\t@baseos\t110000\t310000\tDynamic library for libaudit
+audit-libs\t3.1.5-9.el9\tbaseos\t108000\t305000\tDynamic library for libaudit
+";
+        let pkgs = parse_dnf_repoquery(out);
+        let tuples: Vec<(&str, &str, &str)> = pkgs
+            .iter()
+            .map(|p| (p.key.repo.as_str(), p.key.name.as_str(), p.version.as_str()))
+            .collect();
+        assert_eq!(
+            tuples,
+            vec![
+                ("fedora", "audit-libs", "4.2.1-2.fc45"),
+                ("updates", "audit-libs", "4.2.2-1.fc45"),
+                ("fedora", "audit-libs", "4.2.1-1.fc45"),
+                ("baseos", "audit-libs", "3.1.5-9.el9"),
+            ]
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_parse_dnf_repoquery_has_unique_repo_name_evr(
+            rows in proptest::collection::vec(
+                (
+                    proptest::sample::select(vec!["audit-libs", "glibc", "zlib", "curl"]),
+                    proptest::sample::select(vec!["1.0-1", "1.0-2", "2.0-1"]),
+                    proptest::sample::select(vec!["fedora", "@fedora", "updates", "baseos"]),
+                    0u64..1_000_000u64,
+                ),
+                0..64,
+            ),
+        ) {
+            let mut input = String::new();
+            let mut expected = std::collections::BTreeSet::new();
+            for (name, evr, repo, size) in &rows {
+                let norm_repo = repo.strip_prefix('@').unwrap_or(repo);
+                expected.insert((norm_repo.to_owned(), (*name).to_owned(), (*evr).to_owned()));
+                input.push_str(&format!("{name}\t{evr}\t{repo}\t{size}\t{size}\tSummary for {name}\n"));
+            }
+            let parsed = parse_dnf_repoquery(&input);
+            let mut seen = std::collections::BTreeSet::new();
+            for p in &parsed {
+                let key = (p.key.repo.to_string(), p.key.name.to_string(), p.version.to_string());
+                proptest::prop_assert!(seen.insert(key), "duplicate multilib tuple emitted");
+            }
+            proptest::prop_assert_eq!(seen, expected);
+        }
     }
 
     trait KeyName {

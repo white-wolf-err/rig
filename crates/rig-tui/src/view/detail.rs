@@ -127,6 +127,13 @@ fn build_detail_content<'a>(
     if pkg.foreign {
         statuses.push(("foreign".to_owned(), t.accent_alt));
     }
+    if pkg.key.backend == BackendId::Flatpak || pkg.key.scope == rig_core::PkgScope::User {
+        let scope_label = match pkg.key.scope {
+            rig_core::PkgScope::User => "user",
+            rig_core::PkgScope::System => "system",
+        };
+        statuses.push((scope_label.to_owned(), t.repo_thirdparty));
+    }
     if !pkg.installed {
         statuses.push((format!("{} available", state.icons.pending), t.text_muted));
     }
@@ -193,6 +200,19 @@ fn build_detail_content<'a>(
             Style::default().fg(t.text),
             t,
         );
+        if pkg.key.backend == BackendId::Flatpak || pkg.key.scope == rig_core::PkgScope::User {
+            let scope_val = match pkg.key.scope {
+                rig_core::PkgScope::User => "user",
+                rig_core::PkgScope::System => "system",
+            };
+            push_kv_line(
+                out,
+                "Scope",
+                scope_val.to_owned(),
+                Style::default().fg(t.repo_thirdparty),
+                t,
+            );
+        }
 
         if let Some(detail) = detail_opt {
             if let Some(arch) = &detail.architecture {

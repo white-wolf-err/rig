@@ -436,27 +436,7 @@ pub(super) fn render_password_modal(
 }
 
 pub(super) fn render_help_modal(state: &AppState, area: Rect, buf: &mut Buffer) {
-    let popup = centered_rect(90, 34, area);
-    Clear.render(popup, buf);
-
     let t = &state.theme;
-    let block = Block::default()
-        .title(Span::styled(
-            " Help & Keybindings [Esc Close] ",
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(border_type(state))
-        .border_style(t.border_style(true))
-        .style(t.surface_style())
-        .padding(Padding::horizontal(1));
-    let inner = block.inner(popup);
-    block.render(popup, buf);
-
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-
     let sections = state.keymap.help_sections();
     let format_binding = |b: &&crate::keymap::ResolvedKeyBinding| -> Line<'_> {
         Line::from(vec![
@@ -501,7 +481,14 @@ pub(super) fn render_help_modal(state: &AppState, area: Rect, buf: &mut Buffer) 
                 format!("{:<16}", "source:<id>"),
                 Style::default().fg(t.info).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("pacman, aur, apt, dnf", Style::default().fg(t.text)),
+            Span::styled(
+                "pacman, aur, apt, dnf, zypper,",
+                Style::default().fg(t.text),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("{:<16}", ""), t.surface_style()),
+            Span::styled("apk, flatpak, snap", Style::default().fg(t.text_muted)),
         ]),
         Line::from(vec![
             Span::styled(
@@ -623,6 +610,63 @@ pub(super) fn render_help_modal(state: &AppState, area: Rect, buf: &mut Buffer) 
         ]),
     ];
 
+    let mut left_lines = Vec::new();
+    for (ctx, bindings) in [&sections[0], &sections[2]] {
+        left_lines.push(Line::from(Span::styled(
+            ctx.section_title(),
+            Style::default()
+                .fg(t.accent_alt)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for b in bindings {
+            left_lines.push(format_binding(b));
+        }
+        left_lines.push(Line::raw(""));
+    }
+    left_lines.extend(filter_lines.clone());
+    left_lines.push(Line::raw(""));
+    left_lines.extend(edit_mouse_lines.clone());
+
+    let mut right_lines = Vec::new();
+    let (ctx_right, bindings_right) = &sections[1];
+    right_lines.push(Line::from(Span::styled(
+        ctx_right.section_title(),
+        Style::default()
+            .fg(t.accent_alt)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for b in bindings_right {
+        right_lines.push(format_binding(b));
+    }
+    right_lines.push(Line::raw(""));
+    right_lines.extend(exec_lines.clone());
+
+    let est_w = centered_rect(90, 10, area).width.saturating_sub(4);
+    let desired_h = if est_w >= 82 {
+        (left_lines.len().max(right_lines.len()) as u16).saturating_add(2)
+    } else {
+        (left_lines.len() + right_lines.len() + 1) as u16
+    };
+    let popup = centered_rect(90, desired_h.clamp(10, 36), area);
+    Clear.render(popup, buf);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Help & Keybindings [Esc Close] ",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(border_type(state))
+        .border_style(t.border_style(true))
+        .style(t.surface_style())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
     if inner.width >= 82 {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -632,37 +676,6 @@ pub(super) fn render_help_modal(state: &AppState, area: Rect, buf: &mut Buffer) 
                 Constraint::Percentage(49),
             ])
             .split(inner);
-
-        let mut left_lines = Vec::new();
-        for (ctx, bindings) in [&sections[0], &sections[2]] {
-            left_lines.push(Line::from(Span::styled(
-                ctx.section_title(),
-                Style::default()
-                    .fg(t.accent_alt)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            for b in bindings {
-                left_lines.push(format_binding(b));
-            }
-            left_lines.push(Line::raw(""));
-        }
-        left_lines.extend(filter_lines);
-        left_lines.push(Line::raw(""));
-        left_lines.extend(edit_mouse_lines);
-
-        let mut right_lines = Vec::new();
-        let (ctx_right, bindings_right) = &sections[1];
-        right_lines.push(Line::from(Span::styled(
-            ctx_right.section_title(),
-            Style::default()
-                .fg(t.accent_alt)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for b in bindings_right {
-            right_lines.push(format_binding(b));
-        }
-        right_lines.push(Line::raw(""));
-        right_lines.extend(exec_lines);
 
         Paragraph::new(left_lines)
             .wrap(Wrap { trim: false })
@@ -702,7 +715,11 @@ pub(super) fn render_missing_source_modal(
     buf: &mut Buffer,
 ) {
     let t = &state.theme;
-    let popup = centered_rect(72, 13, area);
+    let desired_h = match prompt.kind {
+        rig_core::MissingSourceKind::AurHelper => 11,
+        rig_core::MissingSourceKind::Flatpak => 10,
+    };
+    let popup = centered_rect(72, desired_h, area);
     Clear.render(popup, buf);
     let block = Block::default()
         .title(Span::styled(
@@ -814,7 +831,7 @@ pub(super) fn render_aur_helper_picker_modal(
     buf: &mut Buffer,
 ) {
     let t = &state.theme;
-    let popup = centered_rect(58, 12, area);
+    let popup = centered_rect(58, 8, area);
     Clear.render(popup, buf);
     let block = Block::default()
         .title(Span::styled(
@@ -884,9 +901,10 @@ pub(super) fn render_aur_helper_picker_modal(
         } else {
             Style::default().fg(t.text_muted)
         };
+        let note_w = usize::from(inner.width).saturating_sub(10);
         lines.push(Line::from(vec![
             Span::styled(format!(" {marker} {name:<6} "), style),
-            Span::styled(format!("{note:<36}"), note_style),
+            Span::styled(pad_trunc_mode(note, note_w, is_ascii(state)), note_style),
         ]));
     }
     lines.push(Line::raw(""));
@@ -897,41 +915,115 @@ pub(super) fn render_aur_helper_picker_modal(
     Paragraph::new(lines).render(inner, buf);
 }
 
-fn build_pkgbuild_lines(state: &AppState, pb: &PkgbuildModalState) -> Vec<Line<'static>> {
+/// Splits styled code spans across visual lines of at most `body_w` display columns,
+/// keeping the line-number prefix glued to the first chunk and indenting continuations
+/// so line numbers are never orphaned on their own row.
+fn push_prefixed_wrapped(
+    out: &mut Vec<Line<'static>>,
+    prefix: String,
+    prefix_style: Style,
+    segments: Vec<(String, Style)>,
+    max_w: usize,
+) {
+    let prefix_w = prefix.width();
+    let cont_prefix = " ".repeat(prefix_w);
+    let body_w = max_w.saturating_sub(prefix_w).max(8);
+
+    let mut cur_spans = vec![Span::styled(prefix, prefix_style)];
+    let mut cur_w = 0usize;
+    let mut has_any_text = false;
+
+    for (text, style) in segments {
+        if text.is_empty() {
+            continue;
+        }
+        has_any_text = true;
+        let mut chunk = String::new();
+        for ch in text.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if cur_w + cw > body_w && (cur_w > 0 || !chunk.is_empty()) {
+                if !chunk.is_empty() {
+                    cur_spans.push(Span::styled(std::mem::take(&mut chunk), style));
+                }
+                out.push(Line::from(cur_spans));
+                cur_spans = vec![Span::styled(cont_prefix.clone(), prefix_style)];
+                cur_w = 0;
+            }
+            chunk.push(ch);
+            cur_w += cw;
+        }
+        if !chunk.is_empty() {
+            cur_spans.push(Span::styled(chunk, style));
+        }
+    }
+
+    if !has_any_text || cur_spans.len() > 1 || out.is_empty() {
+        out.push(Line::from(cur_spans));
+    }
+}
+
+fn build_pkgbuild_lines(
+    state: &AppState,
+    pb: &PkgbuildModalState,
+    max_w: u16,
+) -> Vec<Line<'static>> {
     let t = &state.theme;
+    let max_cols = usize::from(max_w.max(16));
     let Some(content) = pb.content.as_deref() else {
         return Vec::new();
     };
     if pb.show_diff {
         let Some(prev) = pb.previous.as_deref() else {
-            return vec![
-                Line::raw(""),
-                Line::from(Span::styled(
+            let mut out = vec![Line::raw("")];
+            push_prefixed_wrapped(
+                &mut out,
+                String::new(),
+                Style::default(),
+                vec![(
                     format!(
                         "No previously saved PKGBUILD baseline for '{}'.",
                         pb.pkg_name
                     ),
                     Style::default().fg(t.warning),
-                )),
-                Line::from(Span::styled(
-                    "Press [a] to save this version as the baseline for future diffs, or [d] for full source.",
+                )],
+                max_cols,
+            );
+            push_prefixed_wrapped(
+                &mut out,
+                String::new(),
+                Style::default(),
+                vec![(
+                    "Press [a] to save this version as the baseline for future diffs, or [d] for full source.".to_owned(),
                     t.muted_style(),
-                )),
-            ];
+                )],
+                max_cols,
+            );
+            return out;
         };
         let diff = crate::pkgbuild::compute_unified_diff(prev, content, 3);
         if diff.lines.is_empty() {
-            return vec![
-                Line::raw(""),
-                Line::from(Span::styled(
-                    "No changes since last saved PKGBUILD baseline.",
+            let mut out = vec![Line::raw("")];
+            push_prefixed_wrapped(
+                &mut out,
+                String::new(),
+                Style::default(),
+                vec![(
+                    "No changes since last saved PKGBUILD baseline.".to_owned(),
                     Style::default().fg(t.success),
-                )),
-                Line::from(Span::styled(
-                    "Press [d] to view the full PKGBUILD source.",
+                )],
+                max_cols,
+            );
+            push_prefixed_wrapped(
+                &mut out,
+                String::new(),
+                Style::default(),
+                vec![(
+                    "Press [d] to view the full PKGBUILD source.".to_owned(),
                     t.muted_style(),
-                )),
-            ];
+                )],
+                max_cols,
+            );
+            return out;
         }
         let mut out = Vec::with_capacity(diff.lines.len() + 2);
         let summary = if diff.truncated {
@@ -945,10 +1037,13 @@ fn build_pkgbuild_lines(state: &AppState, pb: &PkgbuildModalState) -> Vec<Line<'
                 diff.added, diff.removed
             )
         };
-        out.push(Line::from(Span::styled(
-            summary,
-            Style::default().fg(t.info),
-        )));
+        push_prefixed_wrapped(
+            &mut out,
+            String::new(),
+            Style::default(),
+            vec![(summary, Style::default().fg(t.info))],
+            max_cols,
+        );
         out.push(Line::raw(""));
         for dl in diff.lines {
             match dl.kind {
@@ -962,19 +1057,25 @@ fn build_pkgbuild_lines(state: &AppState, pb: &PkgbuildModalState) -> Vec<Line<'
                     let ln = dl
                         .new_lineno
                         .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
-                    out.push(Line::from(vec![
-                        Span::styled(format!("    {ln} "), t.muted_style()),
-                        Span::styled(format!("+{}", dl.text), Style::default().fg(t.success)),
-                    ]));
+                    push_prefixed_wrapped(
+                        &mut out,
+                        format!("    {ln} "),
+                        t.muted_style(),
+                        vec![(format!("+{}", dl.text), Style::default().fg(t.success))],
+                        max_cols,
+                    );
                 }
                 crate::pkgbuild::DiffLineKind::Removed => {
                     let ln = dl
                         .old_lineno
                         .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
-                    out.push(Line::from(vec![
-                        Span::styled(format!("{ln}      "), t.muted_style()),
-                        Span::styled(format!("-{}", dl.text), Style::default().fg(t.danger)),
-                    ]));
+                    push_prefixed_wrapped(
+                        &mut out,
+                        format!("{ln}      "),
+                        t.muted_style(),
+                        vec![(format!("-{}", dl.text), Style::default().fg(t.danger))],
+                        max_cols,
+                    );
                 }
                 crate::pkgbuild::DiffLineKind::Context => {
                     let oln = dl
@@ -983,10 +1084,13 @@ fn build_pkgbuild_lines(state: &AppState, pb: &PkgbuildModalState) -> Vec<Line<'
                     let nln = dl
                         .new_lineno
                         .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
-                    out.push(Line::from(vec![
-                        Span::styled(format!("{oln} {nln} "), t.muted_style()),
-                        Span::styled(format!(" {}", dl.text), Style::default().fg(t.text)),
-                    ]));
+                    push_prefixed_wrapped(
+                        &mut out,
+                        format!("{oln} {nln} "),
+                        t.muted_style(),
+                        vec![(format!(" {}", dl.text), Style::default().fg(t.text))],
+                        max_cols,
+                    );
                 }
             }
         }
@@ -997,18 +1101,18 @@ fn build_pkgbuild_lines(state: &AppState, pb: &PkgbuildModalState) -> Vec<Line<'
     for (idx, raw_line) in content.lines().enumerate() {
         let lineno = format!("{:>4} ", idx + 1);
         let trimmed = raw_line.trim_start();
-        let line_span = if trimmed.starts_with('#') {
-            Span::styled(raw_line.to_owned(), t.muted_style())
+        let segments = if trimmed.starts_with('#') {
+            vec![(raw_line.to_owned(), t.muted_style())]
         } else if (trimmed.contains("()") && trimmed.ends_with('{'))
             || matches!(
                 trimmed.split('(').next(),
                 Some("prepare" | "build" | "check" | "package" | "pkgver")
             ) && trimmed.contains("()")
         {
-            Span::styled(
+            vec![(
                 raw_line.to_owned(),
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            )
+            )]
         } else if let Some((k, v)) = raw_line.split_once('=')
             && !k.is_empty()
             && !k.trim().contains(' ')
@@ -1016,19 +1120,14 @@ fn build_pkgbuild_lines(state: &AppState, pb: &PkgbuildModalState) -> Vec<Line<'
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            out.push(Line::from(vec![
-                Span::styled(lineno, t.muted_style()),
-                Span::styled(format!("{k}="), Style::default().fg(t.info)),
-                Span::styled(v.to_owned(), Style::default().fg(t.text)),
-            ]));
-            continue;
+            vec![
+                (format!("{k}="), Style::default().fg(t.info)),
+                (v.to_owned(), Style::default().fg(t.text)),
+            ]
         } else {
-            Span::styled(raw_line.to_owned(), Style::default().fg(t.text))
+            vec![(raw_line.to_owned(), Style::default().fg(t.text))]
         };
-        out.push(Line::from(vec![
-            Span::styled(lineno, t.muted_style()),
-            line_span,
-        ]));
+        push_prefixed_wrapped(&mut out, lineno, t.muted_style(), segments, max_cols);
     }
     out
 }
@@ -1055,8 +1154,8 @@ pub fn pkgbuild_max_scroll(state: &AppState, pb: &PkgbuildModalState) -> usize {
     if body_h == 0 {
         return 0;
     }
-    let lines = build_pkgbuild_lines(state, pb);
-    wrapped_line_count(&lines, inner.width).saturating_sub(body_h)
+    let lines = build_pkgbuild_lines(state, pb, inner.width);
+    lines.len().saturating_sub(body_h)
 }
 
 pub(super) fn render_pkgbuild_modal(
@@ -1185,12 +1284,11 @@ pub(super) fn render_pkgbuild_modal(
         .wrap(Wrap { trim: false })
         .render(sections[1], buf);
     } else {
-        let lines = build_pkgbuild_lines(state, pb);
+        let lines = build_pkgbuild_lines(state, pb, sections[1].width);
         let body_h = usize::from(sections[1].height);
-        let max_scroll = wrapped_line_count(&lines, sections[1].width).saturating_sub(body_h);
+        let max_scroll = lines.len().saturating_sub(body_h);
         let scroll = pb.scroll_offset.min(max_scroll);
         Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
             .scroll((scroll.min(u16::MAX as usize) as u16, 0))
             .render(sections[1], buf);
     }

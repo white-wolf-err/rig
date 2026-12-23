@@ -65,6 +65,8 @@ mod exec;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use catalog_loads::merge_installed_aur_replacing_local;
 use catalog_loads::{
     handle_aur_load_event, handle_flatpak_load_event, merge_aur_catalog, merge_flatpak_catalog,
     spawn_aur_catalog_load, spawn_flatpak_catalog_load, spawn_inspect, spawn_pkgbuild_fetch,

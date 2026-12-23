@@ -512,7 +512,13 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
     let max_repo_len = state
         .repo_counts
         .iter()
-        .map(|r| r.repo.len())
+        .map(|r| {
+            if r.backend == BackendId::Flatpak {
+                r.repo.len() + 5 // room for `:user` / `:sys`
+            } else {
+                r.repo.len()
+            }
+        })
         .max()
         .unwrap_or(10);
     let cols = column_widths(bp, inner_w, max_repo_len);
@@ -855,7 +861,16 @@ fn render_package_list(state: &AppState, bp: LayoutBreakpoint, area: Rect, buf: 
             };
 
             let ascii = is_ascii(state);
-            let repo_label = format!("[{}]", pkg.key.repo);
+            let repo_label = if pkg.key.backend == BackendId::Flatpak {
+                match pkg.key.scope {
+                    rig_core::PkgScope::User => format!("[{}:user]", pkg.key.repo),
+                    rig_core::PkgScope::System => format!("[{}:sys]", pkg.key.repo),
+                }
+            } else if pkg.key.scope == rig_core::PkgScope::User {
+                format!("[{}:user]", pkg.key.repo)
+            } else {
+                format!("[{}]", pkg.key.repo)
+            };
             let mut row_spans = Vec::with_capacity(14);
             row_spans.push(Span::styled(
                 if is_selected { rail_sel } else { " " },
@@ -971,10 +986,21 @@ fn column_widths(bp: LayoutBreakpoint, inner_w: usize, max_repo_len: usize) -> T
             let fixed = 1 + 3 + 2;
             let avail = inner_w.saturating_sub(fixed);
             let show_desc = bp == LayoutBreakpoint::Wide && inner_w >= 86;
-            let repo_max = if show_desc { 18 } else { 14 };
-            let repo_cap = if show_desc { avail / 4 } else { avail / 5 };
-            let repo_w = (max_repo_len + 2).clamp(9, repo_max).min(repo_cap).max(7);
-            let size_w = 9usize.min(avail / 6).max(7);
+            let repo_max = if show_desc || inner_w >= 64 { 20 } else { 14 };
+            let repo_cap = if show_desc {
+                avail / 4
+            } else if inner_w >= 64 {
+                avail / 3
+            } else {
+                avail / 5
+            };
+            let repo_w = (max_repo_len + 2)
+                .clamp(9, repo_max)
+                .min(repo_cap)
+                .max(7.min(avail));
+            let size_w = 10usize
+                .min(avail / 6)
+                .max(7.min(avail.saturating_sub(repo_w)));
             if show_desc {
                 let ver_w = (avail * 18 / 100).clamp(14, 22);
                 let name_w = (avail * 25 / 100).clamp(18, 26);
@@ -989,7 +1015,7 @@ fn column_widths(bp: LayoutBreakpoint, inner_w: usize, max_repo_len: usize) -> T
             } else {
                 let rem = avail.saturating_sub(repo_w + size_w);
                 let ver_w = (rem * 44 / 100).clamp(13, 22).min(rem / 2);
-                let name_w = rem.saturating_sub(ver_w).max(12);
+                let name_w = rem.saturating_sub(ver_w);
                 TableCols {
                     repo: repo_w,
                     name: name_w,
@@ -1002,8 +1028,11 @@ fn column_widths(bp: LayoutBreakpoint, inner_w: usize, max_repo_len: usize) -> T
         LayoutBreakpoint::Narrow => {
             let fixed = 1 + 1 + 2;
             let avail = inner_w.saturating_sub(fixed);
-            let repo_w = (max_repo_len + 2).clamp(8, 12).min(avail / 3).max(6);
-            let name_w = avail.saturating_sub(repo_w).max(10);
+            let repo_w = (max_repo_len + 2)
+                .clamp(8, 12)
+                .min(avail / 3)
+                .max(6.min(avail));
+            let name_w = avail.saturating_sub(repo_w);
             TableCols {
                 repo: repo_w,
                 name: name_w,
@@ -1013,6 +1042,16 @@ fn column_widths(bp: LayoutBreakpoint, inner_w: usize, max_repo_len: usize) -> T
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_column_widths(
+    bp: LayoutBreakpoint,
+    inner_w: usize,
+    max_repo_len: usize,
+) -> (usize, usize, usize, usize, usize) {
+    let c = column_widths(bp, inner_w, max_repo_len);
+    (c.repo, c.name, c.desc, c.ver, c.size)
 }
 
 pub(super) fn highlight_spans(

@@ -264,7 +264,42 @@ impl NucleoSearchEngine {
             Tab::Remove => Some(self.tab_bits_remove.as_slice()),
             Tab::Updates => Some(self.tab_bits_updates.as_slice()),
         };
-        let mut indices = Vec::with_capacity((matched_len as usize).min(catalog.packages.len()));
+        let free_lower = ast.free_text_joined().trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = free_lower.split_whitespace().collect();
+        let single_tok = if tokens.len() == 1 {
+            Some(tokens[0])
+        } else {
+            None
+        };
+        let cap = (matched_len as usize).min(catalog.packages.len());
+        if free_lower.is_empty() {
+            let mut indices = Vec::with_capacity(cap);
+            for item in snap.matched_items(0..matched_len) {
+                let idx = *item.data as usize;
+                if let Some(bits) = tab_bits {
+                    let word = idx / 64;
+                    let mask = 1u64 << (idx % 64);
+                    if bits.get(word).is_none_or(|w| (w & mask) == 0) {
+                        continue;
+                    }
+                }
+                if let Some(pkg) = catalog.packages.get(idx)
+                    && matches_chip_filter(chip, pkg)
+                    && matches_tab_and_filters(tab, ast, pkg)
+                {
+                    indices.push(idx);
+                }
+            }
+            return SearchOutcome { indices, running };
+        }
+
+        // O(n) 4-tier stable bucket rerank: exact name -> prefix name -> substring/all-tokens name -> fuzzy/desc.
+        // Preserves `nucleo`'s score ordering within each tier so exact package names never lose to short descriptions.
+        let mut tier0 = Vec::new();
+        let mut tier1 = Vec::new();
+        let mut tier2 = Vec::new();
+        let mut tier3 = Vec::with_capacity(cap);
+        let mut name_buf = String::with_capacity(64);
         for item in snap.matched_items(0..matched_len) {
             let idx = *item.data as usize;
             if let Some(bits) = tab_bits {
@@ -278,9 +313,38 @@ impl NucleoSearchEngine {
                 && matches_chip_filter(chip, pkg)
                 && matches_tab_and_filters(tab, ast, pkg)
             {
-                indices.push(idx);
+                name_buf.clear();
+                for ch in pkg.key.name.chars() {
+                    name_buf.push(ch.to_ascii_lowercase());
+                }
+                if let Some(tok) = single_tok {
+                    if name_buf == tok {
+                        tier0.push(idx);
+                    } else if name_buf.starts_with(tok) {
+                        tier1.push(idx);
+                    } else if name_buf.contains(tok) {
+                        tier2.push(idx);
+                    } else {
+                        tier3.push(idx);
+                    }
+                } else if name_buf == free_lower {
+                    tier0.push(idx);
+                } else if name_buf.starts_with(free_lower.as_str()) {
+                    tier1.push(idx);
+                } else if name_buf.contains(free_lower.as_str())
+                    || tokens.iter().all(|t| name_buf.contains(t))
+                {
+                    tier2.push(idx);
+                } else {
+                    tier3.push(idx);
+                }
             }
         }
+        let mut indices = Vec::with_capacity(tier0.len() + tier1.len() + tier2.len() + tier3.len());
+        indices.extend(tier0);
+        indices.extend(tier1);
+        indices.extend(tier2);
+        indices.extend(tier3);
         SearchOutcome { indices, running }
     }
 }
@@ -609,7 +673,137 @@ mod tests {
         assert_eq!(out.indices.len(), 2);
     }
 
+    #[test]
+    fn exact_name_beats_short_description_matches_for_firefox_and_ripgrep() {
+        let mk = |name: &str, desc: &str| Package {
+            key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, name),
+            version: "1.0-1".into(),
+            installed_version: None,
+            desc: desc.into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        };
+        let mut cat = Catalog {
+            distro_id: "cachyos".into(),
+            packages: vec![
+                mk("dump_syms", "Symbol dumper for Firefox"),
+                mk("firefox-pure", "Firefox fork with privacy tweaks"),
+                mk("my-firefox-theme", "Custom browser styling"),
+                mk(
+                    "firefox",
+                    "Fast, Private & Safe Web Browser built with a modern multi-process engine",
+                ),
+                mk("repgrep", "An interactive replacer for ripgrep"),
+                mk("ripgrep-all", "Search in PDFs, E-Books, Office docs"),
+                mk(
+                    "ripgrep",
+                    "A search tool that combines the usability of The Silver Searcher with raw speed",
+                ),
+                mk("git-gui", "Graphical interface to Git"),
+                mk("lazygit-extra", "Terminal wrapper mentioning git and gui"),
+            ],
+            repo_counts: Vec::new(),
+        };
+        cat.recompute_repo_counts();
+
+        let mut engine = NucleoSearchEngine::new(Arc::new(|| {}));
+        engine.set_catalog(&cat);
+
+        let run_query = |eng: &mut NucleoSearchEngine, q: &str| {
+            let ast = parse_query(q);
+            let mut out = eng.query(&cat, Tab::Install, &ChipFilter::All, &ast, 50);
+            while out.running {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                out = eng.tick(&cat, Tab::Install, &ChipFilter::All, &ast, 20);
+            }
+            out.indices
+                .into_iter()
+                .map(|i| cat.packages[i].key.name.as_str())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            run_query(&mut engine, "firefox"),
+            vec!["firefox", "firefox-pure", "my-firefox-theme", "dump_syms"]
+        );
+        assert_eq!(
+            run_query(&mut engine, "ripgrep"),
+            vec!["ripgrep", "ripgrep-all", "repgrep"]
+        );
+        let git_gui = run_query(&mut engine, "git gui");
+        assert_eq!(git_gui.first().copied(), Some("git-gui"));
+    }
+
     proptest::proptest! {
+        #[test]
+        fn prop_exact_name_match_always_ranks_first(
+            noise_count in 1usize..20,
+            target in proptest::sample::select(vec!["git", "curl", "fd", "bat", "ripgrep", "firefox"]),
+        ) {
+            let mut packages: Vec<Package> = (0..noise_count)
+                .map(|i| Package {
+                    key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, format!("ztool-{i}")),
+                    version: "1.0".into(),
+                    installed_version: None,
+                    desc: format!("for {target}").into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: false,
+                    explicit: false,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                })
+                .collect();
+            packages.push(Package {
+                key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, format!("{target}-utils")),
+                version: "1.0".into(),
+                installed_version: None,
+                desc: "Prefix match with longer description text than the noise items".into(),
+                installed_size: None,
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            });
+            packages.push(Package {
+                key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, target),
+                version: "1.0".into(),
+                installed_version: None,
+                desc: "Very long description text that used to cause nucleo to penalize exact package name".into(),
+                installed_size: None,
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            });
+            let mut cat = Catalog {
+                distro_id: "test".into(),
+                packages,
+                repo_counts: Vec::new(),
+            };
+            cat.recompute_repo_counts();
+            let mut engine = NucleoSearchEngine::new(Arc::new(|| {}));
+            engine.set_catalog(&cat);
+            let ast = parse_query(target);
+            let mut out = engine.query(&cat, Tab::Install, &ChipFilter::All, &ast, 50);
+            while out.running {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                out = engine.tick(&cat, Tab::Install, &ChipFilter::All, &ast, 20);
+            }
+            proptest::prop_assert!(!out.indices.is_empty());
+            proptest::prop_assert_eq!(cat.packages[out.indices[0]].key.name.as_str(), target);
+        }
+
         #[test]
         fn prop_filter_indices_with_chip_is_sorted_unique_and_valid(
             pkg_flags in proptest::collection::vec((0u8..4, proptest::bool::ANY, proptest::bool::ANY, proptest::bool::ANY), 0..40),

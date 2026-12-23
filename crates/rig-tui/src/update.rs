@@ -998,6 +998,8 @@ fn switch_tab(state: &mut AppState, tab: Tab, effects: &mut Vec<Effect>) {
         state.active_tab = tab;
         state.active_chip = ChipFilter::All;
         state.remove_filter = RemoveFilter::All;
+        state.marked.clear();
+        state.selected_idx = None;
         state.detail_scroll = 0;
         state.recompute_chips();
         state.recompute_queue_size();
@@ -1019,6 +1021,7 @@ fn cycle_chip_filter(state: &mut AppState, delta: isize, effects: &mut Vec<Effec
     let next = (cur + delta).rem_euclid(len) as usize;
     state.active_chip = state.available_chips[next].clone();
     sync_remove_filter_from_chip(state);
+    state.selected_idx = None;
     state.detail_scroll = 0;
     refresh_filtered_view(state, effects);
     maybe_trigger_lazy_catalog_load(state, effects);

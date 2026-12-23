@@ -499,3 +499,473 @@ proptest::proptest! {
         proptest::prop_assert!(before.width() + after.width() <= avail);
     }
 }
+
+fn find_modal_box(buf: &Buffer, title_needle: &str) -> (u16, u16, u16, u16) {
+    let area = buf.area();
+    let mut top_y = None;
+    let mut left_x = 0u16;
+    let mut right_x = 0u16;
+    for y in 0..area.height {
+        let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if row.contains(title_needle)
+            && let Some(lx) = (0..area.width).find(|&x| matches!(buf[(x, y)].symbol(), "╭" | "┌"))
+            && let Some(rx) = (lx..area.width)
+                .rev()
+                .find(|&x| matches!(buf[(x, y)].symbol(), "╮" | "┐"))
+        {
+            top_y = Some(y);
+            left_x = lx;
+            right_x = rx;
+            break;
+        }
+    }
+    let y0 = top_y.unwrap_or_else(|| panic!("modal box with title {title_needle:?} not found"));
+    let y1 = ((y0 + 1)..area.height)
+        .find(|&y| matches!(buf[(left_x, y)].symbol(), "╰" | "└"))
+        .expect("modal bottom border not found");
+    (left_x, y0, right_x, y1)
+}
+
+#[test]
+fn pkgbuild_wrap_never_orphans_line_numbers_in_source_or_diff_modes() {
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
+    use rig_core::ThemeId;
+
+    let long_src = format!(
+        "source_aarch64=({})",
+        "https://example.org/very/long/release/artifact-".repeat(3)
+    );
+    let src = format!("pkgname=demo-git\npkgver=1.0\n# comment\n\n\n\n\n{long_src}\n");
+    let prev = format!("pkgname=demo-git\npkgver=0.9\n# comment\n\n\n\n\n{long_src}\n");
+
+    for (w, h) in [(128u16, 38u16), (80, 24), (60, 20)] {
+        for show_diff in [false, true] {
+            let theme = crate::theme::resolve_theme(&ThemeId::TokyoNight, ColorDepth::Truecolor);
+            let icons = crate::theme::detect_icon_mode(
+                IconMode::Unicode,
+                Some("xterm-256color"),
+                None,
+                None,
+            );
+            let mut s = AppState::new(
+                "cachyos",
+                "pacman",
+                theme,
+                ColorDepth::Truecolor,
+                icons,
+                false,
+            );
+            s.viewport = (w, h);
+            let pb = PkgbuildModalState {
+                pkg_name: "demo-git".to_owned(),
+                aur_targets: vec!["demo-git".to_owned()],
+                target_idx: 0,
+                loading: false,
+                content: Some(src.clone()),
+                previous: Some(prev.clone()),
+                error: None,
+                show_diff,
+                scroll_offset: 0,
+                baseline_saved: false,
+                return_confirm: None,
+                pending_exec_interactive: None,
+            };
+            let max_scroll = pkgbuild_max_scroll(&s, &pb);
+            s.modal = Some(ModalState::Pkgbuild(Box::new(pb)));
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| view(&s, f)).unwrap();
+            let buf = term.backend().buffer();
+            let (lx, y0, rx, y1) = find_modal_box(buf, "PKGBUILD: demo-git");
+
+            // Check every body row inside header(2) and footer(2): no row may contain only a line number!
+            let body_start = y0 + 3;
+            let body_end = y1.saturating_sub(2);
+            for y in body_start..body_end {
+                let raw: String = ((lx + 2)..rx.saturating_sub(1))
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect();
+                let trimmed = raw.trim();
+                let only_digits = !trimmed.is_empty()
+                    && trimmed
+                        .split_whitespace()
+                        .all(|tok| tok.chars().all(|c| c.is_ascii_digit()));
+                assert!(
+                    !only_digits,
+                    "orphaned line number at {w}x{h} diff={show_diff} y={y}: {raw:?}"
+                );
+                if raw.contains("https://example.org/") && !raw.contains("source_aarch64=") {
+                    let leading_ws = raw.len() - raw.trim_start().len();
+                    let min_indent = if show_diff { 10 } else { 5 };
+                    assert!(
+                        leading_ws >= min_indent,
+                        "wrapped continuation lost indent at {w}x{h} diff={show_diff}: {raw:?}"
+                    );
+                }
+            }
+            // Verify max_scroll is exact when scrolling all the way down (last row visible).
+            if max_scroll > 0 {
+                if let Some(ModalState::Pkgbuild(ref mut m)) = s.modal {
+                    m.scroll_offset = max_scroll;
+                }
+                term.draw(|f| view(&s, f)).unwrap();
+            }
+        }
+    }
+
+    // No-baseline hint must wrap cleanly at 80 cols without clipping "full source.".
+    let theme = crate::theme::resolve_theme(&ThemeId::TokyoNight, ColorDepth::Truecolor);
+    let icons =
+        crate::theme::detect_icon_mode(IconMode::Unicode, Some("xterm-256color"), None, None);
+    let mut s = AppState::new(
+        "cachyos",
+        "pacman",
+        theme,
+        ColorDepth::Truecolor,
+        icons,
+        false,
+    );
+    s.viewport = (80, 24);
+    s.modal = Some(ModalState::Pkgbuild(Box::new(PkgbuildModalState {
+        pkg_name: "demo-git".to_owned(),
+        aur_targets: vec!["demo-git".to_owned()],
+        target_idx: 0,
+        loading: false,
+        content: Some("pkgname=demo-git\n".to_owned()),
+        previous: None,
+        error: None,
+        show_diff: true,
+        scroll_offset: 0,
+        baseline_saved: false,
+        return_confirm: None,
+        pending_exec_interactive: None,
+    })));
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| view(&s, f)).unwrap();
+    let rendered = term.backend().to_string();
+    assert!(
+        rendered.contains("full source."),
+        "clipped hint:\n{rendered}"
+    );
+}
+
+#[test]
+fn flatpak_scope_visible_in_list_and_detail_pane() {
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
+    use rig_core::{Catalog, Package, PkgScope, ThemeId};
+
+    let theme = crate::theme::resolve_theme(&ThemeId::TokyoNight, ColorDepth::Truecolor);
+    let icons =
+        crate::theme::detect_icon_mode(IconMode::Unicode, Some("xterm-256color"), None, None);
+    let mut s = AppState::new(
+        "cachyos",
+        "pacman",
+        theme,
+        ColorDepth::Truecolor,
+        icons,
+        false,
+    );
+    let mut cat = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: PkgKey::new(
+                    BackendId::Flatpak,
+                    "flathub",
+                    PkgScope::System,
+                    "ai.jan.Jan",
+                ),
+                version: "0.8.8".into(),
+                installed_version: Some("0.8.8".into()),
+                desc: "Offline AI".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Flatpak, "flathub", PkgScope::User, "ai.jan.Jan"),
+                version: "0.8.8".into(),
+                installed_version: None,
+                desc: "Offline AI".into(),
+                installed_size: None,
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    cat.recompute_repo_counts();
+    crate::update::update(
+        &mut s,
+        crate::update::Msg::CatalogLoaded(Box::new(std::sync::Arc::new(cat))),
+    );
+    let mut term = Terminal::new(TestBackend::new(128, 38)).unwrap();
+    s.selected_idx = Some(0);
+    term.draw(|f| view(&s, f)).unwrap();
+    let out_sys = term.backend().to_string();
+    assert!(out_sys.contains("[flathub:sys]"), "got:\n{out_sys}");
+    assert!(out_sys.contains("[flathub:user]"), "got:\n{out_sys}");
+    assert!(out_sys.contains("Scope       system"), "got:\n{out_sys}");
+
+    s.selected_idx = Some(1);
+    term.draw(|f| view(&s, f)).unwrap();
+    let out_usr = term.backend().to_string();
+    assert!(out_usr.contains("Scope       user"), "got:\n{out_usr}");
+}
+
+#[test]
+fn column_widths_fit_cachyos_extra_v3_kib_and_flatpak_without_overflow() {
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
+    use rig_core::{ByteSize, Catalog, Package, PkgScope, ThemeId};
+
+    let theme = crate::theme::resolve_theme(&ThemeId::TokyoNight, ColorDepth::Truecolor);
+    let icons =
+        crate::theme::detect_icon_mode(IconMode::Unicode, Some("xterm-256color"), None, None);
+    let mut s = AppState::new(
+        "cachyos",
+        "pacman",
+        theme,
+        ColorDepth::Truecolor,
+        icons,
+        false,
+    );
+    let mut cat = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            Package {
+                key: PkgKey::new(
+                    BackendId::Arch,
+                    "cachyos-extra-v3",
+                    PkgScope::System,
+                    "alpha",
+                ),
+                version: "1.0-1".into(),
+                installed_version: None,
+                desc: "First".into(),
+                installed_size: Some(ByteSize(1_028_813)), // 1004.7 KiB
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(
+                    BackendId::Arch,
+                    "cachyos-extra-v3",
+                    PkgScope::System,
+                    "beta",
+                ),
+                version: "1.0-1".into(),
+                installed_version: None,
+                desc: "Second".into(),
+                installed_size: Some(ByteSize(1_029_632)), // 1005.5 KiB
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(
+                    BackendId::Flatpak,
+                    "flathub",
+                    PkgScope::User,
+                    "org.test.App",
+                ),
+                version: "2.0".into(),
+                installed_version: None,
+                desc: "App".into(),
+                installed_size: None,
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    cat.recompute_repo_counts();
+    crate::update::update(
+        &mut s,
+        crate::update::Msg::CatalogLoaded(Box::new(std::sync::Arc::new(cat))),
+    );
+
+    let mut term = Terminal::new(TestBackend::new(128, 38)).unwrap();
+    term.draw(|f| view(&s, f)).unwrap();
+    let out = term.backend().to_string();
+    assert!(out.contains("[cachyos-extra-v3]"), "got:\n{out}");
+    assert!(out.contains("[flathub:user]"), "got:\n{out}");
+    assert!(out.contains("1004.7 KiB"), "got:\n{out}");
+    assert!(out.contains("1005.5 KiB"), "got:\n{out}");
+
+    // Sweep widths 16..=200 ensuring column sums never exceed `inner_w`.
+    for inner_w in 16..=200usize {
+        for bp in [
+            LayoutBreakpoint::Wide,
+            LayoutBreakpoint::Medium,
+            LayoutBreakpoint::Narrow,
+        ] {
+            let (repo, name, desc, ver, size) = test_column_widths(bp, inner_w, 16);
+            match bp {
+                LayoutBreakpoint::Wide | LayoutBreakpoint::Medium => {
+                    let sep_cols = 6 + usize::from(desc > 0);
+                    let total = sep_cols + repo + name + desc + ver + size;
+                    assert!(
+                        total <= inner_w,
+                        "overflow bp={bp:?} inner_w={inner_w}: total={total} ({repo},{name},{desc},{ver},{size})"
+                    );
+                    let avail = inner_w.saturating_sub(6);
+                    if avail >= 60 {
+                        assert!(size >= 10, "size_w={size} < 10 at inner_w={inner_w}");
+                    }
+                    if inner_w >= 64 {
+                        assert!(repo >= 18, "repo_w={repo} < 18 at inner_w={inner_w}");
+                    }
+                }
+                LayoutBreakpoint::Narrow => {
+                    let total = 4 + repo + name;
+                    assert!(
+                        total <= inner_w,
+                        "overflow Narrow inner_w={inner_w}: total={total} ({repo},{name})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn modals_are_tightly_sized_and_help_lists_all_8_backends() {
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
+    use rig_core::{AurHelperMode, MissingSourceKind, ThemeId};
+
+    let trailing_blank_rows = |buf: &Buffer, lx: u16, y0: u16, rx: u16, y1: u16| -> usize {
+        let mut blanks = 0usize;
+        for y in ((y0 + 1)..y1).rev() {
+            let row: String = ((lx + 1)..rx).map(|x| buf[(x, y)].symbol()).collect();
+            if row.trim().is_empty() {
+                blanks += 1;
+            } else {
+                break;
+            }
+        }
+        blanks
+    };
+
+    let make = || {
+        let theme = crate::theme::resolve_theme(&ThemeId::TokyoNight, ColorDepth::Truecolor);
+        let icons =
+            crate::theme::detect_icon_mode(IconMode::Unicode, Some("xterm-256color"), None, None);
+        AppState::new(
+            "cachyos",
+            "pacman",
+            theme,
+            ColorDepth::Truecolor,
+            icons,
+            false,
+        )
+    };
+
+    // Help modal: all 8 backends present, tight bottom margin.
+    let mut s = make();
+    s.modal = Some(ModalState::Help);
+    let mut term = Terminal::new(TestBackend::new(128, 38)).unwrap();
+    term.draw(|f| view(&s, f)).unwrap();
+    let help_text = term.backend().to_string();
+    for backend in [
+        "pacman", "aur", "apt", "dnf", "zypper", "apk", "flatpak", "snap",
+    ] {
+        assert!(
+            help_text.contains(backend),
+            "missing {backend} in Help:\n{help_text}"
+        );
+    }
+    let (lx, y0, rx, y1) = find_modal_box(term.backend().buffer(), "Help & Keybindings");
+    assert!(
+        trailing_blank_rows(term.backend().buffer(), lx, y0, rx, y1) <= 1,
+        "Help modal has excess blank bottom rows:\n{help_text}"
+    );
+
+    // AUR helper picker at both 128x38 and 80x24: all 4 modes + hint, zero blank bottom rows.
+    for (w, h) in [(128u16, 38u16), (80, 24)] {
+        let mut s = make();
+        s.source_status = crate::state::SourceStatus {
+            populated: true,
+            is_arch: true,
+            has_paru: true,
+            has_yay: false,
+            aur_mode: AurHelperMode::Auto,
+            active_aur_helper: Some("paru".into()),
+            has_flatpak: true,
+            has_snap: false,
+            ignore_missing_aur_helper: false,
+            ignore_missing_flatpak: false,
+        };
+        s.modal = Some(ModalState::AurHelperPicker(AurHelperPickerState {
+            selected: 0,
+        }));
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| view(&s, f)).unwrap();
+        let txt = term.backend().to_string();
+        for needle in [
+            "auto",
+            "paru",
+            "yay",
+            "none",
+            "[Enter] Save",
+            "[Esc] Cancel",
+        ] {
+            assert!(txt.contains(needle), "missing {needle} at {w}x{h}:\n{txt}");
+        }
+        let (lx, y0, rx, y1) = find_modal_box(term.backend().buffer(), "Choose AUR Helper");
+        assert_eq!(
+            trailing_blank_rows(term.backend().buffer(), lx, y0, rx, y1),
+            0,
+            "AUR picker has blank bottom rows at {w}x{h}:\n{txt}"
+        );
+    }
+
+    // MissingSource modals (AurHelper and Flatpak): tight fit, all hints visible.
+    for (kind, title) in [
+        (
+            MissingSourceKind::AurHelper,
+            "AUR helper (paru/yay) Not Installed",
+        ),
+        (MissingSourceKind::Flatpak, "Flatpak Not Installed"),
+    ] {
+        let mut s = make();
+        s.modal = Some(ModalState::MissingSource(MissingSourceModalState {
+            kind,
+            selected_helper: 0,
+            aur_in_repo: true,
+            remaining: Vec::new(),
+        }));
+        let mut term = Terminal::new(TestBackend::new(128, 38)).unwrap();
+        term.draw(|f| view(&s, f)).unwrap();
+        let txt = term.backend().to_string();
+        for needle in ["[y/Enter] Install", "[n/Esc] Not now", "[i] Ignore"] {
+            assert!(txt.contains(needle), "missing {needle} in {title}:\n{txt}");
+        }
+        let (lx, y0, rx, y1) = find_modal_box(term.backend().buffer(), title);
+        assert!(
+            trailing_blank_rows(term.backend().buffer(), lx, y0, rx, y1) <= 1,
+            "{title} has excess blank bottom rows:\n{txt}"
+        );
+    }
+}

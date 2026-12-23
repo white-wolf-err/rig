@@ -33,12 +33,12 @@ use chrome::{
     render_filter_bar, render_footer, render_header, render_search, slice_input_around_cursor,
 };
 use detail::{render_detail_overlay, render_detail_pane};
-#[cfg(test)]
-use list::highlight_spans;
 use list::{
     catalog_banner_row_count, compute_list_scroll_start, compute_wide_selected_height,
     desired_selected_pane_height, render_body_with_layout,
 };
+#[cfg(test)]
+use list::{highlight_spans, test_column_widths};
 use modals::{
     render_aur_helper_picker_modal, render_confirm_modal, render_help_modal,
     render_missing_source_modal, render_password_modal, render_pkgbuild_modal,

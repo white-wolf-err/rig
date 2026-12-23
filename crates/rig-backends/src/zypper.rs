@@ -140,13 +140,21 @@ impl Backend for ZypperBackend {
             "lu".to_owned(),
         ];
 
-        let (se_res, lu_res) = tokio::join!(
-            self.run_cached(ctx, &se_args, ZYPPER_OK_CODES, cancel),
-            self.run_cached(ctx, &lu_args, ZYPPER_OK_CODES, cancel),
-        );
-
-        let updates = parse_zypper_updates_xml(&lu_res?.stdout);
-        let mut packages = parse_zypper_solvables_xml(&se_res?.stdout);
+        // Run `se` and `lu` sequentially: concurrent `zypper` processes fight libzypp's lock
+        // and fail with exit code 7 (`ZYPPER_EXIT_ERR_ZYPP`).
+        let se_out = self
+            .run_cached(ctx, &se_args, ZYPPER_OK_CODES, cancel)
+            .await?;
+        let updates = match self
+            .run_cached(ctx, &lu_args, ZYPPER_OK_CODES, cancel)
+            .await
+        {
+            Ok(lu_out) => parse_zypper_updates_xml(&lu_out.stdout),
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+            // Exit 7 (busy/unreadable repos) or missing metadata must not hide installed packages.
+            Err(_) => BTreeMap::new(),
+        };
+        let mut packages = parse_zypper_solvables_xml(&se_out.stdout);
         for pkg in &mut packages {
             if pkg.installed
                 && let Some(new_ver) = updates.get(pkg.key.name.as_str())
@@ -573,5 +581,85 @@ mod tests {
         assert_eq!(plan.to_install[0].name, "figlet");
         assert_eq!(plan.download_size, Some(rig_core::ByteSize(2_999_052)));
         assert_eq!(plan.installed_size_delta, Some(78_842_067));
+    }
+
+    #[tokio::test]
+    async fn sync_snapshot_runs_se_and_lu_sequentially_and_degrades_exit_7() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lock_dir = dir.path().join("zypp.lock");
+        let log_file = dir.path().join("calls.log");
+        let script = dir.path().join("fake-zypper");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+LOCK='{lock}'
+LOG='{log}'
+if ! mkdir "$LOCK" 2>/dev/null; then
+  echo "CONCURRENT_LOCK_CONTENTION" >&2
+  exit 99
+fi
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+echo "$4" >> "$LOG"
+if [ "$4" = "se" ]; then
+  sleep 0.05
+  cat <<'EOF'
+<solvable status="installed" name="bash" kind="package" edition="5.3-1" arch="x86_64" repository="repo-oss"/>
+<solvable status="not-installed" name="figlet" kind="package" edition="2.2.5-1" arch="x86_64" repository="repo-oss"/>
+EOF
+  exit 0
+fi
+if [ "$4" = "lu" ]; then
+  if [ "${{FAKE_LU_MODE:-exit7}}" = "exit7" ]; then
+    echo "System management is locked" >&2
+    exit 7
+  fi
+  cat <<'EOF'
+<update kind="package" name="bash" edition="5.3-2" arch="x86_64" edition-old="5.3-1">
+EOF
+  exit 100
+fi
+exit 1
+"#,
+                lock = lock_dir.display(),
+                log = log_file.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let backend = ZypperBackend::new(ZypperBackendConfig {
+            zypper_bin: script.clone(),
+            rpm_bin: None,
+            lock_path: dir.path().join("zypp.pid"),
+            extra_protected: Vec::new(),
+        });
+
+        // Exit 7 from `lu` must degrade cleanly without failing `sync_snapshot`.
+        let snap = backend
+            .sync_snapshot(&QueryContext::new(), &CancellationToken::new())
+            .await
+            .expect("exit 7 from lu should degrade to empty updates");
+        assert_eq!(snap.packages.len(), 2);
+        assert!(
+            snap.packages
+                .iter()
+                .any(|p| p.key.name == "bash" && p.installed)
+        );
+        assert!(snap.packages.iter().all(|p| !p.has_update));
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(calls.lines().collect::<Vec<_>>(), vec!["se", "lu"]);
+
+        // Pre-cancelled token returns `BackendError::Cancelled`.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = backend
+            .sync_snapshot(&QueryContext::new(), &cancelled)
+            .await;
+        assert!(matches!(err, Err(BackendError::Cancelled)));
     }
 }
