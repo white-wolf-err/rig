@@ -1,0 +1,167 @@
+# CLI Commands and Flags Reference
+
+Every subcommand and flag mirrors `crates/rig/src/cli.rs`. Help text adapts automatically to the detected distro (hiding AUR flags off Arch, hiding `--all` when only one source exists, and hiding internal `exec` and `__complete` everywhere).
+
+Learn concept: [Why rig exists](../learn/01-why-rig-exists.md), [Caches and operations](../learn/05-caches-and-operations.md).
+
+## Global flags
+
+```text
+rig [--aur | --all | --official] [--color <auto|always|never>]
+    [--icons <auto|ascii|unicode|nerd>] [--theme <id>]
+    [--backend <id> | --source <id>] [--reduced-motion]
+    [--aur-helper <auto|paru|yay|none>] [--config <path>]
+    [--backends] [--json]
+```
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--aur` | `false` | Open the TUI focused on installed/live AUR packages (Arch only). Conflicts with `--all`, `--official`. |
+| `--all` | `false` | Open the TUI across all available sources (official repos, AUR on Arch, Flatpak when present). |
+| `--official` | `false` | Limit the TUI to official repository packages only (Arch only). |
+| `--color <mode>` | config/env | Force color output (`auto`, `always`, `never`). See [Themes, color depth, and icons](../learn/06-tui-and-theming.md#themes-color-depth-and-icons). |
+| `--icons <mode>` | config/env | Icon glyph set (`auto`, `ascii`, `unicode`, `nerd`). `nerd` requires a patched font. |
+| `--theme <id>` | config | Override configured theme (`terminal`, `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `rose-pine`, `kanagawa-wave`, or custom filename stem). |
+| `--backend <id>` / `--source <id>` | auto | Scope execution to one backend (`pacman`, `aur`, `apt`, `dnf`, `zypper`, `apk`, `flatpak`, `snap`). |
+| `--reduced-motion` | `false` | Disable spinners and animations. |
+| `--aur-helper <mode>` | config | Override AUR helper (`auto`, `paru`, `yay`, `none`) for this run (Arch only). |
+| `--config <path>` | XDG path | Load an explicit `config.toml` file. |
+| `--backends` | `false` | Print detected backend availability and exit (`--json` emits structured JSON). |
+| `--json` | `false` | Emit structured JSON where supported (`--backends`, `doctor`, `history`). |
+| `--askpass-client <path>` | hidden | Internal `SUDO_ASKPASS` socket client invoked by `sudo -A`. |
+
+## Subcommands
+
+### `search`
+
+```text
+rig search [--aur | --all] <query...>
+```
+
+Search packages with free text and [Query AST](../learn/02-domain-and-identity.md#query-ast) filters (`repo:`, `is:`, `source:`, `size:`).
+
+### `list`
+
+```text
+rig list [--aur | --all] [--installed] [--updates] [--orphans] [--explicit] [--foreign]
+```
+
+List packages matching the given state flags across the active [Catalog](../learn/02-domain-and-identity.md#catalogs).
+
+### `info`
+
+```text
+rig info [--aur | --all] <package>
+```
+
+Show full metadata for `name`, `repo/name`, `aur/name`, or a Flatpak app ID.
+
+### `install`
+
+```text
+rig install [--aur | --all] [--dry-run] [--yes] <packages...>
+```
+
+Compute and print a [Transaction Plan](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation), prompt `[Y/n]` (unless `--yes`), and execute through the [PTY Engine](../learn/03-execution-engine.md#pty-engine). Pass `-` to read package names from stdin.
+
+### `remove`
+
+```text
+rig remove [--aur | --all] [--dry-run] [--yes] <packages...>
+```
+
+Compute and print a removal [Transaction Plan](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation). Removing a [Protected Package](../learn/04-backends-and-safety.md#protected-packages) always requires typing exact `CONFIRM`, even with `--yes`. Pass `-` to read package names from stdin.
+
+### `update`
+
+```text
+rig update [--aur | --all] [--dry-run] [--yes]
+```
+
+Preview and run a full system upgrade (on Arch, always full `pacman -Syu`, never partial upgrades). See [Arch backend](../learn/04-backends-and-safety.md#arch-backend).
+
+### `completions`
+
+```text
+rig completions <zsh|bash|fish>
+```
+
+Print a distro-aware shell completion script (hides AUR off Arch). Skips Tokio, tracing, locks, and network access.
+
+### `doctor`
+
+```text
+rig doctor [--json]
+```
+
+Diagnose detected backends, locks, privilege escalators, `RIGCAT02` caches (including `aur-catalog.rkyv` and `flatpak-catalog.rkyv`), and terminal settings.
+
+### `config`
+
+Manage `$XDG_CONFIG_HOME/rig/config.toml` ([Configuration Reference](config.md)):
+
+- **`path`** — Print the active `config.toml` path.
+- **`init`** (`--force`) — Write a documented default `config.toml`.
+- **`check`** — Validate `config.toml` and report unknown or invalid keys.
+- **`edit`** — Open `config.toml` in `$VISUAL` or `$EDITOR`.
+- **`aur-helper`** (`[mode]`) — Show or persist `auto`, `paru`, `yay`, or `none` (Arch only).
+
+### `clean`
+
+```text
+rig clean [--cache | --orphans] [--dry-run] [--yes]
+```
+
+Preview sizes and clean package cache and/or orphan dependencies.
+
+### `files`
+
+```text
+rig files <package>
+```
+
+List files installed by an existing package.
+
+### `owns`
+
+```text
+rig owns <path>
+```
+
+Print which installed package owns `<path>`.
+
+### `export`
+
+```text
+rig export [--explicit]
+```
+
+Print installed package names, one per line (`--explicit` limits to explicitly installed packages).
+
+### `history`
+
+```text
+rig history [--limit <N>] [--json]
+```
+
+Display recent transactions from `history.jsonl` with UTC timestamps (default limit `20`). See [History, crash recovery, and logging](../learn/05-caches-and-operations.md#history-crash-recovery-and-logging).
+
+### `exec`
+
+Hidden internal debugging subcommand:
+
+```text
+rig exec [--interactive] <cmd...>
+```
+
+Runs an arbitrary command inside `rig`'s [PTY Engine](../learn/03-execution-engine.md#pty-engine) pane.
+
+### `__complete`
+
+Hidden cache-only completion helper:
+
+```text
+rig __complete [args...]
+```
+
+Streams validated `rkyv` caches without Tokio, tracing, subprocesses, or network access. Recognizes `--backend`/`--source`, `--flatpak`, `aur/`, `flatpak/`, and `--all`. See [Fast cache-only completions](../learn/05-caches-and-operations.md#fast-cache-only-completions).

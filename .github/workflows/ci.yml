@@ -31,6 +31,9 @@ jobs:
       - name: Doc tests
         run: cargo test --doc --workspace
 
+      - name: Documentation integrity check
+        run: python3 scripts/check-docs.py
+
       - name: Release nucleo 100k search latency gate
         run: cargo test --release -p rig-tui nucleo_100k
 

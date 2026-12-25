@@ -6,7 +6,7 @@ A fast, static-binary package manager TUI for Linux, written in Rust.
 
 One keyboard-first interface across Arch, AUR, Debian/Ubuntu, Fedora/Rocky, Alpine, openSUSE, Flatpak, and Snap.
 
-[Install](#install) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Distros](#supported-distros) · [Keybindings](#keybindings) · [Config](#configuration)
+[Install](#install) · [Quick Start](#quick-start) · [Docs](docs/README.md) · [Screenshots](#screenshots) · [Distros](#supported-distros) · [Keybindings](#keybindings) · [Config](#configuration)
 
 <br>
 
