@@ -34,6 +34,7 @@ pub(super) fn write_cli_complete<W: Write>(
     let aur_only = parsed.aur_only;
     let flatpak_only = parsed.flatpak_only;
     let include_all = parsed.include_all;
+    let describe = parsed.describe;
     let positionals = parsed.positionals;
 
     let subcommands = [
@@ -124,15 +125,37 @@ pub(super) fn write_cli_complete<W: Write>(
         seen: HashSet<String>,
         emitted: usize,
         cap: Option<usize>,
+        describe: bool,
         pipe_broken: bool,
     }
     impl<W: Write> CompleteEmitter<'_, W> {
         fn emit(&mut self, candidate: String) -> bool {
+            self.emit_with_desc(candidate, None)
+        }
+
+        fn emit_with_desc(&mut self, candidate: String, desc: Option<&str>) -> bool {
             if self.pipe_broken || self.cap.is_some_and(|limit| self.emitted >= limit) {
                 return false;
             }
             if self.seen.insert(candidate.clone()) {
-                if writeln!(self.out, "{candidate}").is_err() {
+                let res = if self.describe
+                    && let Some(d) = desc.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let clean: String = d
+                        .chars()
+                        .map(|c| {
+                            if c == '\t' || c == '\r' || c == '\n' {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect();
+                    writeln!(self.out, "{candidate}\t{clean}")
+                } else {
+                    writeln!(self.out, "{candidate}")
+                };
+                if res.is_err() {
                     self.pipe_broken = true;
                     return false;
                 }
@@ -143,7 +166,7 @@ pub(super) fn write_cli_complete<W: Write>(
     }
 
     let cap: Option<usize> =
-        if (want_aur || want_flatpak || include_all) && !only_installed && !only_updates {
+        if only_installed || ((want_aur || want_flatpak || include_all) && !only_updates) {
             None
         } else {
             Some(200)
@@ -153,6 +176,7 @@ pub(super) fn write_cli_complete<W: Write>(
         seen: HashSet::new(),
         emitted: 0,
         cap,
+        describe,
         pipe_broken: false,
     };
 
@@ -168,10 +192,34 @@ pub(super) fn write_cli_complete<W: Write>(
 
     let aur_cache_path = path.parent().map(|d| d.join(AUR_CATALOG_CACHE_FILE));
     let flatpak_cache_path = path.parent().map(|d| d.join(FLATPAK_CATALOG_CACHE_FILE));
+    let extras_cache_path = path.parent().map(|d| d.join(INSTALLED_EXTRAS_CACHE_FILE));
 
     let name_matches = |name: &str| -> bool {
         name_prefix.is_empty() || name.to_ascii_lowercase().starts_with(name_prefix)
     };
+    let installed_matches =
+        |backend: &rig_core::identity::ArchivedBackendId, name: &str, desc: &str| -> bool {
+            if name_matches(name) {
+                return true;
+            }
+            if matches!(backend, rig_core::identity::ArchivedBackendId::Flatpak) {
+                // Match reverse-DNS ID segments (e.g. `tube` -> `org.nickvision.tubeconverter`)
+                // or display name before " - " (e.g. `para` -> `Parabolic`).
+                if name
+                    .split('.')
+                    .any(|seg| seg.to_ascii_lowercase().starts_with(name_prefix))
+                {
+                    return true;
+                }
+                let display_name = desc.split(" - ").next().unwrap_or(desc).trim();
+                if !display_name.is_empty()
+                    && display_name.to_ascii_lowercase().starts_with(name_prefix)
+                {
+                    return true;
+                }
+            }
+            false
+        };
 
     // For full remote-backed completions (`--aur`, `--backend flatpak`, `--all`), stream the
     // dedicated lazy `rkyv` caches first (zero network/subprocess, CRC32 + bytecheck verified).
@@ -278,13 +326,14 @@ pub(super) fn write_cli_complete<W: Write>(
                 pkg.key.backend,
                 rig_core::identity::ArchivedBackendId::Flatpak
             );
+            let is_snap = matches!(pkg.key.backend, rig_core::identity::ArchivedBackendId::Snap);
             if want_aur && !pkg.foreign && !is_aur {
                 continue;
             }
             if want_flatpak && !is_flatpak {
                 continue;
             }
-            if !include_all && !want_aur && !want_flatpak && is_flatpak {
+            if !only_installed && !include_all && !want_aur && !want_flatpak && is_flatpak {
                 continue;
             }
             if only_installed && !pkg.installed {
@@ -294,21 +343,82 @@ pub(super) fn write_cli_complete<W: Write>(
                 continue;
             }
             let name = pkg.key.name.as_str();
-            if !name_matches(name) {
+            let desc = pkg.desc.as_str();
+            let matched = if only_installed {
+                installed_matches(&pkg.key.backend, name, desc)
+            } else {
+                name_matches(name)
+            };
+            if !matched {
                 continue;
             }
             let candidate = if aur_prefix.is_some() {
                 format!("aur/{name}")
-            } else if flatpak_prefix.is_some() {
+            } else if flatpak_prefix.is_some() || (only_installed && !want_flatpak && is_flatpak) {
                 format!("flatpak/{name}")
+            } else if only_installed && is_snap {
+                format!("snap/{name}")
             } else {
                 name.to_owned()
             };
-            if !emitter.emit(candidate) {
+            let display_desc = if is_flatpak {
+                let head = desc.split(" - ").next().unwrap_or(desc).trim();
+                (!head.is_empty()).then_some(head)
+            } else {
+                None
+            };
+            if !emitter.emit_with_desc(candidate, display_desc) {
                 break;
             }
         }
     });
+
+    // For `remove` / `files`, also stream installed Flatpak & Snap packages from
+    // `installed-extras.rkyv` (written on TUI startup; zero subprocess/network calls).
+    if only_installed
+        && !want_aur
+        && !emitter.pipe_broken
+        && let Some(p) = extras_cache_path.as_deref()
+        && p.is_file()
+    {
+        with_cache_any(p, false, &mut |archived| {
+            for pkg in archived.catalog.packages.iter() {
+                if !pkg.installed {
+                    continue;
+                }
+                let is_flatpak = matches!(
+                    pkg.key.backend,
+                    rig_core::identity::ArchivedBackendId::Flatpak
+                );
+                let is_snap =
+                    matches!(pkg.key.backend, rig_core::identity::ArchivedBackendId::Snap);
+                if want_flatpak && !is_flatpak {
+                    continue;
+                }
+                let name = pkg.key.name.as_str();
+                let desc = pkg.desc.as_str();
+                if !installed_matches(&pkg.key.backend, name, desc) {
+                    continue;
+                }
+                let candidate = if flatpak_prefix.is_some() || (!want_flatpak && is_flatpak) {
+                    format!("flatpak/{name}")
+                } else if is_snap {
+                    format!("snap/{name}")
+                } else {
+                    name.to_owned()
+                };
+                let display_desc = if is_flatpak {
+                    let head = desc.split(" - ").next().unwrap_or(desc).trim();
+                    (!head.is_empty()).then_some(head)
+                } else {
+                    None
+                };
+                if !emitter.emit_with_desc(candidate, display_desc) {
+                    break;
+                }
+            }
+        });
+    }
 
     if include_all && !only_installed && !only_updates && !emitter.pipe_broken {
         if is_arch
@@ -345,6 +455,7 @@ pub(super) struct ParsedCompleteArgs<'a> {
     pub(super) aur_only: bool,
     pub(super) flatpak_only: bool,
     pub(super) include_all: bool,
+    pub(super) describe: bool,
     pub(super) positionals: Vec<&'a str>,
     pub(super) active_flag: Option<(&'a str, &'a str)>,
 }
@@ -357,6 +468,7 @@ pub(super) fn parse_complete_args<'a>(
     let mut aur_only = false;
     let mut flatpak_only = false;
     let mut include_all = false;
+    let mut describe = false;
     let mut positionals: Vec<&'a str> = Vec::new();
     let mut pending_backend_flag = false;
     let mut skip_value = false;
@@ -396,6 +508,9 @@ pub(super) fn parse_complete_args<'a>(
             continue;
         }
         match s {
+            "--describe" => {
+                describe = true;
+            }
             "--aur" if is_arch => {
                 aur_only = true;
                 flatpak_only = false;
@@ -412,6 +527,7 @@ pub(super) fn parse_complete_args<'a>(
                         aur_only,
                         flatpak_only,
                         include_all,
+                        describe,
                         positionals,
                         active_flag: Some((scope, s)),
                     };
@@ -425,6 +541,7 @@ pub(super) fn parse_complete_args<'a>(
                         aur_only,
                         flatpak_only,
                         include_all,
+                        describe,
                         positionals,
                         active_flag: Some((scope, s)),
                     };
@@ -438,6 +555,7 @@ pub(super) fn parse_complete_args<'a>(
                         aur_only,
                         flatpak_only,
                         include_all,
+                        describe,
                         positionals,
                         active_flag: Some((scope, s)),
                     };
@@ -451,6 +569,7 @@ pub(super) fn parse_complete_args<'a>(
         aur_only,
         flatpak_only,
         include_all,
+        describe,
         positionals,
         active_flag: None,
     }

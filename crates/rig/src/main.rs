@@ -717,7 +717,14 @@ async fn async_main(
                 aur_scoped: host_backends.aur_scoped || aur_only,
             };
             let state_dir = app_paths.state_dir.as_deref();
-            let outcome = if all {
+            let auto_multi_remove = !all
+                && !aur_only
+                && packages.iter().any(|raw| {
+                    raw.starts_with("flatpak/")
+                        || raw.starts_with("snap/")
+                        || (host_backends.flatpak.is_some() && raw.matches('.').count() >= 2)
+                });
+            let outcome = if all || auto_multi_remove {
                 let stamps = host_backends.primary_source_stamps();
                 run_cli_remove_all(
                     &host_backends,

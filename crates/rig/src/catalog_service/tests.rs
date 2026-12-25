@@ -538,4 +538,80 @@ fn write_cli_complete_uses_lazy_aur_and_flatpak_caches_without_200_cap() {
     // `remove --aur` stays strictly installed-only.
     let rm_aur = run(&["remove", "--aur", ""]);
     assert_eq!(rm_aur, vec!["local-aur"]);
+
+    // `remove` includes installed Flatpak & Snap packages from `installed-extras.rkyv`
+    // without requiring `--all`, with no 200-item cap, and matches Flatpak display name / segments.
+    let extras_cache = dir.path().join(INSTALLED_EXTRAS_CACHE_FILE);
+    write_catalog_atomic(
+        &extras_cache,
+        &CachedCatalog {
+            stamps: Vec::new(),
+            catalog: Catalog {
+                distro_id: "extras".into(),
+                packages: vec![
+                    Package {
+                        key: PkgKey::new(
+                            BackendId::Flatpak,
+                            "flathub",
+                            PkgScope::System,
+                            "org.nickvision.tubeconverter",
+                        ),
+                        version: "2026.5.0".into(),
+                        installed_version: Some("2026.5.0".into()),
+                        desc: "Parabolic - Download web video and audio".into(),
+                        installed_size: None,
+                        download_size: None,
+                        installed: true,
+                        explicit: true,
+                        orphan: false,
+                        foreign: false,
+                        has_update: false,
+                    },
+                    Package {
+                        key: PkgKey::new(BackendId::Snap, "snap", PkgScope::System, "vlc"),
+                        version: "3.0.20".into(),
+                        installed_version: Some("3.0.20".into()),
+                        desc: String::new().into(),
+                        installed_size: None,
+                        download_size: None,
+                        installed: true,
+                        explicit: true,
+                        orphan: false,
+                        foreign: false,
+                        has_update: false,
+                    },
+                ],
+                repo_counts: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+
+    let rm_all = run(&["remove", ""]);
+    assert!(rm_all.iter().any(|l| l == "ripgrep"));
+    assert!(rm_all.iter().any(|l| l == "local-aur"));
+    assert!(
+        rm_all
+            .iter()
+            .any(|l| l == "flatpak/org.nickvision.tubeconverter"),
+        "got: {rm_all:?}"
+    );
+    assert!(rm_all.iter().any(|l| l == "snap/vlc"), "got: {rm_all:?}");
+
+    assert_eq!(
+        run(&["remove", "para"]),
+        vec!["flatpak/org.nickvision.tubeconverter"]
+    );
+    assert_eq!(
+        run(&["remove", "tube"]),
+        vec!["flatpak/org.nickvision.tubeconverter"]
+    );
+    assert_eq!(
+        run(&["remove", "--backend", "flatpak", ""]),
+        vec!["org.nickvision.tubeconverter"]
+    );
+    assert_eq!(
+        run(&["--describe", "remove", "para"]),
+        vec!["flatpak/org.nickvision.tubeconverter\tParabolic"]
+    );
 }

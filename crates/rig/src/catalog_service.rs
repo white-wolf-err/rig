@@ -338,6 +338,30 @@ pub fn try_load_warm_catalog(stamps: &[SourceStamp], cache_file: Option<&Path>) 
     }
 }
 
+/// Caches installed non-primary source packages (Flatpak, Snap) so cache-only `rig __complete remove`
+/// includes them with zero subprocess or network calls.
+pub const INSTALLED_EXTRAS_CACHE_FILE: &str = "installed-extras.rkyv";
+
+pub fn write_installed_extras_cache(cache_file: Option<&Path>, packages: Vec<Package>) {
+    let Some(dir) = cache_file.and_then(|p| p.parent()) else {
+        return;
+    };
+    let mut catalog = Catalog {
+        distro_id: CompactString::const_new("extras"),
+        packages,
+        repo_counts: Vec::new(),
+    };
+    catalog.recompute_repo_counts();
+    let cached = CachedCatalog {
+        stamps: Vec::new(),
+        catalog,
+    };
+    let path = dir.join(INSTALLED_EXTRAS_CACHE_FILE);
+    if let Err(err) = write_catalog_atomic(&path, &cached) {
+        tracing::warn!(error = %err, path = %path.display(), "failed writing installed-extras cache");
+    }
+}
+
 /// Synchronizes fresh catalog state from any `Backend` and atomically updates `cache_file`.
 pub async fn sync_and_cache_catalog(
     backend: &dyn Backend,

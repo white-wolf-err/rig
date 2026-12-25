@@ -72,7 +72,11 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
     } else {
         None
     };
-    let fp_opt = if services.tui_mode == TuiSourceMode::All {
+    let fp_opt = if matches!(
+        services.tui_mode,
+        TuiSourceMode::Default | TuiSourceMode::All
+    ) && primary.id() != BackendId::Flatpak
+    {
         services.backends.flatpak.clone()
     } else {
         None
@@ -177,10 +181,14 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
             let mut merged = (*arc_cat).clone();
             let mut seen: std::collections::BTreeSet<PkgKey> =
                 merged.packages.iter().map(|p| p.key.clone()).collect();
+            let mut extras = Vec::new();
             if let Some(f) = &fp_opt
                 && let Ok(snap) = f.sync_snapshot(&ctx, &cancel).await
             {
                 for pkg in snap.packages {
+                    if pkg.installed {
+                        extras.push(pkg.clone());
+                    }
                     if seen.insert(pkg.key.clone()) {
                         merged.packages.push(pkg);
                     }
@@ -190,10 +198,16 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
                 && let Ok(snap) = s.sync_snapshot(&ctx, &cancel).await
             {
                 for pkg in snap.packages {
+                    if pkg.installed {
+                        extras.push(pkg.clone());
+                    }
                     if seen.insert(pkg.key.clone()) {
                         merged.packages.push(pkg);
                     }
                 }
+            }
+            if fp_opt.is_some() || snap_opt.is_some() {
+                write_installed_extras_cache(cache_file.as_deref(), extras);
             }
             if let Some(a) = &aur_opt
                 && let Ok(snap) = a.sync_snapshot(&ctx, &cancel).await

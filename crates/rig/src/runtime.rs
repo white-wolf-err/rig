@@ -49,6 +49,7 @@ use crate::catalog_service::{
     HostBackends, LockDecision, StatusFdSession, evaluate_lock, observe_snapshot_progress,
     protected_targets_for_plan, resolve_canonical_update_keys, spawn_apt_statusfd_session,
     sync_and_cache_catalog, try_load_warm_catalog, wrap_command_with_privilege,
+    write_installed_extras_cache,
 };
 use crate::config_io::{
     load_config, save_aur_helper_preference, save_general_setting, save_ignore_missing_source,

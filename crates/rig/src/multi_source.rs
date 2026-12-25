@@ -345,9 +345,23 @@ __SCOPE_CASE__      -*) ;;
       _describe -t values 'shells' candidates
       ;;
     install|remove|info|search|update)
-      candidates=(${(f)"$(command rig __complete -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null)"})
-      if (( ${#candidates} )); then
-        compadd -Q -a candidates
+      local -a raw described plain
+      local line val desc
+      raw=(${(f)"$(command rig __complete --describe -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null)"})
+      for line in "${raw[@]}"; do
+        if [[ "$line" == *$'\t'* ]]; then
+          val="${line%%$'\t'*}"
+          desc="${line#*$'\t'}"
+          described+=("${val//:/\\:}:${desc//:/\\:}")
+        else
+          plain+=("$line")
+        fi
+      done
+      if (( ${#described} )); then
+        _describe -t packages 'packages' described
+      fi
+      if (( ${#plain} )); then
+        compadd -Q -a plain
       fi
       ;;
     *)
