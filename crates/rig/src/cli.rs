@@ -98,6 +98,7 @@ pub fn build_cli_command(profile: HostCliProfile) -> clap::Command {
     let install_arg_help = format!("{} to install", profile.pkg_examples());
     let info_arg_help = profile.info_examples().to_owned();
     let hide_aur = !profile.is_arch;
+    let hide_flatpak = !profile.has_flatpak;
     let hide_all = !profile.show_all_flag();
 
     let mut cmd = Cli::command()
@@ -110,29 +111,35 @@ pub fn build_cli_command(profile: HostCliProfile) -> clap::Command {
     cmd = cmd.mut_subcommand("search", |sc| {
         sc.about(search_about)
             .mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("flatpak", |a| a.hide(hide_flatpak))
             .mut_arg("all", |a| a.hide(hide_all).help(all_search_help))
     });
     cmd = cmd.mut_subcommand("list", |sc| {
         sc.mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("flatpak", |a| a.hide(hide_flatpak))
             .mut_arg("all", |a| a.hide(hide_all).help(all_list_help))
     });
     cmd = cmd.mut_subcommand("info", |sc| {
         sc.about(info_about)
             .mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("flatpak", |a| a.hide(hide_flatpak))
             .mut_arg("all", |a| a.hide(hide_all).help(all_info_help))
             .mut_arg("package", |a| a.help(info_arg_help))
     });
     cmd = cmd.mut_subcommand("install", |sc| {
         sc.mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("flatpak", |a| a.hide(hide_flatpak))
             .mut_arg("all", |a| a.hide(hide_all).help(all_install_help))
             .mut_arg("packages", |a| a.help(install_arg_help))
     });
     cmd = cmd.mut_subcommand("remove", |sc| {
         sc.mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("flatpak", |a| a.hide(hide_flatpak))
             .mut_arg("all", |a| a.hide(hide_all).help(all_remove_help))
     });
     cmd = cmd.mut_subcommand("update", |sc| {
         sc.mut_arg("aur", |a| a.hide(hide_aur))
+            .mut_arg("flatpak", |a| a.hide(hide_flatpak))
             .mut_arg("all", |a| a.hide(hide_all).help(all_update_help))
     });
     let config_about = if profile.is_arch {
@@ -190,7 +197,7 @@ impl From<CliIcons> for IconMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CompletionShell {
     Zsh,
     Bash,
@@ -234,10 +241,13 @@ pub enum Commands {
     /// Search packages (add --aur for AUR, or --all for repo + AUR + Flatpak)
     Search {
         /// Search AUR packages via paru/yay
-        #[arg(long, conflicts_with = "all")]
+        #[arg(long, conflicts_with_all = ["all", "flatpak"])]
         aur: bool,
+        /// Search Flatpak applications
+        #[arg(long, conflicts_with_all = ["aur", "all"])]
+        flatpak: bool,
         /// Search official repos, AUR, and Flatpak together
-        #[arg(long, conflicts_with = "aur")]
+        #[arg(long, conflicts_with_all = ["aur", "flatpak"])]
         all: bool,
         /// Search text and optional filters (repo:, is:, size:)
         #[arg(required = true)]
@@ -246,10 +256,13 @@ pub enum Commands {
     /// List packages with optional filters
     List {
         /// Show installed AUR/foreign packages
-        #[arg(long, conflicts_with = "all")]
+        #[arg(long, conflicts_with_all = ["all", "flatpak"])]
         aur: bool,
+        /// Show installed Flatpak applications
+        #[arg(long, conflicts_with_all = ["aur", "all"])]
+        flatpak: bool,
         /// Include official repos, installed AUR packages, and installed Flatpaks
-        #[arg(long, conflicts_with = "aur")]
+        #[arg(long, conflicts_with_all = ["aur", "flatpak"])]
         all: bool,
         /// Only installed packages
         #[arg(long)]
@@ -270,10 +283,13 @@ pub enum Commands {
     /// Show details for a package (`pkg`, `repo/pkg`, `aur/pkg`, or Flatpak ID)
     Info {
         /// Look up the package in AUR
-        #[arg(long, conflicts_with = "all")]
+        #[arg(long, conflicts_with_all = ["all", "flatpak"])]
         aur: bool,
+        /// Look up the package in Flatpak
+        #[arg(long, conflicts_with_all = ["aur", "all"])]
+        flatpak: bool,
         /// Search official repos, AUR, and Flatpak together
-        #[arg(long, conflicts_with = "aur")]
+        #[arg(long, conflicts_with_all = ["aur", "flatpak"])]
         all: bool,
         /// Package name, `repo/name`, `aur/name`, or Flatpak app ID
         package: String,
@@ -281,10 +297,13 @@ pub enum Commands {
     /// Install packages (shows a plan before making changes)
     Install {
         /// Install from AUR (no `aur/` prefix required)
-        #[arg(long, conflicts_with = "all")]
+        #[arg(long, conflicts_with_all = ["all", "flatpak"])]
         aur: bool,
+        /// Install from Flatpak
+        #[arg(long, conflicts_with_all = ["aur", "all"])]
+        flatpak: bool,
         /// Query official repos, AUR, and Flatpak together and pick the match
-        #[arg(long, conflicts_with = "aur")]
+        #[arg(long, conflicts_with_all = ["aur", "flatpak"])]
         all: bool,
         /// Show the plan without changing the system
         #[arg(long)]
@@ -299,10 +318,13 @@ pub enum Commands {
     /// Remove installed packages (protected packages require typing CONFIRM)
     Remove {
         /// Remove installed AUR/foreign packages
-        #[arg(long, conflicts_with = "all")]
+        #[arg(long, conflicts_with_all = ["all", "flatpak"])]
         aur: bool,
+        /// Remove installed Flatpak applications
+        #[arg(long, conflicts_with_all = ["aur", "all"])]
+        flatpak: bool,
         /// Match across official repos, AUR, and Flatpak
-        #[arg(long, conflicts_with = "aur")]
+        #[arg(long, conflicts_with_all = ["aur", "flatpak"])]
         all: bool,
         /// Show the plan without changing the system
         #[arg(long)]
@@ -317,15 +339,27 @@ pub enum Commands {
     /// Upgrade installed packages (shows a plan first)
     Update {
         /// Upgrade AUR packages only (`paru`/`yay -Sua`)
-        #[arg(long, conflicts_with = "all")]
+        #[arg(long, conflicts_with_all = ["all", "flatpak"])]
         aur: bool,
+        /// Upgrade Flatpak applications only
+        #[arg(long, conflicts_with_all = ["aur", "all"])]
+        flatpak: bool,
         /// Upgrade official repos, AUR, and Flatpak
-        #[arg(long, conflicts_with = "aur")]
+        #[arg(long, conflicts_with_all = ["aur", "flatpak"])]
         all: bool,
         /// Show the plan without changing the system
         #[arg(long)]
         dry_run: bool,
         /// Skip confirmation prompt (except for protected packages)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Detect OS, install optional helpers/backends, initialize config, and install shell completions
+    Setup {
+        /// Preview detected state and planned actions without making changes
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply all default setup actions without interactive prompts
         #[arg(long)]
         yes: bool,
     },

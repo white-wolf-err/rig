@@ -14,10 +14,11 @@ use rig_tui::{ChipFilter, NucleoSearchEngine, SearchEngine};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog_service::{
-    CliListOpts, CliTxOpts, CliTxOutcome, HostBackends, LockDecision, confirm_cli_plan,
-    evaluate_lock, format_plan_marker_label, load_or_sync_catalog, print_pkg_detail,
-    print_plan_summary, protected_targets_for_plan, resolve_pkg_keys, run_cli_non_arch_tx,
-    run_cli_tx, spawn_and_stream_pty, try_load_warm_catalog, wrap_command_with_privilege,
+    CachedAurHit, CliListOpts, CliTxOpts, CliTxOutcome, HostBackends, LockDecision,
+    confirm_cli_plan, evaluate_lock, format_plan_marker_label, load_aur_catalog_cli,
+    load_or_sync_catalog, lookup_aur_cached, print_pkg_detail, print_plan_summary,
+    protected_targets_for_plan, resolve_pkg_keys, run_cli_non_arch_tx, run_cli_tx,
+    spawn_and_stream_pty, try_load_warm_catalog, wrap_command_with_privilege,
 };
 use crate::cli::CompletionShell;
 
@@ -248,16 +249,18 @@ pub async fn prompt_missing_source_cli(
     }
 }
 
+/// Returns the rendered shell completion script for the target shell.
+pub fn completion_script(shell: CompletionShell, is_arch: bool, has_flatpak: bool) -> String {
+    match shell {
+        CompletionShell::Zsh => render_zsh_completion(is_arch, has_flatpak),
+        CompletionShell::Bash => BASH_COMPLETION.to_owned(),
+        CompletionShell::Fish => FISH_COMPLETION.to_owned(),
+    }
+}
+
 /// Emits clean, dependency-free shell completion scripts wired to `rig __complete`.
 pub fn print_shell_completion(shell: CompletionShell, is_arch: bool, has_flatpak: bool) {
-    match shell {
-        CompletionShell::Zsh => {
-            let script = render_zsh_completion(is_arch, has_flatpak);
-            print!("{script}");
-        }
-        CompletionShell::Bash => print!("{BASH_COMPLETION}"),
-        CompletionShell::Fish => print!("{FISH_COMPLETION}"),
-    }
+    print!("{}", completion_script(shell, is_arch, has_flatpak));
 }
 
 fn render_zsh_completion(is_arch: bool, has_flatpak: bool) -> String {
@@ -267,11 +270,14 @@ fn render_zsh_completion(is_arch: bool, has_flatpak: bool) -> String {
         (false, false) => "Search packages",
     };
     let scope_case = match (is_arch, has_flatpak) {
-        (true, _) => {
+        (true, true) => {
+            "      --aur|--flatpak|--all) scope_flags+=(\"${words[i]}\") ;;\n      --backend|--source) if (( i + 1 < CURRENT )); then scope_flags+=(\"${words[i]}\" \"${words[i+1]}\"); (( i++ )); fi ;;\n      --backend=*|--source=*) scope_flags+=(\"${words[i]}\") ;;\n"
+        }
+        (true, false) => {
             "      --aur|--all) scope_flags+=(\"${words[i]}\") ;;\n      --backend|--source) if (( i + 1 < CURRENT )); then scope_flags+=(\"${words[i]}\" \"${words[i+1]}\"); (( i++ )); fi ;;\n      --backend=*|--source=*) scope_flags+=(\"${words[i]}\") ;;\n"
         }
         (false, true) => {
-            "      --all) scope_flags+=(\"${words[i]}\") ;;\n      --backend|--source) if (( i + 1 < CURRENT )); then scope_flags+=(\"${words[i]}\" \"${words[i+1]}\"); (( i++ )); fi ;;\n      --backend=*|--source=*) scope_flags+=(\"${words[i]}\") ;;\n"
+            "      --flatpak|--all) scope_flags+=(\"${words[i]}\") ;;\n      --backend|--source) if (( i + 1 < CURRENT )); then scope_flags+=(\"${words[i]}\" \"${words[i+1]}\"); (( i++ )); fi ;;\n      --backend=*|--source=*) scope_flags+=(\"${words[i]}\") ;;\n"
         }
         (false, false) => {
             "      --backend|--source) if (( i + 1 < CURRENT )); then scope_flags+=(\"${words[i]}\" \"${words[i+1]}\"); (( i++ )); fi ;;\n      --backend=*|--source=*) scope_flags+=(\"${words[i]}\") ;;\n"
@@ -282,10 +288,23 @@ fn render_zsh_completion(is_arch: bool, has_flatpak: bool) -> String {
     } else {
         "Inspect, check, edit config.toml"
     };
+    let preview_case = match (is_arch, has_flatpak) {
+        (true, true) => {
+            "        case \" ${(j: :)scope_flags} \" in\n          *\" --all \"*) _rig_prev='rig info --all -- {1} 2>/dev/null || echo {1}' ;;\n          *flatpak*) _rig_prev='rig info --flatpak -- {1} 2>/dev/null || rig info --all -- {1} 2>/dev/null || echo {1}' ;;\n          *aur*) _rig_prev='rig info --aur -- {1} 2>/dev/null || echo {1}' ;;\n          *) _rig_prev='rig info -- {1} 2>/dev/null || rig info --all -- {1} 2>/dev/null || echo {1}' ;;\n        esac\n"
+        }
+        (true, false) => {
+            "        case \" ${(j: :)scope_flags} \" in\n          *\" --all \"*) _rig_prev='rig info --all -- {1} 2>/dev/null || echo {1}' ;;\n          *aur*) _rig_prev='rig info --aur -- {1} 2>/dev/null || echo {1}' ;;\n          *) _rig_prev='rig info -- {1} 2>/dev/null || rig info --all -- {1} 2>/dev/null || echo {1}' ;;\n        esac\n"
+        }
+        (false, true) => {
+            "        case \" ${(j: :)scope_flags} \" in\n          *\" --all \"*) _rig_prev='rig info --all -- {1} 2>/dev/null || echo {1}' ;;\n          *flatpak*) _rig_prev='rig info --flatpak -- {1} 2>/dev/null || rig info --all -- {1} 2>/dev/null || echo {1}' ;;\n          *) _rig_prev='rig info -- {1} 2>/dev/null || rig info --all -- {1} 2>/dev/null || echo {1}' ;;\n        esac\n"
+        }
+        (false, false) => "        _rig_prev='rig info -- {1} 2>/dev/null || echo {1}'\n",
+    };
     ZSH_COMPLETION
         .replace("__SEARCH_DESC__", search_desc)
         .replace("__CONFIG_DESC__", config_desc)
         .replace("__SCOPE_CASE__", scope_case)
+        .replace("__PREVIEW_CASE__", preview_case)
 }
 
 const ZSH_COMPLETION: &str = r#"#compdef rig
@@ -325,6 +344,7 @@ __SCOPE_CASE__      -*) ;;
       'history:Show recent rig transactions'
       'doctor:Diagnose backends, locks, cache, and tools'
       'config:__CONFIG_DESC__'
+      'setup:Detect OS, install optional helpers/backends, init config, and install completions'
       'completions:Print shell completion script'
     )
     _describe -t commands 'rig commands' subcommands
@@ -348,17 +368,27 @@ __SCOPE_CASE__      -*) ;;
       local -a raw described plain
       local line val desc
       raw=(${(f)"$(command rig __complete --describe -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null)"})
-      for line in "${raw[@]}"; do
-        if [[ "$line" == *$'\t'* ]]; then
+      # Bypass compadd/fzf-tab's pure-zsh loop on large catalogs (>2000 entries:
+      # >25s in fzf-tab vs ~0.1s piped straight to fzf).
+      if (( ${#raw} > 2000 )) && (( $+commands[fzf] )) && [[ -r /dev/tty && -w /dev/tty ]]; then
+        local _rig_prev _rig_picked
+__PREVIEW_CASE__        _rig_picked="$(command rig __complete --describe -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null | command fzf --height=60% --layout=reverse --border=rounded --delimiter=$'\t' --nth=1.. --query="$cur" --preview-window=right:55%:wrap --preview="$_rig_prev")"
+        _ftb_finish=1
+        if [[ -n "$_rig_picked" ]]; then
+          builtin compadd -Q -U -- "${_rig_picked%%$'\t'*}"
+        fi
+        return
+      fi
+      described=(${(M)raw:#*$'\t'*})
+      plain=(${raw:#*$'\t'*})
+      if (( ${#described} )); then
+        local -a _rig_fmt=()
+        for line in "${described[@]}"; do
           val="${line%%$'\t'*}"
           desc="${line#*$'\t'}"
-          described+=("${val//:/\\:}:${desc//:/\\:}")
-        else
-          plain+=("$line")
-        fi
-      done
-      if (( ${#described} )); then
-        _describe -t packages 'packages' described
+          _rig_fmt+=("${val//:/\\:}:${desc//:/\\:}")
+        done
+        _describe -t packages 'packages' _rig_fmt
       fi
       if (( ${#plain} )); then
         compadd -Q -a plain
@@ -370,7 +400,11 @@ __SCOPE_CASE__      -*) ;;
   esac
 }
 
-compdef _rig rig
+if [[ "${funcstack[1]-}" == _rig ]]; then
+  _rig "$@"
+elif (( $+functions[compdef] )); then
+  compdef _rig rig
+fi
 "#;
 
 const BASH_COMPLETION: &str = r#"# Bash completion for rig (v2). Install to:
@@ -466,13 +500,26 @@ pub async fn run_cli_all_search(
         match primary {
             Some(b) => load_or_sync_catalog(b, stamps, cache_file, distro_id, &cancel)
                 .await
-                .map(|cat| search_catalog_sync(&cat, search_cfg, query)),
+                .map(|cat| search_catalog_sync(&cat, search_cfg.clone(), query)),
             None => Ok(Vec::new()),
         }
     };
     let aur_fut = async {
         match aur {
-            Some(a) => a.search_aur(query, &cancel).await,
+            Some(a) => match load_aur_catalog_cli(cache_file, &cancel).await {
+                Ok((pkgs, from_stale, offline_reason)) => {
+                    if from_stale && let Some(reason) = offline_reason {
+                        let _ = writeln!(io::stderr(), "note: using cached AUR index ({reason})");
+                    }
+                    let cat = Catalog {
+                        distro_id: "aur".into(),
+                        packages: pkgs,
+                        repo_counts: Vec::new(),
+                    };
+                    Ok(search_catalog_sync(&cat, search_cfg.clone(), query))
+                }
+                Err(_) => a.search_aur(query, &cancel).await,
+            },
             None => Ok(Vec::new()),
         }
     };
@@ -699,9 +746,29 @@ pub async fn run_cli_all_list(
     Ok(())
 }
 
-pub async fn run_cli_info_aur(aur: &AurBackend, package: &str) -> color_eyre::Result<()> {
-    let cancel = CancellationToken::new();
+fn print_cached_aur_hit(hit: &CachedAurHit) {
+    println!("Package     : aur/{}", hit.name);
+    if !hit.version.is_empty() {
+        println!("Version     : {}", hit.version);
+    }
+    if !hit.desc.is_empty() {
+        println!("Description : {}", hit.desc);
+    }
+    println!("Installed   : {}", if hit.installed { "yes" } else { "no" });
+    println!("Metadata    : cached AUR catalog (24h TTL; full deps/URL on install or TUI inspect)");
+}
+
+pub async fn run_cli_info_aur(
+    aur: &AurBackend,
+    cache_file: Option<&Path>,
+    package: &str,
+) -> color_eyre::Result<()> {
     let name = package.strip_prefix("aur/").unwrap_or(package);
+    if let Some(hit) = lookup_aur_cached(cache_file, name) {
+        print_cached_aur_hit(&hit);
+        return Ok(());
+    }
+    let cancel = CancellationToken::new();
     let key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, name);
     let detail = aur.inspect(&key, &cancel).await?;
     print_pkg_detail(&key, detail);
@@ -722,7 +789,7 @@ pub async fn run_cli_info_all(
     let cancel = CancellationToken::new();
     if let Some(name) = package.strip_prefix("aur/") {
         let helper = aur.ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper found in $PATH"))?;
-        return run_cli_info_aur(helper, name).await;
+        return run_cli_info_aur(helper, cache_file, name).await;
     }
     if let Some(rest) = package.strip_prefix("flatpak/") {
         let fp = flatpak.ok_or_else(|| color_eyre::eyre::eyre!("flatpak is not installed"))?;
@@ -753,16 +820,15 @@ pub async fn run_cli_info_all(
             found_any = true;
         }
     }
-    if let Some(a) = aur {
-        let key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, package);
-        if let Ok(detail) = a.inspect(&key, &cancel).await {
-            if found_any {
-                println!();
-            }
-            println!("=== AUR ===");
-            print_pkg_detail(&key, detail);
-            found_any = true;
+    if aur.is_some()
+        && let Some(hit) = lookup_aur_cached(cache_file, package)
+    {
+        if found_any {
+            println!();
         }
+        println!("=== AUR ===");
+        print_cached_aur_hit(&hit);
+        found_any = true;
     }
     if let Some(f) = flatpak {
         let key = PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, package);
@@ -782,6 +848,14 @@ pub async fn run_cli_info_all(
                 println!();
             }
             println!("=== Snap ===");
+            print_pkg_detail(&key, detail);
+            found_any = true;
+        }
+    }
+    if !found_any && let Some(a) = aur {
+        let key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, package);
+        if let Ok(detail) = a.inspect(&key, &cancel).await {
+            println!("=== AUR ===");
             print_pkg_detail(&key, detail);
             found_any = true;
         }
@@ -1726,11 +1800,11 @@ mod tests {
 
         let deb_fp = render_zsh_completion(false, true);
         assert!(!deb_fp.to_ascii_lowercase().contains("aur"));
-        assert!(deb_fp.contains("--all)"));
+        assert!(deb_fp.contains("--flatpak|--all)"));
         assert!(!deb_fp.contains("exec:"));
 
         let arch = render_zsh_completion(true, true);
-        assert!(arch.contains("--aur|--all)"));
+        assert!(arch.contains("--aur|--flatpak|--all)"));
         assert!(arch.contains("(--aur, --all)"));
         assert!(!arch.contains("exec:"));
     }

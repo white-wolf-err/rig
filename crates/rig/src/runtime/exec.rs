@@ -101,7 +101,7 @@ pub(super) fn spawn_plan(services: &mut LoopServices, req: TxRequest, catalog: A
                     p.to_install.push(aur_key.clone());
                 }
                 p.warnings.push(
-                    "AUR packages are built and installed as your user via paru/yay after official packages."
+                    "AUR packages are built as your user via paru/yay; final installation via pacman -U is system-wide."
                         .to_owned(),
                 );
             }

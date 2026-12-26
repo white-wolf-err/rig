@@ -515,7 +515,6 @@ impl Backend for ArchBackend {
         }
 
         if !req.install.is_empty() {
-            plan.explicit_targets.extend(req.install.iter().cloned());
             let mut args = vec![
                 "--color".to_string(),
                 "never".to_string(),
@@ -539,6 +538,7 @@ impl Backend for ArchBackend {
                     plan.conflicts.push(line.to_string());
                 }
             } else {
+                let before = plan.to_install.len();
                 for line in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     let mut parts = line.split_whitespace();
                     let (Some(repo), Some(name), Some(_ver), Some(size_str)) =
@@ -556,6 +556,12 @@ impl Backend for ArchBackend {
                         download_bytes = download_bytes.saturating_add(sz);
                         saw_download_size = true;
                     }
+                }
+                // Only record explicit_targets when pacman actually has packages to install;
+                // otherwise up-to-date targets trigger a pointless sudo pacman no-op step
+                // before AUR helpers in mixed transactions.
+                if plan.to_install.len() > before {
+                    plan.explicit_targets.extend(req.install.iter().cloned());
                 }
             }
         }
@@ -2483,6 +2489,43 @@ Installed Size  : 2.00 MiB
         assert_eq!(
             descs.get("my-aur-tool").map(|d| d.as_str()),
             Some("Local foreign helper utility")
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_tx_omits_explicit_targets_when_already_up_to_date() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let pacman = dir.path().join("pacman");
+        fs::write(&pacman, "#!/bin/sh\nexit 0\n").expect("write mock pacman");
+        let mut perms = fs::metadata(&pacman).expect("stat").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&pacman, perms).expect("chmod");
+
+        let backend = ArchBackend::new(ArchBackendConfig {
+            pacman_bin: pacman,
+            ..ArchBackendConfig::default()
+        });
+        let req = TxRequest {
+            install: vec![PkgKey::new(
+                BackendId::Arch,
+                "cachyos",
+                PkgScope::System,
+                "zen-browser-bin",
+            )],
+            ..TxRequest::default()
+        };
+        let plan = backend
+            .plan_tx(&req, &CancellationToken::new())
+            .await
+            .expect("plan_tx");
+        assert!(plan.to_install.is_empty());
+        assert!(
+            plan.explicit_targets.is_empty(),
+            "already-up-to-date targets must not emit a no-op sudo pacman step"
         );
     }
 }

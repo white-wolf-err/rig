@@ -7,6 +7,7 @@ mod multi_source;
 mod ops;
 mod paths;
 mod runtime;
+mod setup;
 mod terminal_guard;
 
 use std::env;
@@ -88,6 +89,20 @@ fn init_file_tracing(log_path: Option<&Path>) -> Option<WorkerGuard> {
     Some(guard)
 }
 
+fn command_requests_flatpak(cmd: &Option<Commands>) -> bool {
+    matches!(
+        cmd,
+        Some(
+            Commands::Search { flatpak: true, .. }
+                | Commands::List { flatpak: true, .. }
+                | Commands::Info { flatpak: true, .. }
+                | Commands::Install { flatpak: true, .. }
+                | Commands::Remove { flatpak: true, .. }
+                | Commands::Update { flatpak: true, .. }
+        )
+    )
+}
+
 fn non_empty_env(key: &str) -> Option<String> {
     env::var(key).ok()
 }
@@ -165,10 +180,14 @@ fn main() -> color_eyre::Result<()> {
     let cfg_outcome = load_config(app_paths.config_file.as_deref());
     let cfg = cfg_outcome.config.clone();
 
+    let effective_backend = cli
+        .backend
+        .clone()
+        .or_else(|| command_requests_flatpak(&cli.command).then(|| "flatpak".to_owned()));
     let host_backends = HostBackends::probe(
         Path::new("/etc/os-release"),
         cfg.general.aur_helper,
-        cli.backend.as_deref(),
+        effective_backend.as_deref(),
     );
 
     // Fast cache-only completion path: zero Tokio, zero tracing init, zero subprocesses (`RT-21`, `P-03`).
@@ -223,11 +242,15 @@ async fn async_main(
         };
         cfg.general.aur_helper = mode;
     }
+    let effective_backend = cli
+        .backend
+        .clone()
+        .or_else(|| command_requests_flatpak(&cli.command).then(|| "flatpak".to_owned()));
     let host_backends = if cli.aur_helper.is_some() {
         HostBackends::probe(
             Path::new("/etc/os-release"),
             cfg.general.aur_helper,
-            cli.backend.as_deref(),
+            effective_backend.as_deref(),
         )
     } else {
         host_backends
@@ -392,10 +415,24 @@ async fn async_main(
     let aur_label = aur.as_ref().map(|a| a.helper_kind().as_str().to_owned());
 
     match cli.command {
+        Some(Commands::Setup { dry_run, yes }) => {
+            let _lock = match (!dry_run)
+                .then_some(app_paths.lock_file.as_deref())
+                .flatten()
+            {
+                Some(path) => Some(InstanceLock::try_acquire(path)?),
+                None => None,
+            };
+            let code =
+                setup::run_cli_setup(&app_paths, &cfg, dry_run, yes, theme.monochrome).await?;
+            drop(_log_guard);
+            std::process::exit(code);
+        }
         Some(Commands::Search {
             aur: aur_only,
             all,
             query,
+            ..
         }) => {
             let joined = query.join(" ");
             if all {
@@ -417,7 +454,13 @@ async fn async_main(
                 let helper = aur
                     .as_deref()
                     .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
-                run_cli_aur_search(helper, &joined).await?;
+                run_cli_aur_search(
+                    helper,
+                    app_paths.cache_file.as_deref(),
+                    cfg.search.clone(),
+                    &joined,
+                )
+                .await?;
             } else {
                 let primary = host_backends
                     .primary_backend()
@@ -443,6 +486,7 @@ async fn async_main(
             orphans,
             explicit,
             foreign,
+            ..
         }) => {
             let list_opts = CliListOpts {
                 installed,
@@ -490,6 +534,7 @@ async fn async_main(
             aur: aur_only,
             all,
             package,
+            ..
         }) => {
             if all {
                 let primary = host_backends.primary_backend();
@@ -509,7 +554,7 @@ async fn async_main(
                 let helper = aur
                     .as_deref()
                     .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
-                run_cli_info_aur(helper, &package).await?;
+                run_cli_info_aur(helper, app_paths.cache_file.as_deref(), &package).await?;
             } else {
                 let primary = host_backends
                     .primary_backend()
@@ -533,6 +578,7 @@ async fn async_main(
             dry_run,
             yes,
             packages,
+            ..
         }) => {
             let packages = ops::expand_stdin_targets(&packages)?;
             if packages.is_empty() {
@@ -697,6 +743,7 @@ async fn async_main(
             dry_run,
             yes,
             packages,
+            ..
         }) => {
             let _lock = match (!dry_run)
                 .then_some(app_paths.lock_file.as_deref())
@@ -867,6 +914,7 @@ async fn async_main(
             all,
             dry_run,
             yes,
+            ..
         }) => {
             let _lock = match (!dry_run)
                 .then_some(app_paths.lock_file.as_deref())

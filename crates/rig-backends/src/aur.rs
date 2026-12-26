@@ -866,6 +866,12 @@ impl AurBackend {
             .cloned()
             .collect();
 
+        // Keep native pacman steps non-interactive after the user already confirmed the plan,
+        // so mixed official+AUR transactions do not prompt [Y/n] twice.
+        let native_opts = ExecOpts {
+            interactive: false,
+            no_color: opts.no_color,
+        };
         if !native_install.is_empty() || !native_upgrade.is_empty() {
             let native_plan = TxPlan {
                 explicit_targets: native_install.clone(),
@@ -873,7 +879,7 @@ impl AurBackend {
                 to_upgrade: native_upgrade,
                 ..TxPlan::default()
             };
-            cmds.push(arch.build_tx_command(&native_plan, opts));
+            cmds.push(arch.build_tx_command(&native_plan, &native_opts));
         }
 
         if !native_remove.is_empty() {
@@ -881,7 +887,7 @@ impl AurBackend {
                 to_remove: native_remove,
                 ..TxPlan::default()
             };
-            cmds.push(arch.build_tx_command(&remove_plan, opts));
+            cmds.push(arch.build_tx_command(&remove_plan, &native_opts));
         }
 
         if !aur_install.is_empty() || !aur_upgrade.is_empty() {
@@ -1090,7 +1096,7 @@ impl Backend for AurBackend {
             plan.explicit_targets.extend(req.install.iter().cloned());
             plan.to_install.extend(req.install.iter().cloned());
             plan.warnings.push(format!(
-                "AUR packages are built and installed as your user via {}.",
+                "AUR packages are built as your user via {}; final installation via pacman -U is system-wide.",
                 self.cfg.helper.as_str()
             ));
         }
@@ -1425,6 +1431,33 @@ Votes           : 372
         assert!(mixed_cmds[1].needs_root);
         assert!(mixed_cmds[2].program.ends_with("paru"));
         assert!(!mixed_cmds[2].needs_root);
+        // When interactive=true on mixed installs, native pacman steps must still pass
+        // --noconfirm (plan was already confirmed) while paru stays interactive.
+        let interactive_cmds = aur.build_mixed_commands(
+            &arch,
+            &mixed_plan,
+            &ExecOpts {
+                interactive: true,
+                no_color: false,
+            },
+        );
+        assert_eq!(interactive_cmds.len(), 3);
+        assert!(
+            interactive_cmds[0]
+                .args
+                .contains(&"--noconfirm".to_string())
+        );
+        assert!(
+            interactive_cmds[1]
+                .args
+                .contains(&"--noconfirm".to_string())
+        );
+        assert!(
+            !interactive_cmds[2]
+                .args
+                .contains(&"--noconfirm".to_string()),
+            "AUR helper should keep interactive prompts when requested"
+        );
     }
 
     #[tokio::test]

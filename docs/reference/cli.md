@@ -35,7 +35,7 @@ rig [--aur | --all | --official] [--color <auto|always|never>]
 ### `search`
 
 ```text
-rig search [--aur | --all] <query...>
+rig search [--aur | --flatpak | --all] <query...>
 ```
 
 Search packages with free text and [Query AST](../learn/02-domain-and-identity.md#query-ast) filters (`repo:`, `is:`, `source:`, `size:`).
@@ -43,7 +43,7 @@ Search packages with free text and [Query AST](../learn/02-domain-and-identity.m
 ### `list`
 
 ```text
-rig list [--aur | --all] [--installed] [--updates] [--orphans] [--explicit] [--foreign]
+rig list [--aur | --flatpak | --all] [--installed] [--updates] [--orphans] [--explicit] [--foreign]
 ```
 
 List packages matching the given state flags across the active [Catalog](../learn/02-domain-and-identity.md#catalogs).
@@ -51,7 +51,7 @@ List packages matching the given state flags across the active [Catalog](../lear
 ### `info`
 
 ```text
-rig info [--aur | --all] <package>
+rig info [--aur | --flatpak | --all] <package>
 ```
 
 Show full metadata for `name`, `repo/name`, `aur/name`, or a Flatpak app ID.
@@ -59,7 +59,7 @@ Show full metadata for `name`, `repo/name`, `aur/name`, or a Flatpak app ID.
 ### `install`
 
 ```text
-rig install [--aur | --all] [--dry-run] [--yes] <packages...>
+rig install [--aur | --flatpak | --all] [--dry-run] [--yes] <packages...>
 ```
 
 Compute and print a [Transaction Plan](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation), prompt `[Y/n]` (unless `--yes`), and execute through the [PTY Engine](../learn/03-execution-engine.md#pty-engine). Pass `-` to read package names from stdin.
@@ -67,7 +67,7 @@ Compute and print a [Transaction Plan](../learn/04-backends-and-safety.md#transa
 ### `remove`
 
 ```text
-rig remove [--aur | --all] [--dry-run] [--yes] <packages...>
+rig remove [--aur | --flatpak | --all] [--dry-run] [--yes] <packages...>
 ```
 
 Compute and print a removal [Transaction Plan](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation). Removing a [Protected Package](../learn/04-backends-and-safety.md#protected-packages) always requires typing exact `CONFIRM`, even with `--yes`. Pass `-` to read package names from stdin.
@@ -75,10 +75,18 @@ Compute and print a removal [Transaction Plan](../learn/04-backends-and-safety.m
 ### `update`
 
 ```text
-rig update [--aur | --all] [--dry-run] [--yes]
+rig update [--aur | --flatpak | --all] [--dry-run] [--yes]
 ```
 
 Preview and run a full system upgrade (on Arch, always full `pacman -Syu`, never partial upgrades). See [Arch backend](../learn/04-backends-and-safety.md#arch-backend).
+
+### `setup`
+
+```text
+rig setup [--dry-run] [--yes]
+```
+
+Detect the host OS and primary package manager, report present vs. missing optional helpers (`expac`, `pacman-contrib`, `curl`, `gzip`, `flatpak`, and `paru`/`yay` on Arch when available in official repos), offer to add the `flathub` `--user` remote, initialize default `config.toml` if missing, and install shell completions (`zsh`, `bash`, `fish`). `--dry-run` prints the plan without making changes; `--yes` applies default actions without interactive prompts (still never piping remote URLs to a shell or running partial upgrades).
 
 ### `completions`
 

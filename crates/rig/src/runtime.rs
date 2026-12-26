@@ -856,6 +856,13 @@ fn handle_incoming_msg(state: &mut AppState, msg: Msg, services: &mut LoopServic
                         "finished TUI transaction"
                     );
                 }
+                if !final_success
+                    && services.backends.arch.is_some()
+                    && let Some(hint) =
+                        crate::catalog_service::pacman_retrieval_hint(&exec.accumulated_tail)
+                {
+                    exec.accumulated_tail.push(hint.to_owned());
+                }
                 let final_tail = if exec.accumulated_tail.len() > 40 {
                     exec.accumulated_tail[exec.accumulated_tail.len() - 40..].to_vec()
                 } else {

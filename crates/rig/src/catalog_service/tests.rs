@@ -614,4 +614,116 @@ fn write_cli_complete_uses_lazy_aur_and_flatpak_caches_without_200_cap() {
         run(&["--describe", "remove", "para"]),
         vec!["flatpak/org.nickvision.tubeconverter\tParabolic"]
     );
+    let fp_flag = run(&["--describe", "install", "--flatpak", ""]);
+    assert!(
+        fp_flag.iter().any(|l| l.starts_with("org.mozilla.firefox")),
+        "expected --flatpak install completion, got: {fp_flag:?}"
+    );
+}
+
+#[test]
+fn pacman_retrieval_hint_detects_404_and_stale_mirror() {
+    let screenshot_tail = vec![
+        "error: failed retrieving file 'zen-browser-bin-1.27.1b-1-x86_64.pkg.tar.zst.sig' from mirror6.krfoss.org : The requested URL returned error: 404".to_owned(),
+        "warning: failed to retrieve some files".to_owned(),
+        "error: failed to commit transaction (failed to retrieve some files)".to_owned(),
+        "Errors occurred, no packages were upgraded.".to_owned(),
+    ];
+    let hint = pacman_retrieval_hint(&screenshot_tail).expect("404 retrieval failure should hint");
+    assert!(hint.contains("rig update"));
+    assert!(hint.contains("full -Syu"));
+    assert!(!hint.contains("pacman -Sy "));
+
+    let only_404_pair = vec![
+        "error: failed retrieving file 'foo.pkg.tar.zst.sig' from m : The requested URL returned error: 404".to_owned(),
+    ];
+    assert!(pacman_retrieval_hint(&only_404_pair).is_some());
+
+    let unrelated = vec![
+        "error: failed to commit transaction (conflicting files)".to_owned(),
+        "Errors occurred, no packages were upgraded.".to_owned(),
+    ];
+    assert_eq!(pacman_retrieval_hint(&unrelated), None);
+}
+
+#[test]
+fn build_mixed_pty_script_quotes_safely_and_scrubs_askpass_before_aur() {
+    let cmds = vec![
+        CommandSpec {
+            program: "/usr/bin/pacman".to_owned(),
+            args: vec![
+                "--noconfirm".to_owned(),
+                "-S".to_owned(),
+                "--needed".to_owned(),
+                "--".to_owned(),
+                "extra/foo'$(id)`bar`".to_owned(),
+            ],
+            env: Vec::new(),
+            needs_root: true,
+        },
+        CommandSpec {
+            program: "/usr/bin/paru".to_owned(),
+            args: vec!["-S".to_owned(), "--".to_owned(), "aur/opera".to_owned()],
+            env: vec![
+                ("SUDO_ASKPASS".to_owned(), "/tmp/evil".to_owned()),
+                ("CUSTOM_OK".to_owned(), "1".to_owned()),
+            ],
+            needs_root: false,
+        },
+    ];
+    let mut cfg = Config::default();
+    cfg.general.privilege_escalator = rig_core::EscalatorMode::Sudo;
+    let script = build_mixed_pty_script(&cmds, &cfg, None, false, (100, 30)).expect("script");
+    assert!(script.starts_with("#!/bin/sh\n"));
+    assert!(script.contains("'extra/foo'\\''$(id)`bar`'"));
+    assert!(script.contains(" || exit $?\n"));
+    assert!(script.contains("exec env -u SUDO_ASKPASS "));
+    assert!(!script.contains("/tmp/evil"));
+    assert!(script.contains("'CUSTOM_OK=1'"));
+
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-n")
+        .arg("-c")
+        .arg(&script)
+        .status()
+        .expect("sh -n");
+    assert!(status.success(), "generated script failed sh -n:\n{script}");
+}
+
+#[test]
+fn lookup_aur_cached_reads_rkyv_cache_without_network() {
+    let dir = TempDir::new().expect("tempdir");
+    let main_cache = dir.path().join("catalog-cachyos.rkyv");
+    let aur_cache = dir.path().join(AUR_CATALOG_CACHE_FILE);
+    write_catalog_atomic(
+        &aur_cache,
+        &CachedCatalog {
+            stamps: Vec::new(),
+            catalog: Catalog {
+                distro_id: "aur".into(),
+                packages: vec![Package {
+                    key: PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "opera"),
+                    version: "115.0-1".into(),
+                    installed_version: None,
+                    desc: "Fast and secure web browser".into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: false,
+                    explicit: false,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                }],
+                repo_counts: Vec::new(),
+            },
+        },
+    )
+    .expect("write aur cache");
+
+    let hit = lookup_aur_cached(Some(&main_cache), "opera").expect("cache hit");
+    assert_eq!(hit.name, "opera");
+    assert_eq!(hit.version, "115.0-1");
+    assert_eq!(hit.desc, "Fast and secure web browser");
+    assert!(!hit.installed);
+    assert!(lookup_aur_cached(Some(&main_cache), "missing-pkg").is_none());
 }

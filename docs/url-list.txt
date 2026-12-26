@@ -128,6 +128,7 @@ reference/cli.md#list
 reference/cli.md#owns
 reference/cli.md#remove
 reference/cli.md#search
+reference/cli.md#setup
 reference/cli.md#subcommands
 reference/cli.md#update
 reference/config.md

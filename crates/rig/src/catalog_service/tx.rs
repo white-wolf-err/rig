@@ -140,7 +140,7 @@ pub async fn run_cli_tx(
             p.to_install.push(aur_key.clone());
         }
         p.warnings.push(
-            "AUR packages are built and installed as your user via paru/yay after official packages."
+            "AUR packages are built as your user via paru/yay; final installation via pacman -U is system-wide."
                 .to_owned(),
         );
         p
@@ -219,49 +219,122 @@ pub async fn run_cli_tx(
 
     crate::ops::write_active_run_marker(state_dir, &format_plan_marker_label(&plan));
     let mut exit_code = 0;
-    for cmd in cmds {
-        let mut askpass_guard = None;
-        let mut interactive_pty = !cmd.needs_root;
-        if cmd.needs_root {
-            let escalator = detect_escalator(cfg.general.privilege_escalator)
-                .ok_or_else(|| color_eyre::eyre::eyre!("Neither sudo nor doas found in $PATH"))?;
-            let needs_tty_auth =
-                should_use_interactive_pty(escalator, cfg.general.sudo_askpass_mode);
-            interactive_pty = needs_tty_auth || (has_aur && pm_interactive_for_aur);
-            if needs_tty_auth && !has_cached_credentials(escalator) && !io::stdin().is_terminal() {
-                crate::ops::clear_active_run_marker(state_dir);
-                return Err(color_eyre::eyre::eyre!(
-                    "Interactive authentication via {escalator:?} requires a TTY when credentials are not cached."
-                ));
-            }
-            if escalator == EscalatorKind::Sudo
-                && cfg.general.sudo_askpass_mode == AskpassMode::Socket
-                && !has_cached_credentials(EscalatorKind::Sudo)
-            {
-                let secret = read_password_from_tty("[rig] sudo password: ")?;
-                let exe = std::env::current_exe()?;
-                askpass_guard = Some(AskpassSocketGuard::start(&exe, secret)?);
+    let use_single_pty = has_aur
+        && cmds.len() > 1
+        && cmds.iter().any(|c| c.needs_root)
+        && cmds.iter().any(|c| !c.needs_root);
+
+    if use_single_pty {
+        let escalator = detect_escalator(cfg.general.privilege_escalator)
+            .ok_or_else(|| color_eyre::eyre::eyre!("Neither sudo nor doas found in $PATH"))?;
+        let needs_tty_auth = should_use_interactive_pty(escalator, cfg.general.sudo_askpass_mode);
+        let interactive_pty = needs_tty_auth || pm_interactive_for_aur;
+        if needs_tty_auth && !has_cached_credentials(escalator) && !io::stdin().is_terminal() {
+            crate::ops::clear_active_run_marker(state_dir);
+            return Err(color_eyre::eyre::eyre!(
+                "Interactive authentication via {escalator:?} requires a TTY when credentials are not cached."
+            ));
+        }
+        let askpass_guard = if escalator == EscalatorKind::Sudo
+            && cfg.general.sudo_askpass_mode == AskpassMode::Socket
+            && !has_cached_credentials(EscalatorKind::Sudo)
+        {
+            let secret = read_password_from_tty("[rig] sudo password: ")?;
+            let exe = std::env::current_exe()?;
+            Some(AskpassSocketGuard::start(&exe, secret)?)
+        } else {
+            None
+        };
+        let term_size = crossterm::terminal::size().unwrap_or((100, 30));
+        let script =
+            build_mixed_pty_script(&cmds, cfg, askpass_guard.as_ref(), opts.no_color, term_size)
+                .map_err(|e| {
+                    crate::ops::clear_active_run_marker(state_dir);
+                    color_eyre::eyre::eyre!(e)
+                })?;
+        let (seq_dir, script_path) = write_mixed_pty_script(&script).inspect_err(|_| {
+            crate::ops::clear_active_run_marker(state_dir);
+        })?;
+        let mut pty_spec = PtyCommandSpec::new("/bin/sh")
+            .args([script_path.to_string_lossy().into_owned()])
+            .size(term_size.0, term_size.1);
+        pty_spec.scrub_askpass_env = true;
+        pty_spec.no_color = opts.no_color;
+        pty_spec.scrollback_rows = cfg.general.scrollback_rows;
+
+        let (rc, tail_lines) =
+            spawn_and_stream_pty_with_tail(pty_spec, interactive_pty, None).await?;
+        exit_code = rc;
+        drop(seq_dir);
+        drop(askpass_guard);
+        if exit_code != 0
+            && let Some(hint) = pacman_retrieval_hint(&tail_lines)
+        {
+            if io::stderr().is_terminal() && !opts.no_color {
+                eprintln!("\x1b[1;33m{hint}\x1b[0m");
+            } else {
+                eprintln!("{hint}");
             }
         }
+    } else {
+        for cmd in cmds {
+            let mut askpass_guard = None;
+            let mut interactive_pty = !cmd.needs_root;
+            if cmd.needs_root {
+                let escalator =
+                    detect_escalator(cfg.general.privilege_escalator).ok_or_else(|| {
+                        color_eyre::eyre::eyre!("Neither sudo nor doas found in $PATH")
+                    })?;
+                let needs_tty_auth =
+                    should_use_interactive_pty(escalator, cfg.general.sudo_askpass_mode);
+                interactive_pty = needs_tty_auth || (has_aur && pm_interactive_for_aur);
+                if needs_tty_auth
+                    && !has_cached_credentials(escalator)
+                    && !io::stdin().is_terminal()
+                {
+                    crate::ops::clear_active_run_marker(state_dir);
+                    return Err(color_eyre::eyre::eyre!(
+                        "Interactive authentication via {escalator:?} requires a TTY when credentials are not cached."
+                    ));
+                }
+                if escalator == EscalatorKind::Sudo
+                    && cfg.general.sudo_askpass_mode == AskpassMode::Socket
+                    && !has_cached_credentials(EscalatorKind::Sudo)
+                {
+                    let secret = read_password_from_tty("[rig] sudo password: ")?;
+                    let exe = std::env::current_exe()?;
+                    askpass_guard = Some(AskpassSocketGuard::start(&exe, secret)?);
+                }
+            }
 
-        let term_size = crossterm::terminal::size().unwrap_or((100, 30));
-        let (pty_spec, _) = wrap_command_with_privilege(
-            &cmd,
-            cfg,
-            askpass_guard.as_ref(),
-            cfg.general.scrollback_rows,
-            opts.no_color,
-            term_size,
-        )
-        .map_err(|e| {
-            crate::ops::clear_active_run_marker(state_dir);
-            color_eyre::eyre::eyre!(e)
-        })?;
+            let term_size = crossterm::terminal::size().unwrap_or((100, 30));
+            let (pty_spec, _) = wrap_command_with_privilege(
+                &cmd,
+                cfg,
+                askpass_guard.as_ref(),
+                cfg.general.scrollback_rows,
+                opts.no_color,
+                term_size,
+            )
+            .map_err(|e| {
+                crate::ops::clear_active_run_marker(state_dir);
+                color_eyre::eyre::eyre!(e)
+            })?;
 
-        exit_code = spawn_and_stream_pty(pty_spec, interactive_pty, None).await?;
-        drop(askpass_guard);
-        if exit_code != 0 {
-            break;
+            let (rc, tail_lines) =
+                spawn_and_stream_pty_with_tail(pty_spec, interactive_pty, None).await?;
+            exit_code = rc;
+            drop(askpass_guard);
+            if exit_code != 0 {
+                if let Some(hint) = pacman_retrieval_hint(&tail_lines) {
+                    if io::stderr().is_terminal() && !opts.no_color {
+                        eprintln!("\x1b[1;33m{hint}\x1b[0m");
+                    } else {
+                        eprintln!("{hint}");
+                    }
+                }
+                break;
+            }
         }
     }
     crate::ops::clear_active_run_marker(state_dir);
@@ -613,14 +686,164 @@ impl ActivePromptFlusher {
 /// When stdout is an interactive TTY, raw PTY bytes are teed straight to stdout so progress bars,
 /// colors, blank lines, and live password prompts render identically to running the tool directly.
 /// When stdout is piped/redirected, plain text is emitted cleanly without ANSI escape sequences.
-pub(crate) async fn spawn_and_stream_pty(
+fn posix_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Builds a POSIX `/bin/sh` sequence script that executes native root steps and then
+/// unprivileged AUR steps inside **one** controlling PTY so `sudo`'s per-TTY ticket is reused
+/// while strictly scrubbing askpass/password variables before `paru`/`yay`/`makepkg` runs.
+pub(crate) fn build_mixed_pty_script(
+    cmds: &[CommandSpec],
+    cfg: &Config,
+    askpass_guard: Option<&AskpassSocketGuard>,
+    no_color: bool,
+    term_size: (u16, u16),
+) -> Result<String, String> {
+    let mut script = String::from("#!/bin/sh\n");
+    for (idx, cmd) in cmds.iter().enumerate() {
+        let is_last = idx + 1 == cmds.len();
+        let line = if cmd.needs_root {
+            let (spec, _) = wrap_command_with_privilege(
+                cmd,
+                cfg,
+                askpass_guard,
+                cfg.general.scrollback_rows,
+                no_color,
+                term_size,
+            )?;
+            let mut parts = Vec::new();
+            for (k, v) in &spec.env {
+                parts.push(format!("{k}={}", posix_single_quote(v)));
+            }
+            parts.push(posix_single_quote(&spec.program));
+            for arg in &spec.args {
+                parts.push(posix_single_quote(arg));
+            }
+            parts.join(" ")
+        } else {
+            if cmd.program.is_empty() || cmd.program.contains('=') {
+                return Err(format!(
+                    "Refusing invalid command program name: {:?}",
+                    cmd.program
+                ));
+            }
+            // `pty_spec.scrub_askpass_env = true` already removes all askpass and password vars
+            // (including `RIG_SUDO_PASS`) from `/bin/sh` itself; repeat `-u` before the AUR helper
+            // as defense in depth.
+            let mut parts = vec![
+                "env".to_owned(),
+                "-u".to_owned(),
+                "SUDO_ASKPASS".to_owned(),
+                "-u".to_owned(),
+                "SSH_ASKPASS".to_owned(),
+                "-u".to_owned(),
+                "GIT_ASKPASS".to_owned(),
+                "-u".to_owned(),
+                "SSH_ASKPASS_REQUIRE".to_owned(),
+                "-u".to_owned(),
+                "SUDO_PROMPT".to_owned(),
+                "-u".to_owned(),
+                "ASKPASS".to_owned(),
+                "'LC_ALL=C'".to_owned(),
+                "'LANG=C'".to_owned(),
+            ];
+            for (k, v) in &cmd.env {
+                if k == "RIG_SUDO_PASS"
+                    || matches!(
+                        k.as_str(),
+                        "SUDO_ASKPASS"
+                            | "SSH_ASKPASS"
+                            | "GIT_ASKPASS"
+                            | "SSH_ASKPASS_REQUIRE"
+                            | "SUDO_PROMPT"
+                            | "ASKPASS"
+                            | "LC_ALL"
+                            | "LANG"
+                            | "COLUMNS"
+                            | "LINES"
+                    )
+                {
+                    continue;
+                }
+                if k.is_empty() || k.starts_with('-') || k.contains('=') {
+                    return Err(format!("Refusing invalid environment variable name: {k:?}"));
+                }
+                parts.push(posix_single_quote(&format!("{k}={v}")));
+            }
+            parts.push(posix_single_quote(&cmd.program));
+            for arg in &cmd.args {
+                parts.push(posix_single_quote(arg));
+            }
+            parts.join(" ")
+        };
+        if is_last {
+            script.push_str("exec ");
+            script.push_str(&line);
+            script.push('\n');
+        } else {
+            script.push_str(&line);
+            script.push_str(" || exit $?\n");
+        }
+    }
+    Ok(script)
+}
+
+fn write_mixed_pty_script(script: &str) -> color_eyre::Result<(TempDir, PathBuf)> {
+    let dir = Builder::new().prefix("rig-seq-").tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let path = dir.path().join("run.sh");
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    f.write_all(script.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    Ok((dir, path))
+}
+
+const PACMAN_STALE_MIRROR_HINT: &str = "hint: your local sync DB or mirror may be stale (do not run partial upgrades). Run 'rig update' (full -Syu) or refresh your mirrorlist, then retry.";
+
+pub(crate) fn pacman_retrieval_hint(tail_lines: &[String]) -> Option<&'static str> {
+    let mut saw_failed_retrieving = false;
+    let mut saw_404 = false;
+    for line in tail_lines {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("failed to retrieve some files")
+            || lower.contains("failed to commit transaction (failed to retrieve some files)")
+        {
+            return Some(PACMAN_STALE_MIRROR_HINT);
+        }
+        if lower.contains("failed retrieving file") {
+            saw_failed_retrieving = true;
+        }
+        if lower.contains("returned error: 404") || lower.contains("error: 404") {
+            saw_404 = true;
+        }
+    }
+    (saw_failed_retrieving && saw_404).then_some(PACMAN_STALE_MIRROR_HINT)
+}
+
+pub(crate) async fn spawn_and_stream_pty_with_tail(
     spec: PtyCommandSpec,
     interactive: bool,
     mut statusfd_rx: Option<watch::Receiver<ProgressState>>,
-) -> color_eyre::Result<i32> {
+) -> color_eyre::Result<(i32, Vec<String>)> {
     if !io::stdout().is_terminal() {
         let handle = PtyHandle::spawn(spec)?;
-        return run_pty_streaming(handle, interactive, statusfd_rx).await;
+        return run_pty_streaming_with_tail(handle, interactive, statusfd_rx).await;
     }
 
     let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -707,14 +930,27 @@ pub(crate) async fn spawn_and_stream_pty(
         tracing::warn!(error = %err, "PTY transcript write failed");
         let _ = writeln!(io::stderr(), "warning: transcript write failed: {err}");
     }
-    Ok(completion.exit_status.code().unwrap_or(1))
+    Ok((
+        completion.exit_status.code().unwrap_or(1),
+        completion.tail_lines,
+    ))
 }
 
-pub(crate) async fn run_pty_streaming(
+pub(crate) async fn spawn_and_stream_pty(
+    spec: PtyCommandSpec,
+    interactive: bool,
+    statusfd_rx: Option<watch::Receiver<ProgressState>>,
+) -> color_eyre::Result<i32> {
+    spawn_and_stream_pty_with_tail(spec, interactive, statusfd_rx)
+        .await
+        .map(|(rc, _)| rc)
+}
+
+pub(crate) async fn run_pty_streaming_with_tail(
     handle: PtyHandle,
     interactive: bool,
     mut statusfd_rx: Option<watch::Receiver<ProgressState>>,
-) -> color_eyre::Result<i32> {
+) -> color_eyre::Result<(i32, Vec<String>)> {
     let ctrl = handle.controller();
     let mut snap_rx = handle.subscribe_snapshots();
     let stdin_stop = Arc::new(AtomicBool::new(false));
@@ -793,7 +1029,10 @@ pub(crate) async fn run_pty_streaming(
         let _ = out.write_all(&tail_bytes);
         let _ = out.flush();
     }
-    Ok(completion.exit_status.code().unwrap_or(1))
+    Ok((
+        completion.exit_status.code().unwrap_or(1),
+        completion.tail_lines,
+    ))
 }
 
 fn is_progress_redraw_pair(prev: &str, curr: &str) -> bool {
@@ -1018,7 +1257,7 @@ fn format_keys(keys: &[PkgKey]) -> String {
         .join(", ")
 }
 
-fn read_password_from_tty(prompt: &str) -> color_eyre::Result<SecretString> {
+pub(crate) fn read_password_from_tty(prompt: &str) -> color_eyre::Result<SecretString> {
     let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;

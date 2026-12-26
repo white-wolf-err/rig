@@ -13,8 +13,9 @@ use rig_backends::{
     AUR_CATALOG_CACHE_FILE, ApkBackend, AptBackend, AptStatusFdExtractor, ArchBackend, AurBackend,
     Backend, BackendError, BackendRegistry, CacheReadOutcome, CachedCatalog, CommandSpec,
     DnfBackend, ExecOpts, FLATPAK_CATALOG_CACHE_FILE, FlatpakBackend, ProgressExtractor,
-    QueryContext, SnapBackend, SourceStamp, ZypperBackend, load_catalog_validated, read_os_release,
-    with_validated_archive, with_validated_archive_allow_stale, write_catalog_atomic,
+    QueryContext, SnapBackend, SourceStamp, ZypperBackend, load_aur_catalog_cached,
+    load_catalog_validated, read_os_release, with_validated_archive,
+    with_validated_archive_allow_stale, write_catalog_atomic,
 };
 use rig_core::{
     AskpassMode, AurHelperMode, BackendId, Catalog, Config, LockStatus, Package, PhaseStatus,
@@ -47,12 +48,15 @@ pub use statusfd::{StatusFdSession, spawn_apt_statusfd_session};
 #[cfg(test)]
 use statusfd::{create_status_fd_fifo, process_statusfd_chunk};
 use statusfd::{enable_apt_fancy_progress, print_statusfd_milestone, print_statusfd_warnings_only};
+#[cfg(test)]
+use tx::build_mixed_pty_script;
 use tx::extract_non_empty_lines;
 #[cfg(test)]
 use tx::{ActivePromptFlusher, StreamLineEmitter, format_plan_summary_text, is_confirm_yes};
 pub use tx::{CliTxOpts, CliTxOutcome, run_cli_non_arch_tx, run_cli_tx};
 pub(crate) use tx::{
-    confirm_cli_plan, format_plan_marker_label, print_plan_summary, spawn_and_stream_pty,
+    confirm_cli_plan, format_plan_marker_label, pacman_retrieval_hint, print_plan_summary,
+    read_password_from_tty, spawn_and_stream_pty, spawn_and_stream_pty_with_tail,
 };
 
 /// Checks whether this host is Arch or an Arch derivative (e.g. CachyOS, EndeavourOS, Manjaro).
@@ -728,10 +732,84 @@ pub async fn run_cli_search(
     Ok(())
 }
 
-/// On-demand unprivileged AUR search (`paru`/`yay`, scrubbed env; zero eager preload).
-pub async fn run_cli_aur_search(aur: &AurBackend, query: &str) -> color_eyre::Result<()> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedAurHit {
+    pub name: String,
+    pub version: String,
+    pub desc: String,
+    pub installed: bool,
+}
+
+/// Zero-copy lookup in `aur-catalog.rkyv` (zero network/subprocess; ~60-90 ms).
+pub(crate) fn lookup_aur_cached(cache_file: Option<&Path>, pkg_name: &str) -> Option<CachedAurHit> {
+    let cache_path = cache_file?.parent()?.join(AUR_CATALOG_CACHE_FILE);
+    if !cache_path.is_file() {
+        return None;
+    }
+    with_validated_archive_allow_stale(&cache_path, |archived| {
+        for pkg in archived.catalog.packages.iter() {
+            if pkg.key.name.as_str() == pkg_name {
+                return Some(CachedAurHit {
+                    name: pkg.key.name.as_str().to_owned(),
+                    version: pkg.version.as_str().to_owned(),
+                    desc: pkg.desc.as_str().to_owned(),
+                    installed: pkg.installed,
+                });
+            }
+        }
+        None
+    })
+    .flatten()
+}
+
+/// Loads the cached AUR catalog (24h TTL via `AUR_CACHE_FRESH_SECS`, ETag/304 conditional
+/// refresh, offline stale fallback) so non-TUI search avoids live `paru -Ssa` freezes.
+pub(crate) async fn load_aur_catalog_cli(
+    cache_file: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<(Vec<Package>, bool, Option<String>), String> {
+    let cache_dir = cache_file
+        .and_then(Path::parent)
+        .ok_or_else(|| "no cache directory available".to_owned())?;
+    let res = load_aur_catalog_cached(cache_dir, false, cancel, |_| {}).await?;
+    Ok((res.packages, res.from_stale_cache, res.offline_reason))
+}
+
+/// AUR search backed by the 24h `aur-catalog.rkyv` cache (falls back to live helper only
+/// when no cache can be loaded).
+pub async fn run_cli_aur_search(
+    aur: &AurBackend,
+    cache_file: Option<&Path>,
+    search_cfg: SearchConfig,
+    query: &str,
+) -> color_eyre::Result<()> {
     let cancel = CancellationToken::new();
-    let results = aur.search_aur(query, &cancel).await?;
+    let results = match load_aur_catalog_cli(cache_file, &cancel).await {
+        Ok((pkgs, from_stale, offline_reason)) => {
+            if from_stale && let Some(reason) = offline_reason {
+                let _ = writeln!(io::stderr(), "note: using cached AUR index ({reason})");
+            }
+            let cat = Catalog {
+                distro_id: CompactString::from("aur"),
+                packages: pkgs,
+                repo_counts: Vec::new(),
+            };
+            let ast = parse_query(query);
+            let mut engine = NucleoSearchEngine::with_config(Arc::new(|| {}), search_cfg);
+            engine.set_catalog(&cat);
+            let mut outcome = engine.query(&cat, Tab::Install, &ChipFilter::All, &ast, 50);
+            while outcome.running {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                outcome = engine.tick(&cat, Tab::Install, &ChipFilter::All, &ast, 20);
+            }
+            outcome
+                .indices
+                .into_iter()
+                .map(|i| cat.packages[i].clone())
+                .collect()
+        }
+        Err(_) => aur.search_aur(query, &cancel).await?,
+    };
     let mut out = io::stdout().lock();
     for pkg in &results {
         if let Err(err) = writeln!(out, "aur/{} {} — {}", pkg.key.name, pkg.version, pkg.desc)

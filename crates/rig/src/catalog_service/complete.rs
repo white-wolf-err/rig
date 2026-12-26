@@ -52,6 +52,7 @@ pub(super) fn write_cli_complete<W: Write>(
         "doctor",
         "config",
         "completions",
+        "setup",
     ];
     let Some(scope) = positionals.first().copied() else {
         for sub in subcommands {
@@ -285,7 +286,10 @@ pub(super) fn write_cli_complete<W: Write>(
                     } else {
                         name.to_owned()
                     };
-                    if !emitter.emit(candidate) {
+                    let desc = pkg.desc.as_str();
+                    let head = desc.split(" - ").next().unwrap_or(desc).trim();
+                    let display_desc = (!head.is_empty()).then_some(head);
+                    if !emitter.emit_with_desc(candidate, display_desc) {
                         break;
                     }
                 }
@@ -310,7 +314,10 @@ pub(super) fn write_cli_complete<W: Write>(
                     } else {
                         name.to_owned()
                     };
-                    if !emitter.emit(candidate) {
+                    let desc = pkg.desc.as_str();
+                    let head = desc.split(" - ").next().unwrap_or(desc).trim();
+                    let display_desc = (!head.is_empty()).then_some(head);
+                    if !emitter.emit_with_desc(candidate, display_desc) {
                         break;
                     }
                 }
@@ -589,6 +596,9 @@ fn emit_matching_flags<W: Write>(
             if is_arch {
                 f.push("--aur");
             }
+            if has_flatpak {
+                f.push("--flatpak");
+            }
             if show_all {
                 f.push("--all");
             }
@@ -600,6 +610,9 @@ fn emit_matching_flags<W: Write>(
             if is_arch {
                 f.push("--aur");
             }
+            if has_flatpak {
+                f.push("--flatpak");
+            }
             if show_all {
                 f.push("--all");
             }
@@ -610,6 +623,9 @@ fn emit_matching_flags<W: Write>(
             let mut f = Vec::new();
             if is_arch {
                 f.push("--aur");
+            }
+            if has_flatpak {
+                f.push("--flatpak");
             }
             if show_all {
                 f.push("--all");
@@ -624,6 +640,7 @@ fn emit_matching_flags<W: Write>(
             ]);
             f
         }
+        "setup" => vec!["--dry-run", "--yes", "--help"],
         "exec" => vec!["--interactive", "--help"],
         "doctor" => vec!["--json", "--help"],
         "history" => vec!["--limit", "--json", "--help"],
