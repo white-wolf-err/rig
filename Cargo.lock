@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "rig"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "color-eyre",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "rig-backends"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "compact_str",
@@ -1516,7 +1516,7 @@ dependencies = [
 
 [[package]]
 name = "rig-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "compact_str",
  "proptest",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "rig-exec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "avt",
  "compact_str",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "rig-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "compact_str",
  "criterion",

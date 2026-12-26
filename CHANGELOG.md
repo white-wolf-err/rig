@@ -2,6 +2,23 @@
 
 All notable changes to `rig` are documented in this file.
 
+## 0.1.1 — 2026-12-26
+
+### Added
+- `rig setup [--dry-run] [--yes]` command detecting the host OS family, missing recommended helpers (`expac`, `pacman-contrib`, `curl`, `gzip`, `flatpak`, and `paru`/`yay` on Arch when available in official repos; manual `makepkg -si` note otherwise), `flathub` `--user` remote, default `config.toml` (never overwrites), and `zsh`/`bash`/`fish` user-local completions.
+- Native `--flatpak` flag across `search`, `list`, `info`, `install`, `remove`, and `update` (hidden when Flatpak is unavailable; conflicts with `--aur`/`--all`), plus Flatpak display descriptions in `install --flatpak` completions.
+- `installed-extras.rkyv` cache and `--describe` completion output (`<id>\t<Display Name>`) with no 200-item cap on `remove` and auto-routing for `flatpak/` and `snap/` in `rig remove`.
+- Honest `pacman` `404` / stale sync DB recovery hint in both CLI and TUI (`rig update` / full `-Syu` or mirror refresh; never advises partial upgrades).
+- Full documentation site (`docs/`), `GLOSSARY.md`, tightened `AGENTS.md`, and `scripts/check-docs.py` CI integrity gate.
+
+### Fixed
+- Mixed official + AUR transactions run inside a single PTY (`0700` POSIX `/bin/sh` trampoline, strict single-quoting, `|| exit $?`, askpass vars scrubbed before `paru`/`yay`/`makepkg`) so `sudo` reuses its per-TTY ticket instead of prompting twice.
+- Native `pacman` steps inside `AurBackend::build_mixed_commands` pass `--noconfirm` after plan confirmation, eliminating the double `[Y/n]` prompt on mixed official + AUR installs.
+- `ArchBackend::plan_tx` omits `explicit_targets` when `pacman -Sp --needed` exits 0 with nothing to install, preventing no-op `sudo pacman` runs before AUR helpers.
+- Clarified AUR transaction warning to state helpers build as your user and final `pacman -U` installation is system-wide.
+- Non-TUI AUR `search` (`--aur`, `--all`) and `info` (`--aur`, `--all`) now read the 24h `aur-catalog.rkyv` cache first (`info --aur` ~31 ms, `info --all` ~184 ms, warm `search --aur` ~144 ms) with live fallback only when absent from cache.
+- Zsh completion (`_rig`) bypasses `fzf-tab`'s pure-zsh loop on `> 2000` entries by piping directly to `fzf` (no `</dev/tty` `MULTIOS` bug), vectorizes normal filtering, and invokes `_rig "$@"` on autoload so the 1st `<TAB>` on 131k AUR entries opens in ~0.64 s instead of timing out past 25 s.
+
 ## 0.1.0 — 2026-12-23
 
 ### Architecture & Structure
