@@ -18,9 +18,9 @@ use crate::catalog_service::{
     classify_target_route, confirm_cli_plan, empty_prefix_error, evaluate_lock,
     format_not_found_error, format_plan_marker_label, is_pkg_not_found_msg, load_aur_catalog_cli,
     load_or_sync_catalog, looks_like_flatpak_app_id, lookup_aur_cached, print_pkg_detail,
-    print_plan_summary, protected_targets_for_plan, resolve_pkg_keys, run_cli_non_arch_tx,
-    run_cli_tx, spawn_and_stream_pty, try_load_warm_catalog, validate_remove_all_targets,
-    wrap_command_with_privilege,
+    print_plan_summary, print_recovery_hint, protected_targets_for_plan, resolve_pkg_keys,
+    run_cli_non_arch_tx, run_cli_tx, spawn_and_stream_pty_with_tail, try_load_warm_catalog,
+    validate_remove_all_targets, wrap_command_with_privilege,
 };
 use crate::cli::CompletionShell;
 
@@ -1041,6 +1041,7 @@ pub async fn run_cli_install_aur(
         for c in &plan.conflicts {
             eprintln!("conflict: {c}");
         }
+        print_recovery_hint(BackendId::Aur, &plan.conflicts, opts.no_color);
         return Ok(CliTxOutcome::skipped(1));
     }
     if opts.dry_run {
@@ -1441,6 +1442,7 @@ pub async fn run_cli_flatpak_tx(
         for c in &plan.conflicts {
             eprintln!("conflict: {c}");
         }
+        print_recovery_hint(BackendId::Flatpak, &plan.conflicts, opts.no_color);
         return Ok(CliTxOutcome::skipped(1));
     }
     if opts.dry_run {
@@ -1891,11 +1893,17 @@ async fn execute_unprivileged_cmd(
     if !marker_label.is_empty() {
         crate::ops::write_active_run_marker(state_dir, marker_label);
     }
-    let code = spawn_and_stream_pty(pty_spec, interactive_pty, None).await;
+    let res = spawn_and_stream_pty_with_tail(pty_spec, interactive_pty, None).await;
     if !marker_label.is_empty() {
         crate::ops::clear_active_run_marker(state_dir);
     }
-    code
+    let (code, tail_lines) = res?;
+    if code != 0
+        && let Some(backend) = rig_core::detect_backend_from_command(&cmd.program)
+    {
+        print_recovery_hint(backend, &tail_lines, no_color);
+    }
+    Ok(code)
 }
 
 #[cfg(test)]

@@ -252,6 +252,24 @@ Hand-written entry for every public export in `crates/rig-core/src/lib.rs` (zero
 - Returns concise, distro-accurate input examples for the Add Custom Repository modal.
 - Learn: [Custom repository specifications](../learn/02-domain-and-identity.md#custom-repository-specifications).
 
+## Recovery hints
+
+### `PACMAN_STALE_MIRROR_HINT`
+- Actionable recovery message emitted for stale Arch sync databases / `404` package retrieval failures (never recommends partial upgrades).
+- Learn: [Transactions, plans, and reconciliation](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation).
+
+### `detect_backend_from_command`
+- Maps a package-manager command executable or label string (e.g. `/usr/bin/apt-get`, `dnf5`, `flatpak`) to its [`BackendId`](#backendid).
+- Learn: [Canonical package identity](../learn/02-domain-and-identity.md#canonical-package-identity).
+
+### `is_lock_error`
+- Detects package-manager database/transaction lock contention lines across Arch, APT, DNF/RPM, zypper, and APK output.
+- Learn: [Lock detection](../learn/03-execution-engine.md#lock-detection).
+
+### `recovery_hint`
+- Maps backend failure output to a safe, plain-English, backend-scoped recovery hint without recommending partial upgrades, lockfile deletion, or disabling signature checks.
+- Learn: [Transactions, plans, and reconciliation](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation).
+
 ## Terminal snapshot types
 
 ### `TermCell`

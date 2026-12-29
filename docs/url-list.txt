@@ -292,6 +292,7 @@ reference/rig-core.md#config
 reference/rig-core.md#configuration
 reference/rig-core.md#custom-repositories
 reference/rig-core.md#customrepospec
+reference/rig-core.md#detect_backend_from_command
 reference/rig-core.md#escalatormode
 reference/rig-core.md#filterterm
 reference/rig-core.md#flathub_repo_url
@@ -302,6 +303,7 @@ reference/rig-core.md#iconmode
 reference/rig-core.md#identity-transactions
 reference/rig-core.md#input
 reference/rig-core.md#installedentry
+reference/rig-core.md#is_lock_error
 reference/rig-core.md#keycode
 reference/rig-core.md#keyevent
 reference/rig-core.md#keymodifiers
@@ -311,6 +313,7 @@ reference/rig-core.md#mousebutton
 reference/rig-core.md#mouseevent
 reference/rig-core.md#mouseeventkind
 reference/rig-core.md#package
+reference/rig-core.md#pacman_stale_mirror_hint
 reference/rig-core.md#parse_bytes
 reference/rig-core.md#parse_custom_repo_spec
 reference/rig-core.md#parse_query
@@ -332,6 +335,8 @@ reference/rig-core.md#query-ast
 reference/rig-core.md#queryast
 reference/rig-core.md#querydiagnostic
 reference/rig-core.md#reconcile_installed
+reference/rig-core.md#recovery-hints
+reference/rig-core.md#recovery_hint
 reference/rig-core.md#repo_examples_for
 reference/rig-core.md#reporefreshtarget
 reference/rig-core.md#reposummary

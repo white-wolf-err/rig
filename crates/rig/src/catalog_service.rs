@@ -52,10 +52,12 @@ use statusfd::{enable_apt_fancy_progress, print_statusfd_milestone, print_status
 use tx::build_mixed_pty_script;
 use tx::extract_non_empty_lines;
 #[cfg(test)]
+use tx::pacman_retrieval_hint;
+#[cfg(test)]
 use tx::{ActivePromptFlusher, StreamLineEmitter, format_plan_summary_text, is_confirm_yes};
 pub use tx::{CliTxOpts, CliTxOutcome, run_cli_non_arch_tx, run_cli_tx};
 pub(crate) use tx::{
-    confirm_cli_plan, format_plan_marker_label, pacman_retrieval_hint, print_plan_summary,
+    confirm_cli_plan, format_plan_marker_label, print_plan_summary, print_recovery_hint,
     read_password_from_tty, spawn_and_stream_pty, spawn_and_stream_pty_with_tail,
 };
 

@@ -4,12 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rig_backends::{CommandSpec, OsReleaseInfo, read_os_release};
-use rig_core::{AskpassMode, Config, FLATHUB_REPO_URL};
+use rig_core::{AskpassMode, BackendId, Config, FLATHUB_REPO_URL};
 use rig_exec::{
     AskpassSocketGuard, EscalatorKind, detect_escalator, find_in_path, has_cached_credentials,
 };
 
-use crate::catalog_service::{spawn_and_stream_pty_with_tail, wrap_command_with_privilege};
+use crate::catalog_service::{
+    print_recovery_hint, spawn_and_stream_pty_with_tail, wrap_command_with_privilege,
+};
 use crate::cli::{CompletionShell, ConfigCommand};
 use crate::multi_source::{completion_script, is_pkg_in_pacman_repo};
 use crate::ops::run_cli_config;
@@ -604,10 +606,16 @@ pub async fn run_cli_setup(
         let (rc, tail_lines) = spawn_and_stream_pty_with_tail(pty_spec, true, None).await?;
         drop(askpass_guard);
         if rc != 0 {
-            if probe.family == DistroFamily::Arch
-                && let Some(hint) = crate::catalog_service::pacman_retrieval_hint(&tail_lines)
-            {
-                eprintln!("{hint}");
+            let backend = match probe.family {
+                DistroFamily::Arch => Some(BackendId::Arch),
+                DistroFamily::Debian => Some(BackendId::Apt),
+                DistroFamily::Fedora => Some(BackendId::Dnf),
+                DistroFamily::OpenSuse => Some(BackendId::Zypper),
+                DistroFamily::Alpine => Some(BackendId::Apk),
+                DistroFamily::Unknown => None,
+            };
+            if let Some(backend) = backend {
+                print_recovery_hint(backend, &tail_lines, no_color);
             }
             return Ok(rc);
         }

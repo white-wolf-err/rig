@@ -834,8 +834,10 @@ fn handle_incoming_msg(state: &mut AppState, msg: Msg, services: &mut LoopServic
                 drop(exec.askpass_guard.take());
                 let final_success = !exec.had_failure && !exec.had_interrupt;
                 let mut refresh_flatpak_after = false;
+                let mut tx_action: Option<String> = None;
                 if let Some((action, packages)) = exec.tx_meta {
                     refresh_flatpak_after = final_success && action == "add-repo-flatpak";
+                    tx_action = Some(action.clone());
                     crate::ops::clear_active_run_marker(services.state_dir.as_deref());
                     crate::ops::record_tx_history(
                         services.state_dir.as_deref(),
@@ -856,12 +858,39 @@ fn handle_incoming_msg(state: &mut AppState, msg: Msg, services: &mut LoopServic
                         "finished TUI transaction"
                     );
                 }
-                if !final_success
-                    && services.backends.arch.is_some()
-                    && let Some(hint) =
-                        crate::catalog_service::pacman_retrieval_hint(&exec.accumulated_tail)
-                {
-                    exec.accumulated_tail.push(hint.to_owned());
+                if !final_success && !rig_core::is_lock_error(&exec.accumulated_tail) {
+                    let failed_backend = exec
+                        .step_plan
+                        .as_ref()
+                        .and_then(|p| {
+                            p.to_install
+                                .iter()
+                                .chain(p.to_upgrade.iter())
+                                .chain(p.to_remove.iter())
+                                .chain(p.explicit_targets.iter())
+                                .next()
+                                .map(|k| k.backend)
+                        })
+                        .or_else(|| {
+                            tx_action.as_deref().and_then(|action| {
+                                if action.contains("flatpak") {
+                                    Some(BackendId::Flatpak)
+                                } else if action.contains("snap") {
+                                    Some(BackendId::Snap)
+                                } else if action.contains("aur") {
+                                    Some(BackendId::Aur)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .or_else(|| services.primary.as_ref().map(|p| p.id()));
+                    if let Some(backend) = failed_backend
+                        && let Some(hint) = rig_core::recovery_hint(backend, &exec.accumulated_tail)
+                        && !exec.accumulated_tail.iter().any(|l| l == hint)
+                    {
+                        exec.accumulated_tail.push(hint.to_owned());
+                    }
                 }
                 let final_tail = if exec.accumulated_tail.len() > 40 {
                     exec.accumulated_tail[exec.accumulated_tail.len() - 40..].to_vec()

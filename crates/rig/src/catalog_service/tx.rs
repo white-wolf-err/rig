@@ -175,6 +175,7 @@ pub async fn run_cli_tx(
         for c in &plan.conflicts {
             eprintln!("conflict: {c}");
         }
+        print_recovery_hint(BackendId::Arch, &plan.conflicts, opts.no_color);
         return Ok(CliTxOutcome::skipped(1));
     }
 
@@ -267,14 +268,13 @@ pub async fn run_cli_tx(
         exit_code = rc;
         drop(seq_dir);
         drop(askpass_guard);
-        if exit_code != 0
-            && let Some(hint) = pacman_retrieval_hint(&tail_lines)
-        {
-            if io::stderr().is_terminal() && !opts.no_color {
-                eprintln!("\x1b[1;33m{hint}\x1b[0m");
+        if exit_code != 0 {
+            let backend = if has_aur {
+                BackendId::Aur
             } else {
-                eprintln!("{hint}");
-            }
+                BackendId::Arch
+            };
+            print_recovery_hint(backend, &tail_lines, opts.no_color);
         }
     } else {
         for cmd in cmds {
@@ -326,13 +326,13 @@ pub async fn run_cli_tx(
             exit_code = rc;
             drop(askpass_guard);
             if exit_code != 0 {
-                if let Some(hint) = pacman_retrieval_hint(&tail_lines) {
-                    if io::stderr().is_terminal() && !opts.no_color {
-                        eprintln!("\x1b[1;33m{hint}\x1b[0m");
+                let backend =
+                    rig_core::detect_backend_from_command(&cmd.program).unwrap_or(if has_aur {
+                        BackendId::Aur
                     } else {
-                        eprintln!("{hint}");
-                    }
-                }
+                        BackendId::Arch
+                    });
+                print_recovery_hint(backend, &tail_lines, opts.no_color);
                 break;
             }
         }
@@ -814,26 +814,19 @@ fn write_mixed_pty_script(script: &str) -> color_eyre::Result<(TempDir, PathBuf)
     Ok((dir, path))
 }
 
-const PACMAN_STALE_MIRROR_HINT: &str = "hint: your local sync DB or mirror may be stale (do not run partial upgrades). Run 'rig update' (full -Syu) or refresh your mirrorlist, then retry.";
-
+#[cfg(test)]
 pub(crate) fn pacman_retrieval_hint(tail_lines: &[String]) -> Option<&'static str> {
-    let mut saw_failed_retrieving = false;
-    let mut saw_404 = false;
-    for line in tail_lines {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("failed to retrieve some files")
-            || lower.contains("failed to commit transaction (failed to retrieve some files)")
-        {
-            return Some(PACMAN_STALE_MIRROR_HINT);
-        }
-        if lower.contains("failed retrieving file") {
-            saw_failed_retrieving = true;
-        }
-        if lower.contains("returned error: 404") || lower.contains("error: 404") {
-            saw_404 = true;
+    rig_core::recovery_hint(BackendId::Arch, tail_lines)
+}
+
+pub(crate) fn print_recovery_hint(backend: BackendId, tail_lines: &[String], no_color: bool) {
+    if let Some(hint) = rig_core::recovery_hint(backend, tail_lines) {
+        if io::stderr().is_terminal() && !no_color {
+            eprintln!("\x1b[1;33m{hint}\x1b[0m");
+        } else {
+            eprintln!("{hint}");
         }
     }
-    (saw_failed_retrieving && saw_404).then_some(PACMAN_STALE_MIRROR_HINT)
 }
 
 pub(crate) async fn spawn_and_stream_pty_with_tail(
@@ -1311,7 +1304,19 @@ pub async fn run_cli_non_arch_tx(
         }
     }
 
-    let plan = backend.plan_tx(&req, &cancel).await?;
+    let plan = match backend.plan_tx(&req, &cancel).await {
+        Ok(plan) => plan,
+        Err(rig_backends::BackendError::Cancelled) => {
+            return Err(rig_backends::BackendError::Cancelled.into());
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let clean = msg.strip_prefix("backend command failed: ").unwrap_or(&msg);
+            eprintln!("error: {clean}");
+            print_recovery_hint(backend.id(), &[clean.to_owned()], opts.no_color);
+            return Ok(CliTxOutcome::skipped(1));
+        }
+    };
     if plan.to_install.is_empty()
         && plan.to_upgrade.is_empty()
         && plan.to_remove.is_empty()
@@ -1326,6 +1331,7 @@ pub async fn run_cli_non_arch_tx(
         for c in &plan.conflicts {
             eprintln!("conflict: {c}");
         }
+        print_recovery_hint(backend.id(), &plan.conflicts, opts.no_color);
         return Ok(CliTxOutcome::skipped(1));
     }
     if opts.dry_run {
@@ -1472,12 +1478,15 @@ pub async fn run_cli_non_arch_tx(
         })?;
 
         let status_rx = sess.as_ref().map(|s| s.rx.clone());
-        exit_code = spawn_and_stream_pty(pty_spec, pty_stdin_interactive, status_rx).await?;
+        let (rc, tail_lines) =
+            spawn_and_stream_pty_with_tail(pty_spec, pty_stdin_interactive, status_rx).await?;
+        exit_code = rc;
         drop(askpass_guard);
         if let Some(s) = sess {
             s.finish();
         }
         if exit_code != 0 {
+            print_recovery_hint(backend.id(), &tail_lines, opts.no_color);
             break;
         }
     }
