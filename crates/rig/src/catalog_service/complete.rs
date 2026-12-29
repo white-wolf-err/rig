@@ -35,6 +35,7 @@ pub(super) fn write_cli_complete<W: Write>(
     let flatpak_only = parsed.flatpak_only;
     let include_all = parsed.include_all;
     let describe = parsed.describe;
+    let with_summary = parsed.with_summary;
     let positionals = parsed.positionals;
 
     let subcommands = [
@@ -121,48 +122,176 @@ pub(super) fn write_cli_complete<W: Write>(
         .or(flatpak_prefix)
         .unwrap_or(lower_prefix.as_str());
 
+    struct BufferedEntry {
+        candidate: String,
+        label: String,
+        summary: String,
+    }
     struct CompleteEmitter<'a, W: Write> {
         out: &'a mut W,
         seen: HashSet<String>,
         emitted: usize,
         cap: Option<usize>,
         describe: bool,
+        with_summary: bool,
+        buffered: Vec<BufferedEntry>,
         pipe_broken: bool,
+    }
+    fn sanitize_field(s: &str) -> String {
+        s.trim()
+            .chars()
+            .map(|c| {
+                if c == '\t' || c == '\r' || c == '\n' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+    fn id_slug(candidate: &str) -> &str {
+        let stripped = candidate
+            .strip_prefix("flatpak/")
+            .or_else(|| candidate.strip_prefix("snap/"))
+            .or_else(|| candidate.strip_prefix("aur/"))
+            .unwrap_or(candidate);
+        stripped.rsplit('.').next().unwrap_or(stripped)
+    }
+    fn id_publisher(candidate: &str) -> &str {
+        let stripped = candidate
+            .strip_prefix("flatpak/")
+            .or_else(|| candidate.strip_prefix("snap/"))
+            .or_else(|| candidate.strip_prefix("aur/"))
+            .unwrap_or(candidate);
+        let parts: Vec<&str> = stripped.split('.').collect();
+        if parts.len() >= 2 {
+            parts[parts.len() - 2]
+        } else {
+            stripped
+        }
     }
     impl<W: Write> CompleteEmitter<'_, W> {
         fn emit(&mut self, candidate: String) -> bool {
-            self.emit_with_desc(candidate, None)
+            self.emit_with_summary(candidate, None, None)
         }
 
-        fn emit_with_desc(&mut self, candidate: String, desc: Option<&str>) -> bool {
+        fn emit_with_summary(
+            &mut self,
+            candidate: String,
+            desc: Option<&str>,
+            summary: Option<&str>,
+        ) -> bool {
             if self.pipe_broken || self.cap.is_some_and(|limit| self.emitted >= limit) {
                 return false;
             }
             if self.seen.insert(candidate.clone()) {
-                let res = if self.describe
-                    && let Some(d) = desc.map(str::trim).filter(|s| !s.is_empty())
-                {
-                    let clean: String = d
-                        .chars()
-                        .map(|c| {
-                            if c == '\t' || c == '\r' || c == '\n' {
-                                ' '
-                            } else {
-                                c
-                            }
-                        })
-                        .collect();
-                    writeln!(self.out, "{candidate}\t{clean}")
+                let clean_desc = desc.map(sanitize_field).filter(|s| !s.is_empty());
+                if self.describe && self.with_summary {
+                    if let Some(label) = clean_desc {
+                        let clean_sum = summary.map(sanitize_field).unwrap_or_default();
+                        self.buffered.push(BufferedEntry {
+                            candidate,
+                            label,
+                            summary: clean_sum,
+                        });
+                    } else if writeln!(self.out, "{candidate}").is_err() {
+                        self.pipe_broken = true;
+                        return false;
+                    }
                 } else {
-                    writeln!(self.out, "{candidate}")
-                };
-                if res.is_err() {
-                    self.pipe_broken = true;
-                    return false;
+                    let res = if self.describe
+                        && let Some(clean) = clean_desc
+                    {
+                        writeln!(self.out, "{candidate}\t{clean}")
+                    } else {
+                        writeln!(self.out, "{candidate}")
+                    };
+                    if res.is_err() {
+                        self.pipe_broken = true;
+                        return false;
+                    }
                 }
                 self.emitted += 1;
             }
             !self.cap.is_some_and(|limit| self.emitted >= limit)
+        }
+
+        fn finish(&mut self) {
+            if self.pipe_broken || self.buffered.is_empty() {
+                return;
+            }
+            let mut label_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::with_capacity(self.buffered.len());
+            for entry in &self.buffered {
+                *label_counts
+                    .entry(entry.label.to_ascii_lowercase())
+                    .or_insert(0) += 1;
+            }
+            let mut pub_counts: std::collections::HashMap<(String, String), usize> =
+                std::collections::HashMap::new();
+            for entry in &self.buffered {
+                let lower = entry.label.to_ascii_lowercase();
+                if label_counts.get(&lower).copied().unwrap_or(0) > 1 {
+                    let pub_tag = id_publisher(&entry.candidate).to_ascii_lowercase();
+                    *pub_counts.entry((lower, pub_tag)).or_insert(0) += 1;
+                }
+            }
+            let mut slug_counts: std::collections::HashMap<(String, String), usize> =
+                std::collections::HashMap::new();
+            for entry in &self.buffered {
+                let lower = entry.label.to_ascii_lowercase();
+                let pub_tag = id_publisher(&entry.candidate).to_ascii_lowercase();
+                if pub_counts
+                    .get(&(lower.clone(), pub_tag))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+                {
+                    let slug = id_slug(&entry.candidate).to_ascii_lowercase();
+                    *slug_counts.entry((lower, slug)).or_insert(0) += 1;
+                }
+            }
+            for entry in &self.buffered {
+                let lower = entry.label.to_ascii_lowercase();
+                let slug = id_slug(&entry.candidate);
+                let display = if label_counts.get(&lower).copied().unwrap_or(0) <= 1 {
+                    entry.label.clone()
+                } else {
+                    let pub_tag = id_publisher(&entry.candidate);
+                    if pub_counts
+                        .get(&(lower.clone(), pub_tag.to_ascii_lowercase()))
+                        .copied()
+                        .unwrap_or(0)
+                        <= 1
+                    {
+                        format!("{} ({pub_tag})", entry.label)
+                    } else if slug_counts
+                        .get(&(lower, slug.to_ascii_lowercase()))
+                        .copied()
+                        .unwrap_or(0)
+                        <= 1
+                    {
+                        format!("{} ({slug})", entry.label)
+                    } else {
+                        let full = entry
+                            .candidate
+                            .strip_prefix("flatpak/")
+                            .or_else(|| entry.candidate.strip_prefix("snap/"))
+                            .unwrap_or(&entry.candidate);
+                        format!("{} ({full})", entry.label)
+                    }
+                };
+                if writeln!(
+                    self.out,
+                    "{}\t{}\t{}\t{}",
+                    entry.candidate, display, entry.summary, slug
+                )
+                .is_err()
+                {
+                    self.pipe_broken = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -178,6 +307,8 @@ pub(super) fn write_cli_complete<W: Write>(
         emitted: 0,
         cap,
         describe,
+        with_summary,
+        buffered: Vec::new(),
         pipe_broken: false,
     };
 
@@ -202,6 +333,11 @@ pub(super) fn write_cli_complete<W: Write>(
         let head = desc.split(" - ").next().unwrap_or(desc).trim();
         (!head.is_empty()).then_some(head)
     }
+    fn flatpak_summary(desc: &str) -> Option<&str> {
+        desc.split_once(" - ")
+            .map(|(_, rest)| rest.trim())
+            .filter(|s| !s.is_empty())
+    }
     fn entry_display_desc<'a>(
         backend: &rig_core::identity::ArchivedBackendId,
         desc: &'a str,
@@ -212,6 +348,15 @@ pub(super) fn write_cli_complete<W: Write>(
                 let trimmed = desc.trim();
                 (!trimmed.is_empty()).then_some(trimmed)
             }
+            _ => None,
+        }
+    }
+    fn entry_summary<'a>(
+        backend: &rig_core::identity::ArchivedBackendId,
+        desc: &'a str,
+    ) -> Option<&'a str> {
+        match backend {
+            rig_core::identity::ArchivedBackendId::Flatpak => flatpak_summary(desc),
             _ => None,
         }
     }
@@ -237,6 +382,13 @@ pub(super) fn write_cli_complete<W: Write>(
                         {
                             return true;
                         }
+                    }
+                    if let Some(summary) = flatpak_summary(desc)
+                        && summary
+                            .split_whitespace()
+                            .any(|w| w.to_ascii_lowercase().starts_with(name_prefix))
+                    {
+                        return true;
                     }
                 }
                 rig_core::identity::ArchivedBackendId::Snap
@@ -297,6 +449,7 @@ pub(super) fn write_cli_complete<W: Write>(
                 }
             });
         }
+        emitter.finish();
         return;
     }
 
@@ -316,9 +469,11 @@ pub(super) fn write_cli_complete<W: Write>(
                     } else {
                         name.to_owned()
                     };
-                    if !emitter
-                        .emit_with_desc(candidate, entry_display_desc(&pkg.key.backend, desc))
-                    {
+                    if !emitter.emit_with_summary(
+                        candidate,
+                        entry_display_desc(&pkg.key.backend, desc),
+                        entry_summary(&pkg.key.backend, desc),
+                    ) {
                         break;
                     }
                 }
@@ -344,14 +499,17 @@ pub(super) fn write_cli_complete<W: Write>(
                     } else {
                         name.to_owned()
                     };
-                    if !emitter
-                        .emit_with_desc(candidate, entry_display_desc(&pkg.key.backend, desc))
-                    {
+                    if !emitter.emit_with_summary(
+                        candidate,
+                        entry_display_desc(&pkg.key.backend, desc),
+                        entry_summary(&pkg.key.backend, desc),
+                    ) {
                         break;
                     }
                 }
             });
         }
+        emitter.finish();
         return;
     }
 
@@ -404,7 +562,8 @@ pub(super) fn write_cli_complete<W: Write>(
                 name.to_owned()
             };
             let display_desc = entry_display_desc(&pkg.key.backend, desc);
-            if !emitter.emit_with_desc(candidate, display_desc) {
+            let summary = entry_summary(&pkg.key.backend, desc);
+            if !emitter.emit_with_summary(candidate, display_desc, summary) {
                 break;
             }
         }
@@ -445,7 +604,8 @@ pub(super) fn write_cli_complete<W: Write>(
                     name.to_owned()
                 };
                 let display_desc = entry_display_desc(&pkg.key.backend, desc);
-                if !emitter.emit_with_desc(candidate, display_desc) {
+                let summary = entry_summary(&pkg.key.backend, desc);
+                if !emitter.emit_with_summary(candidate, display_desc, summary) {
                     break;
                 }
             }
@@ -462,9 +622,10 @@ pub(super) fn write_cli_complete<W: Write>(
                     let name = pkg.key.name.as_str();
                     let desc = pkg.desc.as_str();
                     if entry_matches(&pkg.key.backend, name, desc)
-                        && !emitter.emit_with_desc(
+                        && !emitter.emit_with_summary(
                             name.to_owned(),
                             entry_display_desc(&pkg.key.backend, desc),
+                            entry_summary(&pkg.key.backend, desc),
                         )
                     {
                         break;
@@ -482,9 +643,10 @@ pub(super) fn write_cli_complete<W: Write>(
                     let name = pkg.key.name.as_str();
                     let desc = pkg.desc.as_str();
                     if entry_matches(&pkg.key.backend, name, desc)
-                        && !emitter.emit_with_desc(
+                        && !emitter.emit_with_summary(
                             name.to_owned(),
                             entry_display_desc(&pkg.key.backend, desc),
+                            entry_summary(&pkg.key.backend, desc),
                         )
                     {
                         break;
@@ -493,6 +655,7 @@ pub(super) fn write_cli_complete<W: Write>(
             });
         }
     }
+    emitter.finish();
 }
 
 pub(super) struct ParsedCompleteArgs<'a> {
@@ -500,6 +663,7 @@ pub(super) struct ParsedCompleteArgs<'a> {
     pub(super) flatpak_only: bool,
     pub(super) include_all: bool,
     pub(super) describe: bool,
+    pub(super) with_summary: bool,
     pub(super) positionals: Vec<&'a str>,
     pub(super) active_flag: Option<(&'a str, &'a str)>,
 }
@@ -513,6 +677,7 @@ pub(super) fn parse_complete_args<'a>(
     let mut flatpak_only = false;
     let mut include_all = false;
     let mut describe = false;
+    let mut with_summary = false;
     let mut positionals: Vec<&'a str> = Vec::new();
     let mut pending_backend_flag = false;
     let mut skip_value = false;
@@ -555,6 +720,9 @@ pub(super) fn parse_complete_args<'a>(
             "--describe" => {
                 describe = true;
             }
+            "--with-summary" => {
+                with_summary = true;
+            }
             "--aur" if is_arch => {
                 aur_only = true;
                 flatpak_only = false;
@@ -572,6 +740,7 @@ pub(super) fn parse_complete_args<'a>(
                         flatpak_only,
                         include_all,
                         describe,
+                        with_summary,
                         positionals,
                         active_flag: Some((scope, s)),
                     };
@@ -586,6 +755,7 @@ pub(super) fn parse_complete_args<'a>(
                         flatpak_only,
                         include_all,
                         describe,
+                        with_summary,
                         positionals,
                         active_flag: Some((scope, s)),
                     };
@@ -600,6 +770,7 @@ pub(super) fn parse_complete_args<'a>(
                         flatpak_only,
                         include_all,
                         describe,
+                        with_summary,
                         positionals,
                         active_flag: Some((scope, s)),
                     };
@@ -614,6 +785,7 @@ pub(super) fn parse_complete_args<'a>(
         flatpak_only,
         include_all,
         describe,
+        with_summary,
         positionals,
         active_flag: None,
     }

@@ -302,11 +302,18 @@ fn render_zsh_completion(is_arch: bool, has_flatpak: bool) -> String {
         }
         (false, false) => "        _rig_prev='rig info -- {1} 2>/dev/null || echo {1}'\n",
     };
+    let prefix_pat = match (is_arch, has_flatpak) {
+        (true, true) => "(flatpak|aur|snap)",
+        (true, false) => "(aur|snap)",
+        (false, true) => "(flatpak|snap)",
+        (false, false) => "snap",
+    };
     ZSH_COMPLETION
         .replace("__SEARCH_DESC__", search_desc)
         .replace("__CONFIG_DESC__", config_desc)
         .replace("__SCOPE_CASE__", scope_case)
         .replace("__PREVIEW_CASE__", preview_case)
+        .replace("__PREFIX_PAT__", prefix_pat)
 }
 
 const ZSH_COMPLETION: &str = r#"#compdef rig
@@ -369,12 +376,15 @@ __SCOPE_CASE__      -*) ;;
     install|remove|info|search|update)
       local -a raw described plain
       local line val desc
-      raw=(${(f)"$(command rig __complete --describe -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null)"})
+      raw=(${(f)"$(command rig __complete --describe --with-summary -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null)"})
       # Bypass compadd/fzf-tab's pure-zsh loop on large catalogs (>2000 entries:
       # >25s in fzf-tab vs ~0.1s piped straight to fzf).
       if (( ${#raw} > 2000 )) && (( $+commands[fzf] )) && [[ -r /dev/tty && -w /dev/tty ]]; then
-        local _rig_prev _rig_picked
-__PREVIEW_CASE__        _rig_picked="$(command rig __complete --describe -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null | command awk -F'\t' '{ if ($2 != "") print $1 "\t" $2 " — " $1; else print $1 "\t" $1 }' | command fzf --height=60% --layout=reverse --border=rounded --delimiter=$'\t' --with-nth=2 --nth=2 --query="$cur" --preview-window='right:45%:wrap,<100(down:40%:wrap)' --preview="$_rig_prev")"
+        local _rig_prev _rig_picked _rig_q="$cur"
+        if [[ "$_rig_q" == __PREFIX_PAT__/* ]]; then
+          _rig_q="${_rig_q#*/}"
+        fi
+__PREVIEW_CASE__        _rig_picked="$(command rig __complete --describe --with-summary -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null | command awk -F'\t' '{ if ($2 != "") { disp = $2; if ($3 != "") disp = disp " \033[2m· " $3 "\033[0m"; print $1 "\t" disp } else { print $1 "\t" $1 } }' | command fzf --ansi --exact --tiebreak=begin,length --height=60% --layout=reverse --border=rounded --delimiter=$'\t' --with-nth=2 --query="$_rig_q" --preview-window='right:45%:wrap,<100(down:40%:wrap)' --preview="$_rig_prev")"
         _ftb_finish=1
         if [[ -n "$_rig_picked" ]]; then
           builtin compadd -Q -U -- "${_rig_picked%%$'\t'*}"
@@ -385,13 +395,20 @@ __PREVIEW_CASE__        _rig_picked="$(command rig __complete --describe -- "$cm
       plain=(${raw:#*$'\t'*})
       if (( ${#described} )); then
         local -a _rig_vals=() _rig_disp=()
+        local rest _rig_strip=""
+        if [[ "$cur" == __PREFIX_PAT__/* ]]; then
+          _rig_strip="${cur%%/*}/"
+          compset -P "${_rig_strip}"
+        fi
         for line in "${described[@]}"; do
           val="${line%%$'\t'*}"
-          desc="${line#*$'\t'}"
+          [[ -n "$_rig_strip" ]] && val="${val#$_rig_strip}"
+          rest="${line#*$'\t'}"
+          desc="${rest%%$'\t'*}"
           _rig_vals+=("$val")
-          _rig_disp+=("${desc} — ${val}")
+          _rig_disp+=("$desc")
         done
-        compadd -Q -U -l -d _rig_disp -a _rig_vals
+        compadd -Q -U -l -P "$_rig_strip" -d _rig_disp -a _rig_vals
       fi
       if (( ${#plain} )); then
         compadd -Q -a plain

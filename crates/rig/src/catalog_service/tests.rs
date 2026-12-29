@@ -769,6 +769,26 @@ fn completion_matches_display_names_ambiguously_and_snap_summaries() {
         run(&["--describe", "remove", "vlc"]),
         vec!["snap/vlc\tMedia player and streamer"]
     );
+    // `--with-summary` hides reverse-DNS for unique names and disambiguates ONLY collisions.
+    assert_eq!(
+        run(&["--describe", "--with-summary", "install", "--flatpak", ""]),
+        vec![
+            "dev.edfloreshz.CosmicTweaks\tTweaks (edfloreshz)\tBeyond the limits of your desktop\tCosmicTweaks",
+            "org.gnome.tweaks\tTweaks (gnome)\tTweak advanced GNOME settings\ttweaks",
+            "com.github.wwmm.easyeffects\tEasy Effects\tSimple audio effects\teasyeffects",
+        ]
+    );
+    // Summary-word search works cleanly (`audio` -> Easy Effects).
+    assert_eq!(
+        run(&[
+            "--describe",
+            "--with-summary",
+            "install",
+            "--flatpak",
+            "audio"
+        ]),
+        vec!["com.github.wwmm.easyeffects\tEasy Effects\tSimple audio effects\teasyeffects"]
+    );
 }
 
 #[test]
