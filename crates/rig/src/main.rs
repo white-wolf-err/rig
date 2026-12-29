@@ -2,6 +2,7 @@
 
 mod catalog_service;
 mod cli;
+mod cli_style;
 mod config_io;
 mod multi_source;
 mod ops;
@@ -34,6 +35,10 @@ use crate::catalog_service::{
     run_cli_list, run_cli_non_arch_tx, run_cli_search, run_cli_tx,
 };
 use crate::cli::{Commands, HostCliProfile, parse_cli};
+use crate::cli_style::{
+    BOLD_CYAN, BOLD_GREEN, CYAN, DIM, Tone, clap_color_choice, eprintln_error, fmt_status,
+    init_cli_style, paint, pre_scan_cli_color, resolve_color_decision, stdout_styled,
+};
 use crate::config_io::{load_config, load_custom_themes};
 use crate::multi_source::{
     print_shell_completion, run_cli_all_list, run_cli_all_search, run_cli_aur_list,
@@ -162,7 +167,23 @@ fn main() -> color_eyre::Result<()> {
         is_fedora,
         has_flatpak,
     };
-    let cli = parse_cli(cli_profile);
+    let args_os: Vec<std::ffi::OsString> = env::args_os().collect();
+    let early_cli_color = pre_scan_cli_color(&args_os);
+    let early_decision = resolve_color_decision(
+        early_cli_color,
+        rig_core::ColorMode::Auto,
+        non_empty_env("CLICOLOR_FORCE").as_deref(),
+        non_empty_env("NO_COLOR").as_deref(),
+        non_empty_env("CLICOLOR").as_deref(),
+        non_empty_env("TERM").as_deref(),
+    );
+    init_cli_style(early_decision);
+    let help_styled = match early_decision {
+        cli_style::ColorDecision::Always => true,
+        cli_style::ColorDecision::Never => false,
+        cli_style::ColorDecision::Auto => std::io::IsTerminal::is_terminal(&std::io::stdout()),
+    };
+    let cli = parse_cli(cli_profile, clap_color_choice(early_decision), help_styled);
 
     // Synchronous fast paths: zero Tokio worker threads, zero backend probing for askpass (`P-03`).
     if let Some(sock_path) = cli.askpass_client {
@@ -227,18 +248,18 @@ async fn async_main(
 ) -> color_eyre::Result<()> {
     let mut cfg = cfg_outcome.config;
     if cli.official && !is_arch {
-        eprintln!("error: --official is only available on Arch-based Linux distributions.");
+        eprintln_error("--official is only available on Arch-based Linux distributions.");
         std::process::exit(1);
     }
     if let Some(ref helper_raw) = cli.aur_helper {
         if !is_arch {
-            eprintln!("error: AUR is only available on Arch-based Linux distributions.");
+            eprintln_error("AUR is only available on Arch-based Linux distributions.");
             std::process::exit(1);
         }
         let Some(mode) = AurHelperMode::parse(helper_raw) else {
-            eprintln!(
-                "error: invalid --aur-helper value '{helper_raw}' (expected auto, paru, yay, or none)"
-            );
+            eprintln_error(&format!(
+                "invalid --aur-helper value '{helper_raw}' (expected auto, paru, yay, or none)"
+            ));
             std::process::exit(2);
         };
         cfg.general.aur_helper = mode;
@@ -261,6 +282,7 @@ async fn async_main(
     if cli.backends {
         let cancel = CancellationToken::new();
         let list = registry.list();
+        let styled = !cli.json && stdout_styled();
         if list.is_empty() {
             println!("0 backends available for filter {:?}", cli.backend);
             std::process::exit(1);
@@ -274,14 +296,24 @@ async fn async_main(
                 "version": det.version,
             }));
             if !cli.json {
-                let status = if det.available {
-                    det.version
-                        .as_deref()
-                        .map_or_else(|| "available".to_owned(), |v| format!("available ({v})"))
+                let id_str = b.id().to_string();
+                let id_disp = paint(&id_str, BOLD_CYAN, styled);
+                let sep = paint(":", DIM, styled);
+                if det.available {
+                    let av = fmt_status("available", Tone::Ok, styled);
+                    match det.version.as_deref() {
+                        Some(v) => {
+                            let ver = paint(v, CYAN, styled);
+                            println!("{id_disp}{sep} {av} ({ver})");
+                        }
+                        None => println!("{id_disp}{sep} {av}"),
+                    }
                 } else {
-                    "unavailable".to_owned()
-                };
-                println!("{}: {}", b.id(), status);
+                    println!(
+                        "{id_disp}{sep} {}",
+                        fmt_status("unavailable", Tone::Err, styled)
+                    );
+                }
             }
         }
         if cli.json {
@@ -298,15 +330,31 @@ async fn async_main(
             return Ok(());
         }
         if cli.backend.is_none() {
+            let sep = paint(":", DIM, styled);
             if is_arch && host_backends.aur.is_none() {
+                let id_disp = paint("aur", BOLD_CYAN, styled);
                 if cfg.general.aur_helper == AurHelperMode::None {
-                    println!("aur: disabled (aur_helper = \"none\")");
+                    println!(
+                        "{id_disp}{sep} {} {}",
+                        fmt_status("disabled", Tone::Muted, styled),
+                        paint("(aur_helper = \"none\")", DIM, styled)
+                    );
                 } else {
-                    println!("aur: missing (install paru or yay to enable AUR)");
+                    println!(
+                        "{id_disp}{sep} {} (install {} or {} to enable AUR)",
+                        fmt_status("missing", Tone::Warn, styled),
+                        paint("paru", BOLD_GREEN, styled),
+                        paint("yay", BOLD_GREEN, styled)
+                    );
                 }
             }
             if host_backends.flatpak.is_none() {
-                println!("flatpak: missing (install flatpak to enable Flatpak)");
+                let id_disp = paint("flatpak", BOLD_CYAN, styled);
+                println!(
+                    "{id_disp}{sep} {} (install {} to enable Flatpak)",
+                    fmt_status("missing", Tone::Warn, styled),
+                    paint("flatpak", BOLD_GREEN, styled)
+                );
             }
         }
         return Ok(());
@@ -335,8 +383,8 @@ async fn async_main(
                 if packages.iter().any(|p| p.starts_with("aur/"))
         );
     if aur_requested && !is_arch {
-        eprintln!(
-            "error: AUR packages ('aur/...') and --aur are only available on Arch-based Linux distributions."
+        eprintln_error(
+            "AUR packages ('aur/...') and --aur are only available on Arch-based Linux distributions.",
         );
         std::process::exit(1);
     }
@@ -345,10 +393,10 @@ async fn async_main(
     let _log_guard = init_file_tracing(log_path.as_deref());
 
     if cli.backend.is_some() && registry.list().is_empty() {
-        eprintln!(
-            "error: backend {:?} is not available on this host",
+        eprintln_error(&format!(
+            "backend {:?} is not available on this host",
             cli.backend.as_deref().unwrap_or("")
-        );
+        ));
         std::process::exit(1);
     }
 
@@ -379,6 +427,19 @@ async fn async_main(
     }
     let (theme, theme_warning) =
         resolve_configured_theme(&cfg.general.theme, &custom_themes, color_depth);
+    let cli_color_decision = if theme.monochrome {
+        cli_style::ColorDecision::Never
+    } else {
+        resolve_color_decision(
+            color_env.cli_color,
+            color_env.config_color,
+            color_env.clicolor_force.as_deref(),
+            color_env.no_color.as_deref(),
+            color_env.clicolor.as_deref(),
+            color_env.term.as_deref(),
+        )
+    };
+    init_cli_style(cli_color_decision);
     if let Some(w) = theme_warning {
         startup_warnings.push(w);
     }
@@ -551,7 +612,7 @@ async fn async_main(
         }) => {
             let route = classify_target_route(&package, host_backends.flatpak.is_some());
             if let TargetRoute::EmptyPrefix(prefix) = route {
-                eprintln!("error: {}", empty_prefix_error(prefix, "info"));
+                eprintln_error(&empty_prefix_error(prefix, "info"));
                 std::process::exit(2);
             }
             let auto_multi_info = !all
@@ -607,7 +668,7 @@ async fn async_main(
                 }
             };
             if let Err(err) = info_result {
-                eprintln!("error: {err}");
+                eprintln_error(&err.to_string());
                 drop(_log_guard);
                 std::process::exit(1);
             }
@@ -623,7 +684,7 @@ async fn async_main(
         }) => {
             let packages = ops::expand_stdin_targets(&packages)?;
             if packages.is_empty() {
-                eprintln!("error: no packages provided");
+                eprintln_error("no packages provided");
                 std::process::exit(2);
             }
             let _lock = match (!dry_run)
@@ -790,7 +851,7 @@ async fn async_main(
                 if let TargetRoute::EmptyPrefix(prefix) =
                     classify_target_route(raw, host_backends.flatpak.is_some())
                 {
-                    eprintln!("error: {}", empty_prefix_error(prefix, "remove"));
+                    eprintln_error(&empty_prefix_error(prefix, "remove"));
                     std::process::exit(2);
                 }
             }
@@ -840,7 +901,7 @@ async fn async_main(
                 {
                     Ok(outcome) => outcome,
                     Err(err) => {
-                        eprintln!("error: {err}");
+                        eprintln_error(&err.to_string());
                         drop(_log_guard);
                         std::process::exit(1);
                     }

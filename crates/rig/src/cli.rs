@@ -1,7 +1,11 @@
 use std::path::PathBuf;
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rig_core::{ColorMode, IconMode};
+
+use crate::cli_style::{
+    clap_styles, fmt_brand_line, fmt_heading, fmt_help_example, style_help_prose,
+};
 
 /// Lightweight host capability summary used to tailor CLI `--help` text to the current distro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,12 +66,125 @@ impl HostCliProfile {
             (false, false) => "Package name or `repo/name`",
         }
     }
+
+    fn root_examples(self, styled: bool) -> String {
+        let mut lines = vec![fmt_heading("Examples:", styled)];
+        lines.push(fmt_help_example(
+            "rig",
+            "Open the interactive TUI",
+            28,
+            styled,
+        ));
+        lines.push(fmt_help_example(
+            "rig search ripgrep",
+            "Search official repositories",
+            28,
+            styled,
+        ));
+        if self.is_arch && self.has_flatpak {
+            lines.push(fmt_help_example(
+                "rig search --all browser",
+                "Search official repos, AUR, and Flatpak",
+                28,
+                styled,
+            ));
+        } else if self.is_arch {
+            lines.push(fmt_help_example(
+                "rig search --all browser",
+                "Search official repos and AUR",
+                28,
+                styled,
+            ));
+        } else if self.has_flatpak {
+            lines.push(fmt_help_example(
+                "rig search --all browser",
+                "Search official repos and Flatpak",
+                28,
+                styled,
+            ));
+        }
+        lines.push(fmt_help_example(
+            "rig install figlet",
+            "Preview plan and install a package",
+            28,
+            styled,
+        ));
+        lines.push(fmt_help_example(
+            "rig update --dry-run",
+            "Preview available upgrades",
+            28,
+            styled,
+        ));
+        lines.push(fmt_help_example(
+            "rig doctor",
+            "Diagnose backends, locks, caches, and terminal",
+            28,
+            styled,
+        ));
+        lines.join("\n")
+    }
+}
+
+fn restyle_command_tree(cmd: clap::Command, styled: bool, is_root: bool) -> clap::Command {
+    let about = cmd
+        .get_about()
+        .map(|s| style_help_prose(&s.to_string(), styled));
+    let long_about = cmd
+        .get_long_about()
+        .map(|s| style_help_prose(&s.to_string(), styled));
+    let mut out = cmd;
+    if let Some(a) = about {
+        out = out.about(a);
+    }
+    if let Some(la) = long_about {
+        out = out.long_about(la);
+    }
+    if !is_root {
+        out = out.disable_help_flag(true).arg(
+            clap::Arg::new("help")
+                .short('h')
+                .long("help")
+                .action(clap::ArgAction::Help)
+                .help("Print help"),
+        );
+    }
+    let arg_ids: Vec<clap::Id> = out.get_arguments().map(|a| a.get_id().clone()).collect();
+    for id in arg_ids {
+        out = out.mut_arg(id, |a| {
+            let h = a
+                .get_help()
+                .map(|s| style_help_prose(&s.to_string(), styled));
+            let lh = a
+                .get_long_help()
+                .map(|s| style_help_prose(&s.to_string(), styled));
+            let mut next = a;
+            if let Some(h) = h {
+                next = next.help(h);
+            }
+            if let Some(lh) = lh {
+                next = next.long_help(lh);
+            }
+            next
+        });
+    }
+    let sub_names: Vec<String> = out
+        .get_subcommands()
+        .map(|s| s.get_name().to_owned())
+        .collect();
+    for name in sub_names {
+        out = out.mut_subcommand(name, |sc| restyle_command_tree(sc, styled, false));
+    }
+    out
 }
 
 /// Builds the clap `Command` with help text tailored to the current distro (hiding AUR on
 /// non-Arch hosts, hiding Flatpak wording when absent, and hiding internal `exec`).
 #[must_use]
-pub fn build_cli_command(profile: HostCliProfile) -> clap::Command {
+pub fn build_cli_command(
+    profile: HostCliProfile,
+    color_choice: ColorChoice,
+    styled_help: bool,
+) -> clap::Command {
     let sources = profile.all_sources_phrase();
     let backend_help = format!(
         "Limit execution to one backend ({})",
@@ -87,9 +204,9 @@ pub fn build_cli_command(profile: HostCliProfile) -> clap::Command {
     let all_update_help = format!("Upgrade {sources}");
     let search_about = if profile.show_all_flag() {
         if profile.is_arch {
-            format!("Search packages (add --aur for AUR, or --all for {sources})")
+            format!("Search packages (add `--aur` for AUR, or `--all` for {sources})")
         } else {
-            format!("Search packages (add --all for {sources})")
+            format!("Search packages (add `--all` for {sources})")
         }
     } else {
         "Search packages".to_owned()
@@ -102,11 +219,51 @@ pub fn build_cli_command(profile: HostCliProfile) -> clap::Command {
     let hide_all = !profile.show_all_flag();
 
     let mut cmd = Cli::command()
-        .mut_arg("aur", |a| a.hide(hide_aur))
-        .mut_arg("official", |a| a.hide(hide_aur))
-        .mut_arg("aur_helper", |a| a.hide(hide_aur))
-        .mut_arg("all", |a| a.hide(hide_all).help(all_root_help))
-        .mut_arg("backend", |a| a.help(backend_help));
+        .color(color_choice)
+        .styles(clap_styles())
+        .disable_help_flag(true)
+        .disable_version_flag(true)
+        .help_template("{before-help}{usage-heading} {usage}\n\n{all-args}{after-help}")
+        .before_help(fmt_brand_line(styled_help))
+        .after_help(profile.root_examples(styled_help))
+        .mut_arg("aur", |a| a.hide(hide_aur).help_heading("Source Scope"))
+        .mut_arg("official", |a| {
+            a.hide(hide_aur).help_heading("Source Scope")
+        })
+        .mut_arg("aur_helper", |a| {
+            a.hide(hide_aur).help_heading("Source Scope")
+        })
+        .mut_arg("all", |a| {
+            a.hide(hide_all)
+                .help(all_root_help)
+                .help_heading("Source Scope")
+        })
+        .mut_arg("backend", |a| {
+            a.help(backend_help).help_heading("Source Scope")
+        })
+        .mut_arg("color", |a| a.help_heading("Display"))
+        .mut_arg("icons", |a| a.help_heading("Display"))
+        .mut_arg("theme", |a| a.help_heading("Display"))
+        .mut_arg("reduced_motion", |a| a.help_heading("Display"))
+        .mut_arg("config", |a| a.help_heading("Config & Info"))
+        .mut_arg("backends", |a| a.help_heading("Config & Info"))
+        .mut_arg("json", |a| a.help_heading("Config & Info"))
+        .arg(
+            clap::Arg::new("help")
+                .short('h')
+                .long("help")
+                .action(clap::ArgAction::Help)
+                .help("Print help")
+                .help_heading("Config & Info"),
+        )
+        .arg(
+            clap::Arg::new("version")
+                .short('V')
+                .long("version")
+                .action(clap::ArgAction::Version)
+                .help("Print version")
+                .help_heading("Config & Info"),
+        );
 
     cmd = cmd.mut_subcommand("search", |sc| {
         sc.about(search_about)
@@ -143,20 +300,20 @@ pub fn build_cli_command(profile: HostCliProfile) -> clap::Command {
             .mut_arg("all", |a| a.hide(hide_all).help(all_update_help))
     });
     let config_about = if profile.is_arch {
-        "Inspect, initialize, check, or edit config.toml (and choose AUR helper)"
+        "Inspect, initialize, check, or edit `config.toml` (and choose AUR helper)"
     } else {
-        "Inspect, initialize, check, or edit config.toml"
+        "Inspect, initialize, check, or edit `config.toml`"
     };
     cmd = cmd.mut_subcommand("config", |sc| {
         sc.about(config_about)
             .mut_subcommand("aur-helper", |sub| sub.hide(hide_aur))
     });
-    cmd
+    restyle_command_tree(cmd, styled_help, true)
 }
 
-/// Parses CLI arguments using distro-aware help text.
-pub fn parse_cli(profile: HostCliProfile) -> Cli {
-    let cmd = build_cli_command(profile);
+/// Parses CLI arguments using distro-aware, color-styled help text.
+pub fn parse_cli(profile: HostCliProfile, color_choice: ColorChoice, styled_help: bool) -> Cli {
+    let cmd = build_cli_command(profile, color_choice, styled_help);
     let matches = cmd.get_matches();
     Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
 }
@@ -457,7 +614,7 @@ pub struct Cli {
     #[arg(long, value_enum)]
     pub icons: Option<CliIcons>,
 
-    /// Override configured theme (tokyo-night, catppuccin-mocha, gruvbox-dark, nord, rose-pine, kanagawa-wave, terminal)
+    /// Override configured theme (`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `rose-pine`, `kanagawa-wave`, `terminal`)
     #[arg(long)]
     pub theme: Option<String>,
 
@@ -481,7 +638,7 @@ pub struct Cli {
     #[arg(long)]
     pub backends: bool,
 
-    /// Emit structured JSON output where supported (e.g. with --backends)
+    /// Print structured JSON output where supported (e.g. with `--backends`)
     #[arg(long)]
     pub json: bool,
 
@@ -497,13 +654,23 @@ pub struct Cli {
 mod tests {
     use super::*;
 
-    fn render_help(profile: HostCliProfile, sub: Option<&str>) -> String {
-        let mut cmd = build_cli_command(profile);
-        if let Some(name) = sub {
+    fn render_help(
+        profile: HostCliProfile,
+        sub: Option<&str>,
+        color: ColorChoice,
+        styled: bool,
+    ) -> String {
+        let mut cmd = build_cli_command(profile, color, styled);
+        let rendered = if let Some(name) = sub {
             let sc = cmd.find_subcommand_mut(name).expect("subcommand");
-            sc.render_help().to_string()
+            sc.render_help()
         } else {
-            cmd.render_help().to_string()
+            cmd.render_help()
+        };
+        if styled {
+            rendered.ansi().to_string()
+        } else {
+            rendered.to_string()
         }
     }
 
@@ -524,7 +691,7 @@ mod tests {
             Some("remove"),
             Some("update"),
         ] {
-            let h = render_help(debian, sub);
+            let h = render_help(debian, sub, ColorChoice::Never, false);
             assert!(
                 !h.to_ascii_lowercase().contains("aur"),
                 "Debian help for {sub:?} leaked AUR:\n{h}"
@@ -538,6 +705,14 @@ mod tests {
                 "Debian help without flatpak leaked Flatpak:\n{h}"
             );
             assert!(!h.contains("  exec "), "Root help leaked exec:\n{h}");
+            assert!(
+                !h.contains('`'),
+                "Raw backtick leaked in help for {sub:?}:\n{h}"
+            );
+            assert!(
+                !h.contains('\x1b'),
+                "ANSI escape leaked in plain help for {sub:?}:\n{h}"
+            );
         }
 
         let fedora_fp = HostCliProfile {
@@ -546,7 +721,7 @@ mod tests {
             is_fedora: true,
             has_flatpak: true,
         };
-        let fed_install = render_help(fedora_fp, Some("install"));
+        let fed_install = render_help(fedora_fp, Some("install"), ColorChoice::Never, false);
         assert!(!fed_install.to_ascii_lowercase().contains("aur"));
         assert!(fed_install.contains("Flatpak"));
         assert!(fed_install.contains("--all"));
@@ -557,13 +732,55 @@ mod tests {
             is_fedora: false,
             has_flatpak: true,
         };
-        let arch_root = render_help(arch_fp, None);
+        let arch_root = render_help(arch_fp, None, ColorChoice::Never, false);
         assert!(arch_root.contains("--aur"));
         assert!(arch_root.contains("--official"));
         assert!(arch_root.contains("--all"));
+        assert!(arch_root.contains("Source Scope:"));
+        assert!(arch_root.contains("Display:"));
+        assert!(arch_root.contains("Config & Info:"));
+        assert!(arch_root.contains("Examples:"));
         assert!(!arch_root.contains("  exec "));
-        let arch_install = render_help(arch_fp, Some("install"));
+        let arch_install = render_help(arch_fp, Some("install"), ColorChoice::Never, false);
         assert!(arch_install.contains("--aur"));
+        assert!(arch_install.contains("--help"));
         assert!(arch_install.contains("Flatpak"));
+        assert!(!arch_install.contains("Config & Info:"));
+        assert_eq!(
+            arch_install.matches("Options:").count(),
+            1,
+            "duplicate Options heading:\n{arch_install}"
+        );
+
+        let arch_styled = render_help(arch_fp, None, ColorChoice::Always, true);
+        assert!(
+            arch_styled.contains('\x1b'),
+            "Styled help missing ANSI escapes"
+        );
+        assert!(
+            !arch_styled.contains('`'),
+            "Raw backtick leaked in styled help:\n{arch_styled}"
+        );
+
+        // Ensure `--help` actually triggers DisplayHelp on root and nested subcommands.
+        for argv in [
+            vec!["rig", "--help"],
+            vec!["rig", "-h"],
+            vec!["rig", "install", "--help"],
+            vec!["rig", "install", "-h"],
+            vec!["rig", "config", "--help"],
+            vec!["rig", "config", "aur-helper", "--help"],
+            vec!["rig", "--version"],
+        ] {
+            let err = build_cli_command(arch_fp, ColorChoice::Never, false)
+                .try_get_matches_from(argv.clone())
+                .expect_err("help/version should short-circuit");
+            let expected = if argv.contains(&"--version") {
+                clap::error::ErrorKind::DisplayVersion
+            } else {
+                clap::error::ErrorKind::DisplayHelp
+            };
+            assert_eq!(err.kind(), expected, "unexpected error for {argv:?}: {err}");
+        }
     }
 }

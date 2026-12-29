@@ -23,6 +23,12 @@ use crate::catalog_service::{
     validate_remove_all_targets, wrap_command_with_privilege,
 };
 use crate::cli::CompletionShell;
+use crate::cli_style::{
+    BOLD_GREEN, CYAN, DIM, Tone, eprintln_conflict, eprintln_error, eprintln_note,
+    eprintln_warning, fmt_cancelled, fmt_count, fmt_heading, fmt_kv, fmt_list_row, fmt_note_line,
+    fmt_pkg_id, fmt_prompt, fmt_search_row, fmt_section, fmt_status, fmt_try_line,
+    fmt_warning_line, paint, stderr_styled, stdout_styled,
+};
 
 /// Returns `true` if `pkg` exists in an enabled Arch sync repository (`pacman -Si`).
 #[must_use]
@@ -76,12 +82,25 @@ pub async fn prompt_missing_source_cli(
     };
     let name = kind.display_name();
     if already_ignored || !io::stdin().is_terminal() || !io::stdout().is_terminal() || opts.yes {
-        eprintln!("{name} is not installed.");
+        eprintln_note(&format!("{name} is not installed."));
         return Ok(false);
     }
 
-    eprintln!("{name} is not installed on this system.");
-    eprint!("Install it now? [y] Yes / [n] No / [i] Ignore (don't ask again): ");
+    eprintln!(
+        "{}",
+        fmt_note_line(
+            &format!("{name} is not installed on this system."),
+            stderr_styled()
+        )
+    );
+    eprint!(
+        "{}",
+        fmt_prompt(
+            "Install it now?",
+            "[y] Yes / [n] No / [i] Ignore (don't ask again):",
+            stderr_styled()
+        )
+    );
     let _ = io::stderr().flush();
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
@@ -94,9 +113,15 @@ pub async fn prompt_missing_source_cli(
             if let Some(p) = config_file
                 && let Err(err) = crate::config_io::save_ignore_missing_source(p, kind, true)
             {
-                eprintln!("warning: could not save ignore preference: {err}");
+                eprintln_warning(&format!("could not save ignore preference: {err}"));
             }
-            eprintln!("Okay, rig won't prompt again about {name}.");
+            eprintln!(
+                "{}",
+                fmt_note_line(
+                    &format!("Okay, rig won't prompt again about {name}."),
+                    stderr_styled()
+                )
+            );
             Ok(false)
         }
         "y" | "yes" => match kind {
@@ -173,17 +198,24 @@ pub async fn prompt_missing_source_cli(
                     )
                     .await?
                 } else {
-                    eprintln!("error: no supported native package manager to install Flatpak.");
+                    eprintln_error("no supported native package manager to install Flatpak.");
                     return Ok(false);
                 };
                 Ok(outcome.exit_code == 0)
             }
             MissingSourceKind::AurHelper => {
                 let Some(arch) = &backends.arch else {
-                    eprintln!("error: AUR is only available on Arch-based Linux distributions.");
+                    eprintln_error("AUR is only available on Arch-based Linux distributions.");
                     return Ok(false);
                 };
-                eprint!("Which AUR helper do you want? [1] paru (default) / [2] yay: ");
+                eprint!(
+                    "{}",
+                    fmt_prompt(
+                        "Which AUR helper do you want?",
+                        "[1] paru (default) / [2] yay:",
+                        stderr_styled()
+                    )
+                );
                 let _ = io::stderr().flush();
                 let mut choice = String::new();
                 io::stdin().lock().read_line(&mut choice)?;
@@ -219,7 +251,7 @@ pub async fn prompt_missing_source_cli(
                     .exit_code
                 } else {
                     if let Err(msg) = validate_aur_helper_git_prereqs() {
-                        eprintln!("error: {msg}");
+                        eprintln_error(&msg);
                         return Ok(false);
                     }
                     let script = format!(
@@ -245,7 +277,13 @@ pub async fn prompt_missing_source_cli(
             }
         },
         _ => {
-            eprintln!("Skipping installation ({name} remains unavailable).");
+            eprintln!(
+                "{}",
+                fmt_note_line(
+                    &format!("Skipping installation ({name} remains unavailable)."),
+                    stderr_styled()
+                )
+            );
             Ok(false)
         }
     }
@@ -558,108 +596,157 @@ pub async fn run_cli_all_search(
     let (native_res, aur_res, flatpak_res, snap_res) =
         tokio::join!(native_fut, aur_fut, flatpak_fut, snap_fut);
 
+    let styled = stdout_styled();
+    let styled_err = stderr_styled();
     let mut total = 0usize;
     let mut out = io::stdout().lock();
 
     match native_res {
         Ok(pkgs) if !pkgs.is_empty() => {
-            let _ = writeln!(out, "=== Official ===");
+            let _ = writeln!(out, "{}", fmt_section("Official", styled));
             for pkg in &pkgs {
-                let tag = if pkg.installed { " [installed]" } else { "" };
+                let tags: &[&str] = if pkg.installed { &["installed"] } else { &[] };
                 let _ = writeln!(
                     out,
-                    "  {} {}{} — {}",
-                    format_source_tag(&pkg.key),
-                    pkg.version,
-                    tag,
-                    pkg.desc
+                    "{}",
+                    fmt_search_row(
+                        "  ",
+                        &format_source_tag(&pkg.key),
+                        &pkg.version,
+                        tags,
+                        &pkg.desc,
+                        styled
+                    )
                 );
                 total += 1;
             }
         }
         Err(err) => {
-            let _ = writeln!(io::stderr(), "warning: official search failed: {err}");
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                fmt_warning_line(&format!("official search failed: {err}"), styled_err)
+            );
         }
         _ => {}
     }
 
     match aur_res {
         Ok(pkgs) if !pkgs.is_empty() => {
-            let _ = writeln!(out, "=== AUR ===");
+            let _ = writeln!(out, "{}", fmt_section("AUR", styled));
             for pkg in pkgs.iter().take(40) {
-                let tag = if pkg.installed { " [installed]" } else { "" };
+                let tags: &[&str] = if pkg.installed { &["installed"] } else { &[] };
                 let _ = writeln!(
                     out,
-                    "  {} {}{} — {}",
-                    format_source_tag(&pkg.key),
-                    pkg.version,
-                    tag,
-                    pkg.desc
+                    "{}",
+                    fmt_search_row(
+                        "  ",
+                        &format_source_tag(&pkg.key),
+                        &pkg.version,
+                        tags,
+                        &pkg.desc,
+                        styled
+                    )
                 );
                 total += 1;
             }
         }
         Err(err) => {
-            let _ = writeln!(io::stderr(), "warning: AUR search failed: {err}");
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                fmt_warning_line(&format!("AUR search failed: {err}"), styled_err)
+            );
         }
         _ => {}
     }
 
     match flatpak_res {
         Ok(pkgs) if !pkgs.is_empty() => {
-            let _ = writeln!(out, "=== Flatpak ===");
+            let _ = writeln!(out, "{}", fmt_section("Flatpak", styled));
             for pkg in pkgs.iter().take(40) {
                 let _ = writeln!(
                     out,
-                    "  {} {} — {}",
-                    format_source_tag(&pkg.key),
-                    pkg.version,
-                    pkg.desc
+                    "{}",
+                    fmt_search_row(
+                        "  ",
+                        &format_source_tag(&pkg.key),
+                        &pkg.version,
+                        &[],
+                        &pkg.desc,
+                        styled
+                    )
                 );
                 total += 1;
             }
         }
         Err(err) => {
-            let _ = writeln!(io::stderr(), "warning: Flatpak search failed: {err}");
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                fmt_warning_line(&format!("Flatpak search failed: {err}"), styled_err)
+            );
         }
         _ => {}
     }
 
     match snap_res {
         Ok(pkgs) if !pkgs.is_empty() => {
-            let _ = writeln!(out, "=== Snap ===");
+            let _ = writeln!(out, "{}", fmt_section("Snap", styled));
             for pkg in pkgs.iter().take(40) {
                 let _ = writeln!(
                     out,
-                    "  {} {} — {}",
-                    format_source_tag(&pkg.key),
-                    pkg.version,
-                    pkg.desc
+                    "{}",
+                    fmt_search_row(
+                        "  ",
+                        &format_source_tag(&pkg.key),
+                        &pkg.version,
+                        &[],
+                        &pkg.desc,
+                        styled
+                    )
                 );
                 total += 1;
             }
         }
         Err(err) => {
-            let _ = writeln!(io::stderr(), "warning: Snap search failed: {err}");
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                fmt_warning_line(&format!("Snap search failed: {err}"), styled_err)
+            );
         }
         _ => {}
     }
 
-    let _ = writeln!(out, "({total} matches across enabled sources)");
+    let _ = writeln!(
+        out,
+        "{}",
+        fmt_count(total, "matches across enabled sources", styled)
+    );
     Ok(())
 }
 
 pub async fn run_cli_aur_list(aur: &AurBackend) -> color_eyre::Result<()> {
     let cancel = CancellationToken::new();
     let snap = aur.sync_snapshot(&QueryContext::new(), &cancel).await?;
+    let styled = stdout_styled();
     let mut out = io::stdout().lock();
     for pkg in &snap.packages {
-        let _ = writeln!(out, "aur/{} {}", pkg.key.name, pkg.version);
+        let _ = writeln!(
+            out,
+            "{}",
+            fmt_list_row(&format!("aur/{}", pkg.key.name), &pkg.version, None, styled)
+        );
     }
     let _ = writeln!(
         out,
-        "({} installed AUR/foreign packages)",
-        snap.packages.len()
+        "{}",
+        fmt_count(
+            snap.packages.len(),
+            "installed AUR/foreign packages",
+            styled
+        )
     );
     Ok(())
 }
@@ -677,6 +764,7 @@ pub async fn run_cli_all_list(
 ) -> color_eyre::Result<()> {
     let cancel = CancellationToken::new();
     let ctx = QueryContext::new();
+    let styled = stdout_styled();
     let mut out = io::stdout().lock();
     let mut count = 0usize;
 
@@ -698,7 +786,8 @@ pub async fn run_cli_all_list(
             if opts.foreign && !pkg.foreign {
                 continue;
             }
-            if writeln!(out, "{}/{} {}", pkg.key.repo, pkg.key.name, pkg.version).is_err() {
+            let id = format!("{}/{}", pkg.key.repo, pkg.key.name);
+            if writeln!(out, "{}", fmt_list_row(&id, &pkg.version, None, styled)).is_err() {
                 return Ok(());
             }
             count += 1;
@@ -714,7 +803,8 @@ pub async fn run_cli_all_list(
             if opts.explicit && !pkg.explicit {
                 continue;
             }
-            if writeln!(out, "aur/{} {}", pkg.key.name, pkg.version).is_err() {
+            let id = format!("aur/{}", pkg.key.name);
+            if writeln!(out, "{}", fmt_list_row(&id, &pkg.version, None, styled)).is_err() {
                 return Ok(());
             }
             count += 1;
@@ -728,18 +818,9 @@ pub async fn run_cli_all_list(
         && let Ok(snap) = f.sync_snapshot(&ctx, &cancel).await
     {
         for pkg in &snap.packages {
-            let scope = if pkg.key.scope == PkgScope::User {
-                " [user]"
-            } else {
-                ""
-            };
-            if writeln!(
-                out,
-                "flatpak:{}/{} {}{scope}",
-                pkg.key.repo, pkg.key.name, pkg.version
-            )
-            .is_err()
-            {
+            let scope = (pkg.key.scope == PkgScope::User).then_some("user");
+            let id = format!("flatpak:{}/{}", pkg.key.repo, pkg.key.name);
+            if writeln!(out, "{}", fmt_list_row(&id, &pkg.version, scope, styled)).is_err() {
                 return Ok(());
             }
             count += 1;
@@ -755,27 +836,65 @@ pub async fn run_cli_all_list(
             if opts.updates && !pkg.has_update {
                 continue;
             }
-            if writeln!(out, "snap/{} {}", pkg.key.name, pkg.version).is_err() {
+            let id = format!("snap/{}", pkg.key.name);
+            if writeln!(out, "{}", fmt_list_row(&id, &pkg.version, None, styled)).is_err() {
                 return Ok(());
             }
             count += 1;
         }
     }
 
-    let _ = writeln!(out, "({count} packages)");
+    let _ = writeln!(out, "{}", fmt_count(count, "packages", styled));
     Ok(())
 }
 
 fn print_cached_aur_hit(hit: &CachedAurHit) {
-    println!("Package     : aur/{}", hit.name);
+    let styled = stdout_styled();
+    println!(
+        "{}",
+        fmt_kv(
+            "",
+            "Package",
+            12,
+            &fmt_pkg_id(&format!("aur/{}", hit.name), styled),
+            styled
+        )
+    );
     if !hit.version.is_empty() {
-        println!("Version     : {}", hit.version);
+        println!(
+            "{}",
+            fmt_kv(
+                "",
+                "Version",
+                12,
+                &paint(&hit.version, CYAN, styled),
+                styled
+            )
+        );
     }
     if !hit.desc.is_empty() {
-        println!("Description : {}", hit.desc);
+        println!("{}", fmt_kv("", "Description", 12, &hit.desc, styled));
     }
-    println!("Installed   : {}", if hit.installed { "yes" } else { "no" });
-    println!("Metadata    : cached AUR catalog (24h TTL; full deps/URL on install or TUI inspect)");
+    let inst = if hit.installed {
+        fmt_status("yes", Tone::Ok, styled)
+    } else {
+        fmt_status("no", Tone::Muted, styled)
+    };
+    println!("{}", fmt_kv("", "Installed", 12, &inst, styled));
+    println!(
+        "{}",
+        fmt_kv(
+            "",
+            "Metadata",
+            12,
+            &paint(
+                "cached AUR catalog (24h TTL; full deps/URL on install or TUI inspect)",
+                DIM,
+                styled
+            ),
+            styled
+        )
+    );
 }
 
 pub async fn run_cli_info_aur(
@@ -881,6 +1000,7 @@ pub async fn run_cli_info_all(
         TargetRoute::ReverseDnsFlatpak(_) | TargetRoute::Default(_) => {}
     }
 
+    let styled = stdout_styled();
     let mut found_any = false;
     let mut searched = Vec::new();
     if let Some(b) = primary {
@@ -892,7 +1012,7 @@ pub async fn run_cli_info_all(
             .find(|p| p.key.name == package || format!("{}/{}", p.key.repo, p.key.name) == package)
             && let Ok(detail) = b.inspect(&pkg.key, &cancel).await
         {
-            println!("=== Official ===");
+            println!("{}", fmt_section("Official", styled));
             print_pkg_detail(&pkg.key, detail);
             found_any = true;
         }
@@ -903,7 +1023,7 @@ pub async fn run_cli_info_all(
             if found_any {
                 println!();
             }
-            println!("=== AUR ===");
+            println!("{}", fmt_section("AUR", styled));
             print_cached_aur_hit(&hit);
             found_any = true;
         }
@@ -915,7 +1035,7 @@ pub async fn run_cli_info_all(
             if found_any {
                 println!();
             }
-            println!("=== Flatpak ===");
+            println!("{}", fmt_section("Flatpak", styled));
             print_pkg_detail(&key, detail);
             found_any = true;
         }
@@ -927,7 +1047,7 @@ pub async fn run_cli_info_all(
             if found_any {
                 println!();
             }
-            println!("=== Snap ===");
+            println!("{}", fmt_section("Snap", styled));
             print_pkg_detail(&key, detail);
             found_any = true;
         }
@@ -935,7 +1055,7 @@ pub async fn run_cli_info_all(
     if !found_any && let Some(a) = aur {
         let key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, package);
         if let Ok(detail) = a.inspect(&key, &cancel).await {
-            println!("=== AUR ===");
+            println!("{}", fmt_section("AUR", styled));
             print_pkg_detail(&key, detail);
             found_any = true;
         }
@@ -965,9 +1085,9 @@ pub async fn run_cli_install_aur(
     let cancel = CancellationToken::new();
     match evaluate_lock(&aur.check_locks()) {
         LockDecision::Clear => {}
-        LockDecision::Warn(msg) => eprintln!("warning: {msg}"),
+        LockDecision::Warn(msg) => eprintln_warning(&msg),
         LockDecision::Block(lock_err) if !opts.dry_run => {
-            eprintln!("error: {lock_err}");
+            eprintln_error(&lock_err.to_string());
             return Ok(CliTxOutcome::skipped(1));
         }
         LockDecision::Block(_) => {}
@@ -1004,25 +1124,39 @@ pub async fn run_cli_install_aur(
                         .iter()
                         .find(|p| p.key.backend != BackendId::Aur && p.key.name == name)
                 {
-                    eprintln!(
-                        "error: '{name}' is not in the AUR — it is in the official repo ({}/{}).",
+                    eprintln_error(&format!(
+                        "'{name}' is not in the AUR — it is in the official repo ({}/{}).",
                         official.key.repo, official.key.name
+                    ));
+                    eprintln!(
+                        "{}",
+                        fmt_try_line(&format!("rig install {name}"), stderr_styled())
                     );
-                    eprintln!("Try: rig install {name}");
                     return Ok(CliTxOutcome::skipped(1));
                 }
                 let msg = err.to_string();
                 if msg.to_ascii_lowercase().contains("not found") {
-                    eprintln!("error: '{name}' was not found in the AUR.");
+                    eprintln_error(&format!("'{name}' was not found in the AUR."));
                 } else {
-                    eprintln!("error: could not find '{name}' in the AUR: {msg}");
+                    eprintln_error(&format!("could not find '{name}' in the AUR: {msg}"));
                 }
                 if let Ok(hits) = aur.search_aur(name, &cancel).await
                     && !hits.is_empty()
                 {
-                    eprintln!("Did you mean:");
+                    let err_styled = stderr_styled();
+                    eprintln!("{}", fmt_heading("Did you mean:", err_styled));
                     for h in hits.iter().take(6) {
-                        eprintln!("  aur/{} {} — {}", h.key.name, h.version, h.desc);
+                        eprintln!(
+                            "{}",
+                            fmt_search_row(
+                                "  ",
+                                &format!("aur/{}", h.key.name),
+                                &h.version,
+                                &[],
+                                &h.desc,
+                                err_styled
+                            )
+                        );
                     }
                 }
                 return Ok(CliTxOutcome::skipped(1));
@@ -1039,7 +1173,7 @@ pub async fn run_cli_install_aur(
     print_plan_summary(&plan, opts.dry_run, opts.no_color);
     if !plan.conflicts.is_empty() {
         for c in &plan.conflicts {
-            eprintln!("conflict: {c}");
+            eprintln_conflict(c);
         }
         print_recovery_hint(BackendId::Aur, &plan.conflicts, opts.no_color);
         return Ok(CliTxOutcome::skipped(1));
@@ -1193,9 +1327,9 @@ pub async fn run_cli_install_all(
         }
 
         if candidates.is_empty() {
-            eprintln!(
-                "error: no package matching '{raw}' found in official repos, AUR, or Flatpak."
-            );
+            eprintln_error(&format!(
+                "no package matching '{raw}' found in official repos, AUR, or Flatpak."
+            ));
             return Ok(CliTxOutcome::skipped(1));
         }
 
@@ -1205,7 +1339,7 @@ pub async fn run_cli_install_all(
             prompt_pick_candidates(raw, &candidates)?
         };
         if picked.is_empty() {
-            println!("Cancelled.");
+            println!("{}", fmt_cancelled(stdout_styled()));
             return Ok(CliTxOutcome::skipped(1));
         }
         for key in picked {
@@ -1319,25 +1453,38 @@ pub async fn run_cli_install_all(
 }
 
 fn prompt_pick_candidates(query: &str, candidates: &[Package]) -> color_eyre::Result<Vec<PkgKey>> {
-    println!("Multiple matches for '{query}':");
+    let styled = stdout_styled();
+    println!(
+        "{}",
+        fmt_heading(&format!("Multiple matches for '{query}':"), styled)
+    );
     for (idx, pkg) in candidates.iter().enumerate() {
-        let tag = if pkg.installed { " [installed]" } else { "" };
-        println!(
-            "  [{}] {} {}{} — {}",
-            idx + 1,
-            format_source_tag(&pkg.key),
-            pkg.version,
-            tag,
-            pkg.desc
+        let tags: &[&str] = if pkg.installed { &["installed"] } else { &[] };
+        let num = paint(&format!("[{}]", idx + 1), BOLD_GREEN, styled);
+        let row = fmt_search_row(
+            "",
+            &format_source_tag(&pkg.key),
+            &pkg.version,
+            tags,
+            &pkg.desc,
+            styled,
         );
+        println!("  {num} {row}");
     }
     if !io::stdin().is_terminal() {
-        eprintln!(
-            "error: '{query}' is ambiguous in non-interactive mode; specify an explicit target (e.g. repo/name, aur/name, or flatpak/app-id)."
-        );
+        eprintln_error(&format!(
+            "'{query}' is ambiguous in non-interactive mode; specify an explicit target (e.g. repo/name, aur/name, or flatpak/app-id)."
+        ));
         return Ok(Vec::new());
     }
-    eprint!("Select package number(s) (e.g. 1 or 1 3, Enter to cancel): ");
+    eprint!(
+        "{}",
+        fmt_prompt(
+            "Select package number(s)",
+            "(e.g. 1 or 1 3, Enter to cancel):",
+            stderr_styled()
+        )
+    );
     io::stderr().flush()?;
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
@@ -1434,13 +1581,13 @@ pub async fn run_cli_flatpak_tx(
         && plan.conflicts.is_empty()
         && !req.upgrade
     {
-        println!("Nothing to apply.");
+        println!("{}", paint("Nothing to apply.", DIM, stdout_styled()));
         return Ok(CliTxOutcome::skipped(0));
     }
     print_plan_summary(&plan, opts.dry_run, opts.no_color);
     if !plan.conflicts.is_empty() {
         for c in &plan.conflicts {
-            eprintln!("conflict: {c}");
+            eprintln_conflict(c);
         }
         print_recovery_hint(BackendId::Flatpak, &plan.conflicts, opts.no_color);
         return Ok(CliTxOutcome::skipped(1));

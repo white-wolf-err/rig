@@ -1,4 +1,9 @@
 use super::*;
+use crate::cli_style::{
+    BOLD_YELLOW, CYAN, DIM, RESET, Tone, eprintln_conflict, eprintln_error, eprintln_hint_with,
+    eprintln_warning, fmt_cancelled, fmt_ok_line, fmt_prompt, fmt_status, fmt_warning_line, paint,
+    stderr_styled_with_no_color, stdout_styled_with_no_color,
+};
 
 /// Options for headless CLI transaction execution.
 #[derive(Debug, Clone, Copy)]
@@ -90,9 +95,9 @@ pub async fn run_cli_tx(
     if !opts.dry_run {
         match evaluate_lock(&arch.check_locks()) {
             LockDecision::Clear => {}
-            LockDecision::Warn(msg) => eprintln!("warning: {msg}"),
+            LockDecision::Warn(msg) => eprintln_warning(&msg),
             LockDecision::Block(lock_err) => {
-                eprintln!("error: {lock_err}");
+                eprintln_error(&lock_err.to_string());
                 return Ok(CliTxOutcome::skipped(1));
             }
         }
@@ -108,7 +113,13 @@ pub async fn run_cli_tx(
         let ctx = QueryContext::new();
         let updates = arch.query_remote_updates(&ctx, &cancel).await?;
         if updates.is_empty() {
-            println!("System is up to date.");
+            println!(
+                "{}",
+                fmt_ok_line(
+                    "System is up to date.",
+                    stdout_styled_with_no_color(opts.no_color)
+                )
+            );
             return Ok(CliTxOutcome::skipped(0));
         }
         Some(updates)
@@ -166,14 +177,14 @@ pub async fn run_cli_tx(
         && plan.conflicts.is_empty()
         && !(aur_scoped && req.upgrade)
     {
-        print_no_changes_message(Some(&catalog), &req);
+        print_no_changes_message(Some(&catalog), &req, opts.no_color);
         return Ok(CliTxOutcome::skipped(0));
     }
 
     print_plan_summary(&plan, opts.dry_run, opts.no_color);
     if !plan.conflicts.is_empty() {
         for c in &plan.conflicts {
-            eprintln!("conflict: {c}");
+            eprintln_conflict(c);
         }
         print_recovery_hint(BackendId::Arch, &plan.conflicts, opts.no_color);
         return Ok(CliTxOutcome::skipped(1));
@@ -342,7 +353,8 @@ pub async fn run_cli_tx(
     Ok(CliTxOutcome::ran(exit_code))
 }
 
-pub(crate) fn print_no_changes_message(catalog: Option<&Catalog>, req: &TxRequest) {
+pub(crate) fn print_no_changes_message(catalog: Option<&Catalog>, req: &TxRequest, no_color: bool) {
+    let styled = stdout_styled_with_no_color(no_color);
     if !req.install.is_empty()
         && let Some(cat) = catalog
     {
@@ -358,8 +370,15 @@ pub(crate) fn print_no_changes_message(catalog: Option<&Catalog>, req: &TxReques
                     .as_deref()
                     .unwrap_or(pkg.version.as_str());
                 println!(
-                    "{} {ver} is already installed and up to date.",
-                    pkg.key.name
+                    "{}",
+                    fmt_ok_line(
+                        &format!(
+                            "{} {} is already installed and up to date.",
+                            paint(&pkg.key.name, crate::cli_style::BOLD_WHITE, styled),
+                            paint(ver, CYAN, styled)
+                        ),
+                        styled
+                    )
                 );
                 printed_any = true;
             }
@@ -369,9 +388,9 @@ pub(crate) fn print_no_changes_message(catalog: Option<&Catalog>, req: &TxReques
         }
     }
     if req.upgrade {
-        println!("System is up to date.");
+        println!("{}", fmt_ok_line("System is up to date.", styled));
     } else {
-        println!("Nothing to apply.");
+        println!("{}", paint("Nothing to apply.", DIM, styled));
     }
 }
 
@@ -379,13 +398,13 @@ pub(super) fn format_plan_summary_text(plan: &TxPlan, dry_run: bool, styled: boo
     let mut out = String::new();
     let (bold, dim, reset, green, yellow, red, cyan) = if styled {
         (
-            "\x1b[1m",
-            "\x1b[2m",
-            "\x1b[0m",
-            "\x1b[1;32m",
-            "\x1b[1;33m",
-            "\x1b[1;31m",
-            "\x1b[1;36m",
+            crate::cli_style::BOLD_CYAN,
+            DIM,
+            RESET,
+            crate::cli_style::BOLD_GREEN,
+            BOLD_YELLOW,
+            crate::cli_style::BOLD_RED,
+            CYAN,
         )
     } else {
         ("", "", "", "", "", "", "")
@@ -419,6 +438,9 @@ pub(super) fn format_plan_summary_text(plan: &TxPlan, dry_run: bool, styled: boo
         }
     };
 
+    if !styled {
+        // Keep `Transaction Plan` exact for plain tests and piped logs.
+    }
     let up_glyph = if styled { "↑" } else { "^" };
     push_group(&mut out, green, "+", "Install", &plan.to_install);
     push_group(&mut out, yellow, up_glyph, "Upgrade", &plan.to_upgrade);
@@ -448,14 +470,11 @@ pub(super) fn format_plan_summary_text(plan: &TxPlan, dry_run: bool, styled: boo
 }
 
 pub(crate) fn print_plan_summary(plan: &TxPlan, dry_run: bool, no_color: bool) {
-    let styled = io::stdout().is_terminal() && !no_color;
+    let styled = stdout_styled_with_no_color(no_color);
     print!("{}", format_plan_summary_text(plan, dry_run, styled));
+    let err_styled = stderr_styled_with_no_color(no_color);
     for w in &plan.warnings {
-        if io::stderr().is_terminal() && !no_color {
-            eprintln!("\x1b[1;33mwarning:\x1b[0m {w}");
-        } else {
-            eprintln!("warning: {w}");
-        }
+        eprintln!("{}", fmt_warning_line(w, err_styled));
     }
 }
 
@@ -469,42 +488,54 @@ pub(crate) fn confirm_cli_plan(
     yes: bool,
     no_color: bool,
 ) -> color_eyre::Result<bool> {
+    let err_styled = stderr_styled_with_no_color(no_color);
+    let out_styled = stdout_styled_with_no_color(no_color);
     if !protected.is_empty() {
         if !io::stdin().is_terminal() {
             eprintln!(
-                "error: protected packages ({}) require interactive CONFIRM verification.",
-                format_keys(protected)
+                "{}",
+                crate::cli_style::fmt_error_line(
+                    &format!(
+                        "protected packages ({}) require interactive CONFIRM verification.",
+                        format_keys(protected)
+                    ),
+                    err_styled
+                )
             );
             return Ok(false);
         }
         eprint!(
-            "Protected targets: {}. Type exact CONFIRM to proceed: ",
-            format_keys(protected)
+            "{} {} Type exact {} to proceed: ",
+            fmt_status("Protected targets:", Tone::Warn, err_styled),
+            paint(&format_keys(protected), BOLD_YELLOW, err_styled),
+            paint("CONFIRM", BOLD_YELLOW, err_styled)
         );
         io::stderr().flush()?;
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line)?;
         if line.trim() != "CONFIRM" {
-            println!("Cancelled.");
+            println!("{}", fmt_cancelled(out_styled));
             return Ok(false);
         }
         return Ok(true);
     }
     if !yes {
         if !io::stdin().is_terminal() {
-            eprintln!("error: non-interactive execution requires --yes.");
+            eprintln!(
+                "{}",
+                crate::cli_style::fmt_error_line(
+                    "non-interactive execution requires --yes.",
+                    err_styled
+                )
+            );
             return Ok(false);
         }
-        if io::stderr().is_terminal() && !no_color {
-            eprint!("\n\x1b[1;36mProceed?\x1b[0m \x1b[1m[Y/n]\x1b[0m ");
-        } else {
-            eprint!("\nProceed? [Y/n] ");
-        }
+        eprint!("\n{}", fmt_prompt("Proceed?", "[Y/n]", err_styled));
         io::stderr().flush()?;
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line)?;
         if !is_confirm_yes(&line) {
-            println!("Cancelled.");
+            println!("{}", fmt_cancelled(out_styled));
             return Ok(false);
         }
     }
@@ -821,11 +852,7 @@ pub(crate) fn pacman_retrieval_hint(tail_lines: &[String]) -> Option<&'static st
 
 pub(crate) fn print_recovery_hint(backend: BackendId, tail_lines: &[String], no_color: bool) {
     if let Some(hint) = rig_core::recovery_hint(backend, tail_lines) {
-        if io::stderr().is_terminal() && !no_color {
-            eprintln!("\x1b[1;33m{hint}\x1b[0m");
-        } else {
-            eprintln!("{hint}");
-        }
+        eprintln_hint_with(hint, no_color);
     }
 }
 
@@ -1296,9 +1323,9 @@ pub async fn run_cli_non_arch_tx(
     if !opts.dry_run {
         match evaluate_lock(&backend.check_locks()) {
             LockDecision::Clear => {}
-            LockDecision::Warn(msg) => eprintln!("warning: {msg}"),
+            LockDecision::Warn(msg) => eprintln_warning(&msg),
             LockDecision::Block(lock_err) => {
-                eprintln!("error: {lock_err}");
+                eprintln_error(&lock_err.to_string());
                 return Ok(CliTxOutcome::skipped(1));
             }
         }
@@ -1312,7 +1339,7 @@ pub async fn run_cli_non_arch_tx(
         Err(err) => {
             let msg = err.to_string();
             let clean = msg.strip_prefix("backend command failed: ").unwrap_or(&msg);
-            eprintln!("error: {clean}");
+            eprintln_error(clean);
             print_recovery_hint(backend.id(), &[clean.to_owned()], opts.no_color);
             return Ok(CliTxOutcome::skipped(1));
         }
@@ -1322,14 +1349,14 @@ pub async fn run_cli_non_arch_tx(
         && plan.to_remove.is_empty()
         && plan.conflicts.is_empty()
     {
-        print_no_changes_message(None, &req);
+        print_no_changes_message(None, &req, opts.no_color);
         return Ok(CliTxOutcome::skipped(0));
     }
 
     print_plan_summary(&plan, opts.dry_run, opts.no_color);
     if !plan.conflicts.is_empty() {
         for c in &plan.conflicts {
-            eprintln!("conflict: {c}");
+            eprintln_conflict(c);
         }
         print_recovery_hint(backend.id(), &plan.conflicts, opts.no_color);
         return Ok(CliTxOutcome::skipped(1));
@@ -1342,9 +1369,9 @@ pub async fn run_cli_non_arch_tx(
         let installed_pkgs = match backend.sync_snapshot(&QueryContext::new(), &cancel).await {
             Ok(snap) => snap.packages,
             Err(err) => {
-                eprintln!(
-                    "warning: could not query installed package versions ({err}); checking protected names only (running-kernel version match unavailable)"
-                );
+                eprintln_warning(&format!(
+                    "could not query installed package versions ({err}); checking protected names only (running-kernel version match unavailable)"
+                ));
                 plan.to_remove
                     .iter()
                     .map(|k| Package {

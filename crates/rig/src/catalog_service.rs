@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::cli_style::{
+    BOLD_CYAN, CYAN, DIM, RESET, fmt_count, fmt_kv, fmt_pkg_id, fmt_search_row, fmt_warning_line,
+    paint, stderr_styled, stdout_styled,
+};
 use compact_str::CompactString;
 use rig_backends::{
     AUR_CATALOG_CACHE_FILE, ApkBackend, AptBackend, AptStatusFdExtractor, ArchBackend, AurBackend,
@@ -694,15 +698,19 @@ pub async fn run_cli_search(
         outcome = engine.tick(&catalog, Tab::Install, &ChipFilter::All, &ast, 20);
     }
 
+    let styled_err = stderr_styled();
     for diag in &ast.diagnostics {
         let _ = writeln!(
             io::stderr(),
-            "warning: filter '{}' ignored — {}",
-            diag.token,
-            diag.message
+            "{}",
+            fmt_warning_line(
+                &format!("filter '{}' ignored — {}", diag.token, diag.message),
+                styled_err
+            )
         );
     }
 
+    let styled = stdout_styled();
     let mut out = io::stdout().lock();
     for &idx in &outcome.indices {
         let pkg = &catalog.packages[idx];
@@ -716,21 +724,21 @@ pub async fn run_cli_search(
         if pkg.foreign {
             tags.push("foreign");
         }
-        let tag_str = if tags.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", tags.join(", "))
-        };
+        let pkg_id = format!("{}/{}", pkg.key.repo, pkg.key.name);
         if let Err(err) = writeln!(
             out,
-            "{}/{} {}{} — {}",
-            pkg.key.repo, pkg.key.name, pkg.version, tag_str, pkg.desc
+            "{}",
+            fmt_search_row("", &pkg_id, &pkg.version, &tags, &pkg.desc, styled)
         ) && err.kind() == io::ErrorKind::BrokenPipe
         {
             return Ok(());
         }
     }
-    let _ = writeln!(out, "({} matches)", outcome.indices.len());
+    let _ = writeln!(
+        out,
+        "{}",
+        fmt_count(outcome.indices.len(), "matches", styled)
+    );
     Ok(())
 }
 
@@ -789,7 +797,14 @@ pub async fn run_cli_aur_search(
     let results = match load_aur_catalog_cli(cache_file, &cancel).await {
         Ok((pkgs, from_stale, offline_reason)) => {
             if from_stale && let Some(reason) = offline_reason {
-                let _ = writeln!(io::stderr(), "note: using cached AUR index ({reason})");
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}",
+                    crate::cli_style::fmt_note_line(
+                        &format!("using cached AUR index ({reason})"),
+                        stderr_styled()
+                    )
+                );
             }
             let cat = Catalog {
                 distro_id: CompactString::from("aur"),
@@ -812,15 +827,20 @@ pub async fn run_cli_aur_search(
         }
         Err(_) => aur.search_aur(query, &cancel).await?,
     };
+    let styled = stdout_styled();
     let mut out = io::stdout().lock();
     for pkg in &results {
-        if let Err(err) = writeln!(out, "aur/{} {} — {}", pkg.key.name, pkg.version, pkg.desc)
-            && err.kind() == io::ErrorKind::BrokenPipe
+        let pkg_id = format!("aur/{}", pkg.key.name);
+        if let Err(err) = writeln!(
+            out,
+            "{}",
+            fmt_search_row("", &pkg_id, &pkg.version, &[], &pkg.desc, styled)
+        ) && err.kind() == io::ErrorKind::BrokenPipe
         {
             return Ok(());
         }
     }
-    let _ = writeln!(out, "({} AUR matches)", results.len());
+    let _ = writeln!(out, "{}", fmt_count(results.len(), "AUR matches", styled));
     Ok(())
 }
 
@@ -861,73 +881,107 @@ pub async fn run_cli_list(
         if opts.foreign && !pkg.foreign {
             continue;
         }
-        if let Err(err) = writeln!(out, "{}/{} {}", pkg.key.repo, pkg.key.name, pkg.version)
-            && err.kind() == io::ErrorKind::BrokenPipe
+        let pkg_id = format!("{}/{}", pkg.key.repo, pkg.key.name);
+        if let Err(err) = writeln!(
+            out,
+            "{}",
+            crate::cli_style::fmt_list_row(&pkg_id, &pkg.version, None, stdout_styled())
+        ) && err.kind() == io::ErrorKind::BrokenPipe
         {
             return Ok(());
         }
         count += 1;
     }
-    let _ = writeln!(out, "({count} packages)");
+    let _ = writeln!(out, "{}", fmt_count(count, "packages", stdout_styled()));
     Ok(())
 }
 
 pub(crate) fn print_pkg_detail(key: &PkgKey, detail: rig_core::PkgDetail) {
+    let styled = stdout_styled();
     let label = if key.repo.is_empty() {
         format!("{}:{}", key.backend, key.name)
     } else {
         format!("{}/{}", key.repo, key.name)
     };
-    println!("Package     : {label}");
+    println!(
+        "{}",
+        fmt_kv("", "Package", 12, &fmt_pkg_id(&label, styled), styled)
+    );
     if let Some(a) = detail.architecture {
-        println!("Architecture: {a}");
+        println!(
+            "{}",
+            fmt_kv("", "Architecture", 12, &paint(&a, CYAN, styled), styled)
+        );
     }
     if let Some(m) = detail.maintainer {
-        println!("Packager    : {m}");
+        println!("{}", fmt_kv("", "Packager", 12, &m, styled));
     }
     if let Some(l) = detail.license {
-        println!("License     : {l}");
+        println!("{}", fmt_kv("", "License", 12, &l, styled));
     }
     if let Some(u) = detail.url {
-        println!("URL         : {u}");
+        println!(
+            "{}",
+            fmt_kv("", "URL", 12, &paint(&u, CYAN, styled), styled)
+        );
     }
     if let Some(d) = detail.build_date {
-        println!("Build Date  : {d}");
+        println!(
+            "{}",
+            fmt_kv("", "Build Date", 12, &paint(&d, DIM, styled), styled)
+        );
     }
     if let Some(d) = detail.install_date {
-        println!("Install Date: {d}");
+        println!(
+            "{}",
+            fmt_kv("", "Install Date", 12, &paint(&d, DIM, styled), styled)
+        );
     }
     if let Some(r) = detail.install_reason {
-        println!("Reason      : {r}");
+        println!("{}", fmt_kv("", "Reason", 12, &r, styled));
     }
     if let Some(v) = detail.validated_by {
-        println!("Validated By: {v}");
+        println!("{}", fmt_kv("", "Validated By", 12, &v, styled));
     }
+    let dl = detail
+        .download_size
+        .map_or_else(|| "unknown".to_owned(), format_bytes_iec);
+    let inst = detail
+        .installed_size
+        .map_or_else(|| "unknown".to_owned(), format_bytes_iec);
     println!(
-        "Download    : {}",
-        detail
-            .download_size
-            .map_or_else(|| "unknown".to_owned(), format_bytes_iec)
+        "{}",
+        fmt_kv("", "Download", 12, &paint(&dl, CYAN, styled), styled)
     );
     println!(
-        "Installed   : {}",
-        detail
-            .installed_size
-            .map_or_else(|| "unknown".to_owned(), format_bytes_iec)
+        "{}",
+        fmt_kv("", "Installed", 12, &paint(&inst, CYAN, styled), styled)
     );
     let print_list = |label: &str, items: &[CompactString]| {
         if !items.is_empty() {
             let vals: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
-            println!("{label:<12}: {}", vals.join("  "));
+            println!("{}", fmt_kv("", label, 12, &vals.join("  "), styled));
         }
     };
     print_list("Groups", &detail.groups);
     print_list("Provides", &detail.provides);
     print_list("Depends", &detail.depends);
     if !detail.optional_deps.is_empty() {
-        println!("Optional    :");
+        println!("{}", fmt_kv("", "Optional", 12, "", styled));
         for opt in &detail.optional_deps {
-            println!("  {opt}");
+            if let Some((pkg, desc)) = opt.split_once(':') {
+                println!(
+                    "  {}{}",
+                    paint(pkg, BOLD_CYAN, styled),
+                    if styled {
+                        format!("{DIM}:{RESET}{desc}")
+                    } else {
+                        format!(":{desc}")
+                    }
+                );
+            } else {
+                println!("  {opt}");
+            }
         }
     }
     print_list("Required By", &detail.required_by);

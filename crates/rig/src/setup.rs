@@ -13,6 +13,11 @@ use crate::catalog_service::{
     print_recovery_hint, spawn_and_stream_pty_with_tail, wrap_command_with_privilege,
 };
 use crate::cli::{CompletionShell, ConfigCommand};
+use crate::cli_style::{
+    BOLD_CYAN, BOLD_GREEN, BOLD_WHITE, CYAN, DIM, Tone, eprintln_error, eprintln_note,
+    eprintln_warning, fmt_dry_run_footer, fmt_heading, fmt_kv, fmt_ok_line, fmt_prompt, fmt_status,
+    fmt_tip_line, paint, stderr_styled_with_no_color, stdout_styled_with_no_color,
+};
 use crate::multi_source::{completion_script, is_pkg_in_pacman_repo};
 use crate::ops::run_cli_config;
 use crate::paths::AppPaths;
@@ -390,9 +395,12 @@ pub fn build_setup_plan(probe: &HostProbe) -> SetupPlan {
     }
 }
 
-fn prompt_yes_no(question: &str, default_yes: bool) -> io::Result<bool> {
+fn prompt_yes_no(question: &str, default_yes: bool, no_color: bool) -> io::Result<bool> {
     let suffix = if default_yes { "[Y/n]" } else { "[y/N]" };
-    eprint!("{question} {suffix} ");
+    eprint!(
+        "{}",
+        fmt_prompt(question, suffix, stderr_styled_with_no_color(no_color))
+    );
     io::stderr().flush()?;
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
@@ -404,99 +412,168 @@ fn prompt_yes_no(question: &str, default_yes: bool) -> io::Result<bool> {
     })
 }
 
-fn print_probe_summary(probe: &HostProbe) {
-    let mark = |ok: bool| if ok { "ok" } else { "missing" };
-    println!("rig setup");
+fn print_probe_summary(probe: &HostProbe, no_color: bool) {
+    let styled = stdout_styled_with_no_color(no_color);
+    let mark = |ok: bool| {
+        let label = if ok { "ok" } else { "missing" };
+        let tone = if ok { Tone::Ok } else { Tone::Warn };
+        format!(
+            "{}{}{}",
+            paint("[", DIM, styled),
+            fmt_status(label, tone, styled),
+            paint("]", DIM, styled)
+        )
+    };
+    println!("{}", fmt_heading("rig setup", styled));
     println!(
-        "  OS          : {} ({})",
-        probe.distro_name,
-        probe.family.as_str()
+        "{}",
+        fmt_kv(
+            "  ",
+            "OS",
+            12,
+            &format!(
+                "{} {}",
+                paint(&probe.distro_name, BOLD_WHITE, styled),
+                paint(&format!("({})", probe.family.as_str()), DIM, styled)
+            ),
+            styled
+        )
     );
     if probe.family == DistroFamily::Arch {
-        println!(
-            "  Helpers     : expac [{}], checkupdates [{}], curl [{}], gzip [{}]",
+        let helpers = format!(
+            "expac {}, checkupdates {}, curl {}, gzip {}",
             mark(probe.has_expac),
             mark(probe.has_checkupdates),
             mark(probe.has_curl),
             mark(probe.has_gzip),
         );
+        println!("{}", fmt_kv("  ", "Helpers", 12, &helpers, styled));
         let aur_status = if probe.has_paru {
-            "paru [ok]".to_owned()
+            format!("{} {}", paint("paru", BOLD_CYAN, styled), mark(true))
         } else if probe.has_yay {
-            "yay [ok]".to_owned()
+            format!("{} {}", paint("yay", BOLD_CYAN, styled), mark(true))
         } else if probe.paru_in_repo {
-            "missing (paru available in official repos)".to_owned()
+            format!(
+                "{} (paru available in official repos)",
+                fmt_status("missing", Tone::Warn, styled)
+            )
         } else if probe.yay_in_repo {
-            "missing (yay available in official repos)".to_owned()
+            format!(
+                "{} (yay available in official repos)",
+                fmt_status("missing", Tone::Warn, styled)
+            )
         } else {
-            "missing (manual AUR build required)".to_owned()
+            format!(
+                "{} (manual AUR build required)",
+                fmt_status("missing", Tone::Warn, styled)
+            )
         };
-        println!("  AUR helper  : {aur_status}");
+        println!("{}", fmt_kv("  ", "AUR helper", 12, &aur_status, styled));
     } else {
-        println!(
-            "  Helpers     : curl [{}], gzip [{}]",
+        let helpers = format!(
+            "curl {}, gzip {}",
             mark(probe.has_curl),
             mark(probe.has_gzip)
         );
+        println!("{}", fmt_kv("  ", "Helpers", 12, &helpers, styled));
     }
-    println!(
-        "  Flatpak     : [{}]  flathub (user): [{}]",
+    let fp = format!(
+        "{}  flathub (user): {}",
         mark(probe.has_flatpak),
         mark(probe.has_flathub_user),
     );
+    println!("{}", fmt_kv("  ", "Flatpak", 12, &fp, styled));
     if let Some(cfg_path) = &probe.config_path {
+        let cfg_badge = if probe.config_exists {
+            format!(
+                "{}{}{}",
+                paint("[", DIM, styled),
+                fmt_status("exists", Tone::Ok, styled),
+                paint("]", DIM, styled)
+            )
+        } else {
+            format!(
+                "{}{}{}",
+                paint("[", DIM, styled),
+                fmt_status("missing", Tone::Warn, styled),
+                paint("]", DIM, styled)
+            )
+        };
         println!(
-            "  Config      : {} [{}]",
-            cfg_path.display(),
-            if probe.config_exists {
-                "exists"
-            } else {
-                "missing"
-            }
+            "{}",
+            fmt_kv(
+                "  ",
+                "Config",
+                12,
+                &format!(
+                    "{} {cfg_badge}",
+                    paint(&cfg_path.display().to_string(), CYAN, styled)
+                ),
+                styled
+            )
         );
     }
     let sh_list = if probe.shells.is_empty() {
-        "none detected".to_owned()
+        fmt_status("none detected", Tone::Muted, styled)
     } else {
         probe
             .shells
             .iter()
             .copied()
-            .map(shell_name)
+            .map(|sh| paint(shell_name(sh), BOLD_GREEN, styled))
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(&paint(", ", DIM, styled))
     };
-    println!("  Shells      : {sh_list}");
+    println!("{}", fmt_kv("  ", "Shells", 12, &sh_list, styled));
 }
 
-fn print_plan_summary(plan: &SetupPlan) {
-    println!("\nSetup plan:");
+fn print_plan_summary(plan: &SetupPlan, no_color: bool) {
+    let styled = stdout_styled_with_no_color(no_color);
+    let bullet = paint("-", DIM, styled);
+    println!("\n{}", fmt_heading("Setup plan:", styled));
     if let Some(cmd) = &plan.package_cmd {
+        let full_cmd = format!("{} {}", cmd.program, cmd.args.join(" "));
         println!(
-            "  - Install packages ({}): {} {}",
-            plan.package_labels.join(", "),
-            cmd.program,
-            cmd.args.join(" ")
+            "  {bullet} Install packages ({}): {}",
+            paint(&plan.package_labels.join(", "), BOLD_CYAN, styled),
+            paint(&full_cmd, BOLD_GREEN, styled)
         );
     } else {
-        println!("  - Packages: all recommended packages already installed");
+        println!(
+            "  {bullet} Packages: {}",
+            fmt_status(
+                "all recommended packages already installed",
+                Tone::Ok,
+                styled
+            )
+        );
     }
     if let Some(note) = &plan.manual_aur_note {
-        println!("  - Manual note: {note}");
+        println!(
+            "  {bullet} {}: {note}",
+            fmt_status("Manual note", Tone::Warn, styled)
+        );
     }
     if plan.add_flathub_user {
+        let full_cmd =
+            format!("flatpak remote-add --user --if-not-exists flathub {FLATHUB_REPO_URL}");
         println!(
-            "  - Add Flathub user remote: flatpak remote-add --user --if-not-exists flathub {FLATHUB_REPO_URL}"
+            "  {bullet} Add Flathub user remote: {}",
+            paint(&full_cmd, BOLD_GREEN, styled)
         );
     }
     if plan.init_config {
-        println!("  - Initialize default config.toml (existing config is never overwritten)");
+        println!(
+            "  {bullet} Initialize default {} (existing config is never overwritten)",
+            paint("config.toml", CYAN, styled)
+        );
     }
     for (sh, path) in &plan.completions {
         println!(
-            "  - Install {} completion -> {}",
-            shell_name(*sh),
-            path.display()
+            "  {bullet} Install {} completion {} {}",
+            paint(shell_name(*sh), BOLD_GREEN, styled),
+            paint("->", DIM, styled),
+            paint(&path.display().to_string(), CYAN, styled)
         );
     }
 }
@@ -510,17 +587,19 @@ pub async fn run_cli_setup(
 ) -> color_eyre::Result<i32> {
     let probe = probe_host(app_paths);
     let plan = build_setup_plan(&probe);
-    print_probe_summary(&probe);
-    print_plan_summary(&plan);
+    let styled = stdout_styled_with_no_color(no_color);
+    print_probe_summary(&probe, no_color);
+    print_plan_summary(&plan, no_color);
 
     if dry_run {
-        println!("\n(dry-run: no changes made)");
+        println!("\n{}", fmt_dry_run_footer(styled));
         return Ok(0);
     }
 
     if !yes && !io::stdin().is_terminal() {
-        eprintln!(
-            "\nerror: interactive setup requires a TTY. Re-run with --yes for defaults or --dry-run to preview."
+        eprintln!();
+        eprintln_error(
+            "interactive setup requires a TTY. Re-run with --yes for defaults or --dry-run to preview.",
         );
         return Ok(1);
     }
@@ -535,6 +614,7 @@ pub async fn run_cli_setup(
                     plan.package_labels.join(", ")
                 ),
                 true,
+                no_color,
             )?
         }
     } else {
@@ -545,7 +625,7 @@ pub async fn run_cli_setup(
         if yes {
             true
         } else {
-            prompt_yes_no("Add Flathub (--user, no root needed)?", true)?
+            prompt_yes_no("Add Flathub (--user, no root needed)?", true, no_color)?
         }
     } else {
         false
@@ -555,7 +635,7 @@ pub async fn run_cli_setup(
         if yes {
             true
         } else {
-            prompt_yes_no("Create default config.toml?", true)?
+            prompt_yes_no("Create default config.toml?", true, no_color)?
         }
     } else {
         false
@@ -573,6 +653,7 @@ pub async fn run_cli_setup(
                     path.display()
                 ),
                 true,
+                no_color,
             )?
         };
         if take {
@@ -647,10 +728,10 @@ pub async fn run_cli_setup(
             .map_err(|e| color_eyre::eyre::eyre!(e))?;
             let (rc, _) = spawn_and_stream_pty_with_tail(pty_spec, false, None).await?;
             if rc != 0 {
-                eprintln!("warning: adding Flathub user remote exited with {rc}");
+                eprintln_warning(&format!("adding Flathub user remote exited with {rc}"));
             }
         } else {
-            eprintln!("note: flatpak is still not in $PATH; skipped adding Flathub remote.");
+            eprintln_note("flatpak is still not in $PATH; skipped adding Flathub remote.");
         }
     }
 
@@ -674,9 +755,16 @@ pub async fn run_cli_setup(
         let body = completion_script(sh, is_arch, has_flatpak_after);
         fs::write(&dest, body)?;
         println!(
-            "Installed {} completion -> {}",
-            shell_name(sh),
-            dest.display()
+            "{}",
+            fmt_ok_line(
+                &format!(
+                    "Installed {} completion {} {}",
+                    paint(shell_name(sh), BOLD_GREEN, styled),
+                    paint("->", DIM, styled),
+                    paint(&dest.display().to_string(), CYAN, styled)
+                ),
+                styled
+            )
         );
         if sh == CompletionShell::Zsh {
             wrote_zsh = true;
@@ -684,11 +772,15 @@ pub async fn run_cli_setup(
     }
     if wrote_zsh {
         println!(
-            "Tip: restart your shell (or rebuild your zsh compdump) to pick up updated completions."
+            "{}",
+            fmt_tip_line(
+                "restart your shell (or rebuild your zsh compdump) to pick up updated completions.",
+                styled
+            )
         );
     }
 
-    println!("\nSetup complete.");
+    println!("\n{}", fmt_ok_line("Setup complete.", styled));
     Ok(0)
 }
 

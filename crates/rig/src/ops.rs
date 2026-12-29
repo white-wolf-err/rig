@@ -23,6 +23,11 @@ use crate::catalog_service::{
     wrap_command_with_privilege,
 };
 use crate::cli::ConfigCommand;
+use crate::cli_style::{
+    BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_WHITE, BOLD_YELLOW, CYAN, DIM, Tone, eprintln_error,
+    eprintln_warning, fmt_cancelled, fmt_heading, fmt_history_row, fmt_kv, fmt_note_line,
+    fmt_prompt, fmt_status, paint, stderr_styled, stdout_styled,
+};
 use crate::config_io::{load_config, save_aur_helper_preference};
 use crate::paths::AppPaths;
 
@@ -268,12 +273,15 @@ pub fn run_cli_history(
     }
 
     if entries.is_empty() {
-        println!("No transactions recorded yet.");
+        println!(
+            "{}",
+            paint("No transactions recorded yet.", DIM, stdout_styled())
+        );
         return Ok(());
     }
+    let styled = stdout_styled();
     for e in entries {
         let ts = format_unix_utc(e.timestamp_secs);
-        let status = if e.success { "ok" } else { "failed" };
         let pkgs = if e.packages.is_empty() {
             "-".to_owned()
         } else {
@@ -283,7 +291,10 @@ pub fn run_cli_history(
             Some(c) => c.to_string(),
             None => "none".to_owned(),
         };
-        println!("{ts}  [{status}] {}  {pkgs}  (exit: {exit_str})", e.action);
+        println!(
+            "{}",
+            fmt_history_row(&ts, e.success, &e.action, &pkgs, &exit_str, styled)
+        );
     }
     Ok(())
 }
@@ -533,91 +544,200 @@ pub async fn run_cli_doctor(
         return Ok(());
     }
 
-    println!("rig doctor");
-    println!("  distro      : {distro}");
-    println!("  backends    :");
+    let styled = stdout_styled();
+    println!("{}", fmt_heading("rig doctor", styled));
+    println!(
+        "{}",
+        fmt_kv(
+            "  ",
+            "distro",
+            12,
+            &paint(distro, BOLD_WHITE, styled),
+            styled
+        )
+    );
+    println!("{}", fmt_kv("  ", "backends", 12, "", styled));
     for b in backend_reports {
         let id = b["id"].as_str().unwrap_or("?");
         let ver = b["version"].as_str().unwrap_or("-");
-        println!("    - {id}: {ver}");
+        println!(
+            "    {} {}: {}",
+            paint("-", DIM, styled),
+            paint(id, BOLD_CYAN, styled),
+            paint(ver, CYAN, styled)
+        );
     }
     if is_arch {
-        println!(
-            "  aur helpers : paru={} yay={} (mode: {}, ignored: {})",
-            if aur_avail.has_paru { "yes" } else { "no" },
-            if aur_avail.has_yay { "yes" } else { "no" },
-            cfg.general.aur_helper.as_str(),
+        let yes_no = |v: bool| {
+            if v {
+                fmt_status("yes", Tone::Ok, styled)
+            } else {
+                fmt_status("no", Tone::Muted, styled)
+            }
+        };
+        let val = format!(
+            "paru={} yay={} (mode: {}, ignored: {})",
+            yes_no(aur_avail.has_paru),
+            yes_no(aur_avail.has_yay),
+            paint(cfg.general.aur_helper.as_str(), CYAN, styled),
             cfg.general.ignore_missing_aur_helper
         );
+        println!("{}", fmt_kv("  ", "aur helpers", 12, &val, styled));
     }
+    let fp_status = if backends.flatpak.is_some() {
+        fmt_status("installed", Tone::Ok, styled)
+    } else {
+        fmt_status("missing", Tone::Warn, styled)
+    };
     println!(
-        "  flatpak     : {} (ignored: {})",
-        if backends.flatpak.is_some() {
-            "installed"
-        } else {
-            "missing"
-        },
-        cfg.general.ignore_missing_flatpak
+        "{}",
+        fmt_kv(
+            "  ",
+            "flatpak",
+            12,
+            &format!(
+                "{fp_status} (ignored: {})",
+                cfg.general.ignore_missing_flatpak
+            ),
+            styled
+        )
     );
     if backends.snap.is_some() {
-        println!("  snap        : installed");
-    }
-    println!("  locks       :");
-    for l in lock_reports {
         println!(
-            "    - {}: {}",
-            l["backend"].as_str().unwrap_or("?"),
-            l["status"].as_str().unwrap_or("?")
+            "{}",
+            fmt_kv(
+                "  ",
+                "snap",
+                12,
+                &fmt_status("installed", Tone::Ok, styled),
+                styled
+            )
         );
     }
-    println!(
-        "  privilege   : {:?} (cached={cached_cred}{})",
-        escalator,
+    println!("{}", fmt_kv("  ", "locks", 12, "", styled));
+    for l in lock_reports {
+        let st = l["status"].as_str().unwrap_or("?");
+        let tone = if st == "unlocked" {
+            Tone::Ok
+        } else if st.starts_with("locked") {
+            Tone::Err
+        } else {
+            Tone::Warn
+        };
+        println!(
+            "    {} {}: {}",
+            paint("-", DIM, styled),
+            paint(l["backend"].as_str().unwrap_or("?"), BOLD_CYAN, styled),
+            fmt_status(st, tone, styled)
+        );
+    }
+    let esc_label = match escalator {
+        Some(rig_exec::EscalatorKind::Sudo) => "sudo",
+        Some(rig_exec::EscalatorKind::Doas) => "doas",
+        Some(rig_exec::EscalatorKind::DirectRoot) => "root",
+        None => "none",
+    };
+    let priv_val = format!(
+        "{} (cached={}{})",
+        paint(esc_label, CYAN, styled),
+        if cached_cred {
+            fmt_status("true", Tone::Ok, styled)
+        } else {
+            fmt_status("false", Tone::Muted, styled)
+        },
         sudo_ver
             .as_deref()
-            .map_or(String::new(), |v| format!(", {v}"))
+            .map_or(String::new(), |v| format!(", {}", paint(v, DIM, styled)))
     );
+    println!("{}", fmt_kv("  ", "privilege", 12, &priv_val, styled));
     if let Some(pc) = pacman_conf {
-        println!(
-            "  pacman-conf : HoldPkg=[{}] IgnorePkg=[{}] DownloadUser={}",
+        let pc_val = format!(
+            "HoldPkg=[{}] IgnorePkg=[{}] DownloadUser={}",
             pc.hold_pkgs.join(", "),
             pc.ignore_pkgs.join(", "),
-            pc.download_user.as_deref().unwrap_or("none")
+            paint(pc.download_user.as_deref().unwrap_or("none"), CYAN, styled)
         );
+        println!("{}", fmt_kv("  ", "pacman-conf", 12, &pc_val, styled));
         if let Some(n) = pacnew_count
             && n > 0
         {
-            println!("  .pacnew     : {n} file(s) in /etc");
+            println!(
+                "{}",
+                fmt_kv(
+                    "  ",
+                    ".pacnew",
+                    12,
+                    &fmt_status(&format!("{n} file(s) in /etc"), Tone::Warn, styled),
+                    styled
+                )
+            );
         }
     }
     if let Some(clean) = dpkg_clean {
-        println!(
-            "  dpkg audit  : {}",
-            if clean {
-                "clean"
-            } else {
-                "issues found (run dpkg --audit)"
-            }
-        );
+        let val = if clean {
+            fmt_status("clean", Tone::Ok, styled)
+        } else {
+            fmt_status("issues found (run dpkg --audit)", Tone::Err, styled)
+        };
+        println!("{}", fmt_kv("  ", "dpkg audit", 12, &val, styled));
     }
     if reboot_req == Some(true) {
-        println!("  reboot      : required (/var/run/reboot-required present)");
+        println!(
+            "{}",
+            fmt_kv(
+                "  ",
+                "reboot",
+                12,
+                &fmt_status(
+                    "required (/var/run/reboot-required present)",
+                    Tone::Warn,
+                    styled
+                ),
+                styled
+            )
+        );
     }
+    let primary_st = cache_status["status"].as_str().unwrap_or("unknown");
+    let primary_tone = if primary_st == "valid" {
+        Tone::Ok
+    } else if primary_st == "disabled" {
+        Tone::Muted
+    } else {
+        Tone::Warn
+    };
     println!(
-        "  cache       : {}",
-        cache_status["status"].as_str().unwrap_or("unknown")
+        "{}",
+        fmt_kv(
+            "  ",
+            "cache",
+            12,
+            &fmt_status(primary_st, primary_tone, styled),
+            styled
+        )
     );
     let print_opt_cache = |label: &str, v: &serde_json::Value| {
         let st = v["status"].as_str().unwrap_or("unknown");
         if st == "valid" {
             let pkgs = v["packages"].as_u64().unwrap_or(0);
             let bytes = v["bytes"].as_u64().unwrap_or(0);
-            println!(
-                "  {label:<12}: valid ({pkgs} entries, {})",
-                format_bytes_iec(rig_core::ByteSize(bytes))
+            let detail = format!(
+                "{} ({pkgs} entries, {})",
+                fmt_status("valid", Tone::Ok, styled),
+                paint(&format_bytes_iec(rig_core::ByteSize(bytes)), CYAN, styled)
             );
+            println!("{}", fmt_kv("  ", label, 12, &detail, styled));
         } else {
-            println!("  {label:<12}: {st}");
+            let tone = if st == "invalid" {
+                Tone::Err
+            } else if st == "disabled" || st == "not cached" {
+                Tone::Muted
+            } else {
+                Tone::Warn
+            };
+            println!(
+                "{}",
+                fmt_kv("  ", label, 12, &fmt_status(st, tone, styled), styled)
+            );
         }
     };
     if let Some(ref v) = aur_cache_status {
@@ -626,16 +746,53 @@ pub async fn run_cli_doctor(
     if let Some(ref v) = flatpak_cache_status {
         print_opt_cache("fp cache", v);
     }
-    println!("  terminal    : {:?}, icons={:?}", color_depth, icons.kind);
     println!(
-        "  log size    : {}",
-        format_bytes_iec(rig_core::ByteSize(log_bytes))
+        "{}",
+        fmt_kv(
+            "  ",
+            "terminal",
+            12,
+            &format!("{:?}, icons={:?}", color_depth, icons.kind),
+            styled
+        )
+    );
+    println!(
+        "{}",
+        fmt_kv(
+            "  ",
+            "log size",
+            12,
+            &paint(
+                &format_bytes_iec(rig_core::ByteSize(log_bytes)),
+                CYAN,
+                styled
+            ),
+            styled
+        )
     );
     if let Some(w) = cfg_warning {
-        println!("  config warn : {w}");
+        println!(
+            "{}",
+            fmt_kv(
+                "  ",
+                "config warn",
+                12,
+                &paint(w, BOLD_YELLOW, styled),
+                styled
+            )
+        );
     }
     if let Some(s) = stale_run {
-        println!("  recovery    : {s}");
+        println!(
+            "{}",
+            fmt_kv(
+                "  ",
+                "recovery",
+                12,
+                &paint(&s, BOLD_MAGENTA, styled),
+                styled
+            )
+        );
     }
     Ok(())
 }
@@ -647,9 +804,10 @@ pub fn run_cli_config(
     is_arch: bool,
 ) -> color_eyre::Result<i32> {
     let Some(cfg_path) = app_paths.config_file.as_deref() else {
-        eprintln!("error: could not determine config path (XDG_CONFIG_HOME / HOME unset)");
+        eprintln_error("could not determine config path (XDG_CONFIG_HOME / HOME unset)");
         return Ok(1);
     };
+    let styled = stdout_styled();
     match subcmd {
         ConfigCommand::Path => {
             println!("{}", cfg_path.display());
@@ -657,26 +815,44 @@ pub fn run_cli_config(
         }
         ConfigCommand::Init { force } => {
             if cfg_path.exists() && !force {
-                eprintln!(
-                    "Config already exists at {} (use --force to overwrite).",
+                eprintln_warning(&format!(
+                    "config already exists at {} (use --force to overwrite).",
                     cfg_path.display()
-                );
+                ));
                 return Ok(1);
             }
             if let Some(parent) = cfg_path.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::write(cfg_path, DEFAULT_CONFIG_TEMPLATE)?;
-            println!("Wrote default config to {}", cfg_path.display());
+            println!(
+                "{}",
+                crate::cli_style::fmt_ok_line(
+                    &format!(
+                        "Wrote default config to {}",
+                        paint(&cfg_path.display().to_string(), CYAN, styled)
+                    ),
+                    styled
+                )
+            );
             Ok(0)
         }
         ConfigCommand::Check => {
             let outcome = load_config(Some(cfg_path));
             if let Some(w) = outcome.warning {
-                eprintln!("warning: {w}");
+                eprintln_warning(&w);
                 return Ok(1);
             }
-            println!("Config OK ({})", cfg_path.display());
+            println!(
+                "{}",
+                crate::cli_style::fmt_ok_line(
+                    &format!(
+                        "Config OK ({})",
+                        paint(&cfg_path.display().to_string(), CYAN, styled)
+                    ),
+                    styled
+                )
+            );
             Ok(0)
         }
         ConfigCommand::Edit => {
@@ -684,7 +860,7 @@ pub fn run_cli_config(
                 .or_else(|_| std::env::var("EDITOR"))
                 .unwrap_or_else(|_| "vi".to_owned());
             let Some(bin) = find_in_path(&editor) else {
-                eprintln!("error: editor '{editor}' not found in PATH");
+                eprintln_error(&format!("editor '{editor}' not found in PATH"));
                 return Ok(1);
             };
             let status = Command::new(bin).arg(cfg_path).status()?;
@@ -692,46 +868,94 @@ pub fn run_cli_config(
         }
         ConfigCommand::AurHelper { mode } => {
             if !is_arch {
-                eprintln!("error: AUR is only available on Arch-based Linux distributions.");
+                eprintln_error("AUR is only available on Arch-based Linux distributions.");
                 return Ok(1);
             }
             let avail = AurHelperAvailability::probe();
             let Some(raw) = mode else {
                 let outcome = load_config(Some(cfg_path));
-                println!("current  : {}", outcome.config.general.aur_helper.as_str());
                 println!(
-                    "paru     : {}",
-                    if avail.has_paru {
-                        "installed"
-                    } else {
-                        "not installed"
-                    }
+                    "{}",
+                    fmt_kv(
+                        "",
+                        "current",
+                        9,
+                        &paint(
+                            outcome.config.general.aur_helper.as_str(),
+                            BOLD_GREEN,
+                            styled
+                        ),
+                        styled
+                    )
                 );
                 println!(
-                    "yay      : {}",
-                    if avail.has_yay {
-                        "installed"
-                    } else {
-                        "not installed"
-                    }
+                    "{}",
+                    fmt_kv(
+                        "",
+                        "paru",
+                        9,
+                        &if avail.has_paru {
+                            fmt_status("installed", Tone::Ok, styled)
+                        } else {
+                            fmt_status("not installed", Tone::Muted, styled)
+                        },
+                        styled
+                    )
                 );
-                println!("choices  : auto, paru, yay, none");
+                println!(
+                    "{}",
+                    fmt_kv(
+                        "",
+                        "yay",
+                        9,
+                        &if avail.has_yay {
+                            fmt_status("installed", Tone::Ok, styled)
+                        } else {
+                            fmt_status("not installed", Tone::Muted, styled)
+                        },
+                        styled
+                    )
+                );
+                println!(
+                    "{}",
+                    fmt_kv(
+                        "",
+                        "choices",
+                        9,
+                        &paint("auto, paru, yay, none", CYAN, styled),
+                        styled
+                    )
+                );
                 return Ok(0);
             };
             let Some(parsed) = AurHelperMode::parse(&raw) else {
-                eprintln!("error: invalid AUR helper '{raw}' (expected: auto, paru, yay, or none)");
+                eprintln_error(&format!(
+                    "invalid AUR helper '{raw}' (expected: auto, paru, yay, or none)"
+                ));
                 return Ok(2);
             };
             save_aur_helper_preference(cfg_path, parsed).map_err(|e| color_eyre::eyre::eyre!(e))?;
             println!(
-                "Saved aur_helper = \"{}\" to {}",
-                parsed.as_str(),
-                cfg_path.display()
+                "{}",
+                crate::cli_style::fmt_ok_line(
+                    &format!(
+                        "Saved aur_helper = \"{}\" to {}",
+                        paint(parsed.as_str(), BOLD_GREEN, styled),
+                        paint(&cfg_path.display().to_string(), CYAN, styled)
+                    ),
+                    styled
+                )
             );
             if parsed == AurHelperMode::Paru && !avail.has_paru {
-                println!("note: paru is not currently installed.");
+                println!(
+                    "{}",
+                    fmt_note_line("paru is not currently installed.", styled)
+                );
             } else if parsed == AurHelperMode::Yay && !avail.has_yay {
-                println!("note: yay is not currently installed.");
+                println!(
+                    "{}",
+                    fmt_note_line("yay is not currently installed.", styled)
+                );
             }
             Ok(0)
         }
@@ -763,14 +987,14 @@ fn native_files_cmd(backends: &HostBackends, package: &str) -> Option<(&'static 
 
 fn list_flatpak_files(app_id: &str, also_tried_native: bool) -> color_eyre::Result<i32> {
     if app_id.is_empty() || app_id.starts_with('-') {
-        eprintln!(
-            "error: invalid Flatpak app ID '{app_id}' (expected a reverse-DNS ID such as com.github.tchx84.Flatseal, not starting with '-')."
-        );
+        eprintln_error(&format!(
+            "invalid Flatpak app ID '{app_id}' (expected a reverse-DNS ID such as com.github.tchx84.Flatseal, not starting with '-')."
+        ));
         return Ok(2);
     }
     let Some(flatpak) = find_in_path("flatpak") else {
-        eprintln!(
-            "error: Flatpak is not installed (or 'flatpak' is not in PATH). Run 'rig setup' to install it."
+        eprintln_error(
+            "Flatpak is not installed (or 'flatpak' is not in PATH). Run 'rig setup' to install it.",
         );
         return Ok(1);
     };
@@ -784,25 +1008,27 @@ fn list_flatpak_files(app_id: &str, also_tried_native: bool) -> color_eyre::Resu
         let trimmed = stderr.trim();
         if trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("not installed") {
             if also_tried_native {
-                eprintln!(
-                    "error: '{app_id}' is not installed as a native package or Flatpak app. Run 'rig info {app_id}' to check available sources."
-                );
+                eprintln_error(&format!(
+                    "'{app_id}' is not installed as a native package or Flatpak app. Run 'rig info {app_id}' to check available sources."
+                ));
             } else {
-                eprintln!(
-                    "error: Flatpak app '{app_id}' is not installed. Run 'rig list --all --installed' to see installed apps, or 'rig info flatpak/{app_id}' to inspect it before installing."
-                );
+                eprintln_error(&format!(
+                    "Flatpak app '{app_id}' is not installed. Run 'rig list --all --installed' to see installed apps, or 'rig info flatpak/{app_id}' to inspect it before installing."
+                ));
             }
         } else {
-            eprintln!("error: failed to inspect Flatpak app '{app_id}': {trimmed}");
+            eprintln_error(&format!(
+                "failed to inspect Flatpak app '{app_id}': {trimmed}"
+            ));
         }
         return Ok(1);
     }
     let loc_raw = String::from_utf8_lossy(&out.stdout);
     let loc = loc_raw.trim();
     if loc.is_empty() {
-        eprintln!(
-            "error: Flatpak did not report an install location for '{app_id}'. Check 'flatpak info {app_id}'."
-        );
+        eprintln_error(&format!(
+            "Flatpak did not report an install location for '{app_id}'. Check 'flatpak info {app_id}'."
+        ));
         return Ok(1);
     }
     let root = Path::new(loc);
@@ -850,19 +1076,19 @@ pub fn run_cli_files(backends: &HostBackends, package: &str) -> color_eyre::Resu
     let route = classify_target_route(package, backends.flatpak.is_some());
     match route {
         TargetRoute::EmptyPrefix(prefix) => {
-            eprintln!("error: {}", empty_prefix_error(prefix, "files"));
+            eprintln_error(&empty_prefix_error(prefix, "files"));
             Ok(2)
         }
         TargetRoute::Flatpak(id) => list_flatpak_files(id, false),
         TargetRoute::Snap(name) => {
             if find_in_path("snap").is_none() {
-                eprintln!(
-                    "error: Snap is not installed (or 'snap' is not in PATH); cannot inspect files for 'snap/{name}'."
-                );
+                eprintln_error(&format!(
+                    "Snap is not installed (or 'snap' is not in PATH); cannot inspect files for 'snap/{name}'."
+                ));
             } else {
-                eprintln!(
-                    "error: Snap does not provide a single-command file list for 'snap/{name}' (inspect /snap/{name}/current directly)."
-                );
+                eprintln_error(&format!(
+                    "Snap does not provide a single-command file list for 'snap/{name}' (inspect /snap/{name}/current directly)."
+                ));
             }
             Ok(1)
         }
@@ -884,17 +1110,17 @@ pub fn run_cli_files(backends: &HostBackends, package: &str) -> color_eyre::Resu
         }
         TargetRoute::Aur(name) => {
             if backends.arch.is_none() {
-                eprintln!(
-                    "error: AUR packages ('aur/{name}') are only available on Arch-based Linux distributions."
-                );
+                eprintln_error(&format!(
+                    "AUR packages ('aur/{name}') are only available on Arch-based Linux distributions."
+                ));
                 return Ok(1);
             }
             let Some((bin, args)) = native_files_cmd(backends, name) else {
-                eprintln!("error: no supported native package manager was detected on this host.");
+                eprintln_error("no supported native package manager was detected on this host.");
                 return Ok(1);
             };
             let Some(path) = find_in_path(bin) else {
-                eprintln!("error: required command '{bin}' was not found in PATH.");
+                eprintln_error(&format!("required command '{bin}' was not found in PATH."));
                 return Ok(1);
             };
             let status = Command::new(path).args(args).status()?;
@@ -902,11 +1128,11 @@ pub fn run_cli_files(backends: &HostBackends, package: &str) -> color_eyre::Resu
         }
         TargetRoute::Default(name) => {
             let Some((bin, args)) = native_files_cmd(backends, name) else {
-                eprintln!("error: no supported native package manager was detected on this host.");
+                eprintln_error("no supported native package manager was detected on this host.");
                 return Ok(1);
             };
             let Some(path) = find_in_path(bin) else {
-                eprintln!("error: required command '{bin}' was not found in PATH.");
+                eprintln_error(&format!("required command '{bin}' was not found in PATH."));
                 return Ok(1);
             };
             let status = Command::new(path).args(args).status()?;
@@ -926,11 +1152,11 @@ pub fn run_cli_owns(backends: &HostBackends, target_path: &str) -> color_eyre::R
     } else if backends.apk.is_some() {
         ("apk", vec!["info", "--who-owns", target_path])
     } else {
-        eprintln!("error: no supported native backend available");
+        eprintln_error("no supported native backend available");
         return Ok(1);
     };
     let Some(path) = find_in_path(bin) else {
-        eprintln!("error: {bin} not found in PATH");
+        eprintln_error(&format!("{bin} not found in PATH"));
         return Ok(1);
     };
     let status = Command::new(path).args(args).status()?;
@@ -992,25 +1218,33 @@ pub async fn run_cli_clean(
                 .unwrap_or_else(|| PathBuf::from("/var/cache/pacman/pkg"));
             let bytes = dir_regular_file_bytes(&cache_dir, Some(".pkg.tar.zst"))
                 .saturating_add(dir_regular_file_bytes(&cache_dir, Some(".pkg.tar.xz")));
+            let styled = stdout_styled();
             println!(
-                "Package cache ({}): {}",
-                cache_dir.display(),
-                format_bytes_iec(rig_core::ByteSize(bytes))
+                "{}: {}",
+                fmt_heading(&format!("Package cache ({})", cache_dir.display()), styled),
+                paint(&format_bytes_iec(rig_core::ByteSize(bytes)), CYAN, styled)
             );
             if !dry_run {
                 let Some(paccache) = find_in_path("paccache") else {
                     println!(
-                        "note: paccache (pacman-contrib) is not installed; skipping cache prune."
+                        "{}",
+                        fmt_note_line(
+                            "paccache (pacman-contrib) is not installed; skipping cache prune.",
+                            styled
+                        )
                     );
                     return Ok(0);
                 };
                 if !yes && io::stdin().is_terminal() {
-                    eprint!("Run paccache -r? [y/N] ");
+                    eprint!(
+                        "{}",
+                        fmt_prompt("Run paccache -r?", "[y/N]", stderr_styled())
+                    );
                     let _ = io::stderr().flush();
                     let mut ans = String::new();
                     io::stdin().lock().read_line(&mut ans)?;
                     if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                        println!("Cancelled.");
+                        println!("{}", fmt_cancelled(styled));
                         return Ok(10);
                     }
                 }
@@ -1036,9 +1270,11 @@ pub async fn run_cli_clean(
             }
         } else if backends.apt.is_some() {
             let bytes = dir_regular_file_bytes(Path::new("/var/cache/apt/archives"), Some(".deb"));
+            let styled = stdout_styled();
             println!(
-                "APT cache (/var/cache/apt/archives): {}",
-                format_bytes_iec(rig_core::ByteSize(bytes))
+                "{}: {}",
+                fmt_heading("APT cache (/var/cache/apt/archives)", styled),
+                paint(&format_bytes_iec(rig_core::ByteSize(bytes)), CYAN, styled)
             );
             if !dry_run && (yes || confirm_simple("Run apt-get clean?")?) {
                 let cmd = CommandSpec {
@@ -1068,10 +1304,11 @@ pub async fn run_cli_clean(
                 Path::new("/var/cache/dnf")
             };
             let bytes = dir_regular_file_bytes(cache_dir, None);
+            let styled = stdout_styled();
             println!(
-                "DNF cache ({}): {}",
-                cache_dir.display(),
-                format_bytes_iec(rig_core::ByteSize(bytes))
+                "{}: {}",
+                fmt_heading(&format!("DNF cache ({})", cache_dir.display()), styled),
+                paint(&format_bytes_iec(rig_core::ByteSize(bytes)), CYAN, styled)
             );
             if !dry_run && (yes || confirm_simple("Run dnf clean all?")?) {
                 let cmd = CommandSpec {
@@ -1108,17 +1345,21 @@ pub async fn run_cli_clean(
             .filter(|p| p.installed && p.orphan)
             .map(|p| p.key.clone())
             .collect();
+        let styled = stdout_styled();
         if orphans.is_empty() {
-            println!("No orphan packages found.");
+            println!(
+                "{}",
+                crate::cli_style::fmt_ok_line("No orphan packages found.", styled)
+            );
         } else {
             println!(
-                "Orphan packages ({}): {}",
-                orphans.len(),
+                "{}: {}",
+                fmt_heading(&format!("Orphan packages ({})", orphans.len()), styled),
                 orphans
                     .iter()
-                    .map(|k| k.name.as_str())
+                    .map(|k| paint(&k.name, BOLD_YELLOW, styled))
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(&paint(", ", DIM, styled))
             );
             if !dry_run {
                 let opts = CliTxOpts {
@@ -1172,7 +1413,7 @@ fn confirm_simple(prompt: &str) -> color_eyre::Result<bool> {
     if !io::stdin().is_terminal() {
         return Ok(false);
     }
-    eprint!("{prompt} [y/N] ");
+    eprint!("{}", fmt_prompt(prompt, "[y/N]", stderr_styled()));
     let _ = io::stderr().flush();
     let mut ans = String::new();
     io::stdin().lock().read_line(&mut ans)?;
