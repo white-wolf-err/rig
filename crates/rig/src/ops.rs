@@ -18,8 +18,9 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog_service::{
-    CliTxOpts, HostBackends, load_or_sync_catalog, run_cli_non_arch_tx, run_cli_tx,
-    spawn_and_stream_pty, wrap_command_with_privilege,
+    CliTxOpts, HostBackends, TargetRoute, classify_target_route, empty_prefix_error,
+    load_or_sync_catalog, run_cli_non_arch_tx, run_cli_tx, spawn_and_stream_pty,
+    wrap_command_with_privilege,
 };
 use crate::cli::ConfigCommand;
 use crate::config_io::{load_config, save_aur_helper_preference};
@@ -737,26 +738,181 @@ pub fn run_cli_config(
     }
 }
 
-/// Prints files owned by `package` (`U-02`).
-pub fn run_cli_files(backends: &HostBackends, package: &str) -> color_eyre::Result<i32> {
-    let (bin, args): (&str, Vec<&str>) = if backends.arch.is_some() {
-        ("pacman", vec!["-Ql", "--", package])
+fn native_files_cmd(backends: &HostBackends, package: &str) -> Option<(&'static str, Vec<String>)> {
+    if backends.arch.is_some() {
+        Some((
+            "pacman",
+            vec!["-Ql".to_owned(), "--".to_owned(), package.to_owned()],
+        ))
     } else if backends.apt.is_some() {
-        ("dpkg", vec!["-L", "--", package])
+        Some((
+            "dpkg",
+            vec!["-L".to_owned(), "--".to_owned(), package.to_owned()],
+        ))
     } else if backends.dnf.is_some() || backends.zypper.is_some() {
-        ("rpm", vec!["-ql", package])
+        Some(("rpm", vec!["-ql".to_owned(), package.to_owned()]))
     } else if backends.apk.is_some() {
-        ("apk", vec!["info", "-L", package])
+        Some((
+            "apk",
+            vec!["info".to_owned(), "-L".to_owned(), package.to_owned()],
+        ))
     } else {
-        eprintln!("error: no supported native backend available");
+        None
+    }
+}
+
+fn list_flatpak_files(app_id: &str, also_tried_native: bool) -> color_eyre::Result<i32> {
+    if app_id.is_empty() || app_id.starts_with('-') {
+        eprintln!(
+            "error: invalid Flatpak app ID '{app_id}' (expected a reverse-DNS ID such as com.github.tchx84.Flatseal, not starting with '-')."
+        );
+        return Ok(2);
+    }
+    let Some(flatpak) = find_in_path("flatpak") else {
+        eprintln!(
+            "error: Flatpak is not installed (or 'flatpak' is not in PATH). Run 'rig setup' to install it."
+        );
         return Ok(1);
     };
-    let Some(path) = find_in_path(bin) else {
-        eprintln!("error: {bin} not found in PATH");
+    let out = Command::new(flatpak)
+        .args(["info", "--show-location", app_id])
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let trimmed = stderr.trim();
+        if trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("not installed") {
+            if also_tried_native {
+                eprintln!(
+                    "error: '{app_id}' is not installed as a native package or Flatpak app. Run 'rig info {app_id}' to check available sources."
+                );
+            } else {
+                eprintln!(
+                    "error: Flatpak app '{app_id}' is not installed. Run 'rig list --all --installed' to see installed apps, or 'rig info flatpak/{app_id}' to inspect it before installing."
+                );
+            }
+        } else {
+            eprintln!("error: failed to inspect Flatpak app '{app_id}': {trimmed}");
+        }
         return Ok(1);
+    }
+    let loc_raw = String::from_utf8_lossy(&out.stdout);
+    let loc = loc_raw.trim();
+    if loc.is_empty() {
+        eprintln!(
+            "error: Flatpak did not report an install location for '{app_id}'. Check 'flatpak info {app_id}'."
+        );
+        return Ok(1);
+    }
+    let root = Path::new(loc);
+    let scan_root = {
+        let files_dir = root.join("files");
+        if files_dir.is_dir() {
+            files_dir
+        } else {
+            root.to_path_buf()
+        }
     };
-    let status = Command::new(path).args(args).status()?;
-    Ok(status.code().unwrap_or(1))
+    let mut stack = vec![scan_root];
+    let mut entries = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let path = item.path();
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else {
+                entries.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    entries.sort_unstable();
+    let mut stdout = io::stdout().lock();
+    for line in entries {
+        if let Err(err) = writeln!(stdout, "{line}")
+            && err.kind() == io::ErrorKind::BrokenPipe
+        {
+            return Ok(0);
+        }
+    }
+    Ok(0)
+}
+
+/// Prints files owned by `package` (`U-02`), auto-routing `aur/`, `flatpak/`, `snap/`,
+/// and reverse-DNS Flatpak IDs consistently with `rig info` and `rig remove`.
+pub fn run_cli_files(backends: &HostBackends, package: &str) -> color_eyre::Result<i32> {
+    let route = classify_target_route(package, backends.flatpak.is_some());
+    match route {
+        TargetRoute::EmptyPrefix(prefix) => {
+            eprintln!("error: {}", empty_prefix_error(prefix, "files"));
+            Ok(2)
+        }
+        TargetRoute::Flatpak(id) => list_flatpak_files(id, false),
+        TargetRoute::Snap(name) => {
+            if find_in_path("snap").is_none() {
+                eprintln!(
+                    "error: Snap is not installed (or 'snap' is not in PATH); cannot inspect files for 'snap/{name}'."
+                );
+            } else {
+                eprintln!(
+                    "error: Snap does not provide a single-command file list for 'snap/{name}' (inspect /snap/{name}/current directly)."
+                );
+            }
+            Ok(1)
+        }
+        TargetRoute::ReverseDnsFlatpak(id) => {
+            let mut tried_native = false;
+            if let Some((bin, args)) = native_files_cmd(backends, id)
+                && let Some(path) = find_in_path(bin)
+            {
+                tried_native = true;
+                if let Ok(out) = Command::new(path).args(&args).output()
+                    && out.status.success()
+                {
+                    let mut stdout = io::stdout().lock();
+                    let _ = stdout.write_all(&out.stdout);
+                    return Ok(0);
+                }
+            }
+            list_flatpak_files(id, tried_native)
+        }
+        TargetRoute::Aur(name) => {
+            if backends.arch.is_none() {
+                eprintln!(
+                    "error: AUR packages ('aur/{name}') are only available on Arch-based Linux distributions."
+                );
+                return Ok(1);
+            }
+            let Some((bin, args)) = native_files_cmd(backends, name) else {
+                eprintln!("error: no supported native package manager was detected on this host.");
+                return Ok(1);
+            };
+            let Some(path) = find_in_path(bin) else {
+                eprintln!("error: required command '{bin}' was not found in PATH.");
+                return Ok(1);
+            };
+            let status = Command::new(path).args(args).status()?;
+            Ok(status.code().unwrap_or(1))
+        }
+        TargetRoute::Default(name) => {
+            let Some((bin, args)) = native_files_cmd(backends, name) else {
+                eprintln!("error: no supported native package manager was detected on this host.");
+                return Ok(1);
+            };
+            let Some(path) = find_in_path(bin) else {
+                eprintln!("error: required command '{bin}' was not found in PATH.");
+                return Ok(1);
+            };
+            let status = Command::new(path).args(args).status()?;
+            Ok(status.code().unwrap_or(1))
+        }
+    }
 }
 
 /// Prints which installed package owns `target_path` (`U-02`).

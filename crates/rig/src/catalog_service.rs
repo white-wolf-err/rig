@@ -933,10 +933,171 @@ pub(crate) fn print_pkg_detail(key: &PkgKey, detail: rig_core::PkgDetail) {
     print_list("Replaces", &detail.replaces);
 }
 
+/// Shared prefix/ID auto-routing across `rig info`, `rig remove`, and `rig files`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetRoute<'a> {
+    Aur(&'a str),
+    Flatpak(&'a str),
+    Snap(&'a str),
+    ReverseDnsFlatpak(&'a str),
+    EmptyPrefix(&'static str),
+    Default(&'a str),
+}
+
+/// Returns a clear, actionable message for a bare source prefix (`aur/`, `flatpak/`, `snap/`).
+#[must_use]
+pub(crate) fn empty_prefix_error(prefix: &str, subcmd: &str) -> String {
+    match prefix {
+        "aur" => format!("missing package name after 'aur/' (example: rig {subcmd} aur/paru)"),
+        "flatpak" => format!(
+            "missing Flatpak app ID after 'flatpak/' (example: rig {subcmd} flatpak/com.github.tchx84.Flatseal)"
+        ),
+        "snap" => {
+            format!("missing Snap package name after 'snap/' (example: rig {subcmd} snap/vlc)")
+        }
+        other => format!("missing package name after '{other}/'"),
+    }
+}
+
+/// Returns `true` when backend stderr/error text indicates the package does not exist
+/// across `pacman`, `apt-cache`, `dnf`, `zypper`, and `apk`.
+#[must_use]
+pub(crate) fn is_pkg_not_found_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("no packages found")
+        || lower.contains("no match for argument")
+        || lower.contains("no matching items")
+}
+
+/// Validates routed/mixed `rig remove` targets before touching native catalogs or running
+/// any transaction. Returns `Ok(needs_native_catalog)`.
+pub(crate) fn validate_remove_all_targets(
+    packages: &[String],
+    has_flatpak: bool,
+) -> Result<bool, String> {
+    let mut missing_flatpak = Vec::new();
+    let mut needs_native_catalog = false;
+    for raw in packages {
+        match classify_target_route(raw, has_flatpak) {
+            TargetRoute::EmptyPrefix(prefix) => {
+                return Err(empty_prefix_error(prefix, "remove"));
+            }
+            TargetRoute::Snap(name) => {
+                return Err(format!(
+                    "Removing 'snap/{name}' via routed/mixed 'rig remove' is not supported yet. Run 'snap remove {name}' directly."
+                ));
+            }
+            TargetRoute::Flatpak(app_id) => {
+                if !has_flatpak {
+                    missing_flatpak.push(app_id);
+                }
+            }
+            TargetRoute::Aur(_) | TargetRoute::ReverseDnsFlatpak(_) | TargetRoute::Default(_) => {
+                needs_native_catalog = true;
+            }
+        }
+    }
+    if !missing_flatpak.is_empty() {
+        return Err(format!(
+            "Flatpak is not installed on this system; cannot remove: {}. Run 'rig setup' to install Flatpak, or omit the 'flatpak/' prefix for native packages.",
+            missing_flatpak.join(", ")
+        ));
+    }
+    Ok(needs_native_catalog)
+}
+
+/// Formats an honest "not found" error listing only the package sources actually queried.
+#[must_use]
+pub(crate) fn format_not_found_error(
+    package: &str,
+    searched: &[&str],
+    suggest_flatpak_setup: bool,
+) -> String {
+    let sources = match searched {
+        [] => "any available package source".to_owned(),
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first} or {second}"),
+        [head @ .., last] => format!("{}, or {last}", head.join(", ")),
+    };
+    if suggest_flatpak_setup {
+        format!(
+            "Package '{package}' was not found in {sources}. It looks like a Flatpak app ID, but Flatpak is not installed — run 'rig setup' to install it."
+        )
+    } else {
+        format!("Package '{package}' was not found in {sources}.")
+    }
+}
+
+/// Returns `true` when `raw` matches a Flatpak reverse-DNS App ID (`a.b.c`), rejecting
+/// versioned names (`gcc-14.2.1`, `foo.1.2`), sonames (`libstdc++.so.6`), paths, and whitespace.
+#[must_use]
+pub(crate) fn looks_like_flatpak_app_id(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.contains('/')
+        || raw.contains(".so.")
+        || raw.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let parts: Vec<&str> = raw.split('.').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    if !parts.iter().all(|p| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }) {
+        return false;
+    }
+    let first_ok = parts[0]
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic);
+    let last_ok = parts[parts.len() - 1]
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic);
+    first_ok && last_ok
+}
+
+/// Routes explicit `aur/`, `flatpak/`, `snap/` prefixes and bare reverse-DNS Flatpak IDs
+/// consistently across CLI subcommands.
+#[must_use]
+pub(crate) fn classify_target_route(raw: &str, has_flatpak: bool) -> TargetRoute<'_> {
+    if let Some(rest) = raw.strip_prefix("aur/") {
+        return if rest.is_empty() {
+            TargetRoute::EmptyPrefix("aur")
+        } else {
+            TargetRoute::Aur(rest)
+        };
+    }
+    if let Some(rest) = raw.strip_prefix("flatpak/") {
+        return if rest.is_empty() {
+            TargetRoute::EmptyPrefix("flatpak")
+        } else {
+            TargetRoute::Flatpak(rest)
+        };
+    }
+    if let Some(rest) = raw.strip_prefix("snap/") {
+        return if rest.is_empty() {
+            TargetRoute::EmptyPrefix("snap")
+        } else {
+            TargetRoute::Snap(rest)
+        };
+    }
+    if has_flatpak && looks_like_flatpak_app_id(raw) {
+        return TargetRoute::ReverseDnsFlatpak(raw);
+    }
+    TargetRoute::Default(raw)
+}
+
 /// Prints detailed package metadata cleanly in headless `rig info <pkg>` mode across any backend.
 pub async fn run_cli_info(
     backend: &dyn Backend,
     aur: Option<&AurBackend>,
+    has_flatpak: bool,
     stamps: Vec<SourceStamp>,
     cache_file: Option<&Path>,
     distro_id: &str,
@@ -949,10 +1110,49 @@ pub async fn run_cli_info(
         .next()
         .expect("one resolved key");
     let detail = if key.backend == BackendId::Aur {
-        let helper = aur.ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper found in $PATH"))?;
-        helper.inspect(&key, &cancel).await?
+        let helper = aur.ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "No AUR helper (paru/yay) found in PATH. Run 'rig setup' to install or configure one."
+            )
+        })?;
+        match helper.inspect(&key, &cancel).await {
+            Ok(d) => d,
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled.into()),
+            Err(err) => {
+                let msg = err.to_string();
+                if is_pkg_not_found_msg(&msg) {
+                    return Err(color_eyre::eyre::eyre!(
+                        "Package '{package}' was not found in the AUR."
+                    ));
+                }
+                return Err(color_eyre::eyre::eyre!(
+                    "Could not inspect AUR package '{package}': {msg}"
+                ));
+            }
+        }
     } else {
-        backend.inspect(&key, &cancel).await?
+        match backend.inspect(&key, &cancel).await {
+            Ok(d) => d,
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled.into()),
+            Err(err) => {
+                let msg = err.to_string();
+                if is_pkg_not_found_msg(&msg) {
+                    if !has_flatpak && looks_like_flatpak_app_id(package) {
+                        return Err(color_eyre::eyre::eyre!(format_not_found_error(
+                            package,
+                            &["official repos"],
+                            true,
+                        )));
+                    }
+                    return Err(color_eyre::eyre::eyre!(
+                        "Package '{package}' was not found in official repos. Run 'rig info --all {package}' to search all enabled sources."
+                    ));
+                }
+                return Err(color_eyre::eyre::eyre!(
+                    "Could not inspect package '{package}': {msg}"
+                ));
+            }
+        }
     };
 
     print_pkg_detail(&key, detail);

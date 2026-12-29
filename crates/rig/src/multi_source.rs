@@ -14,11 +14,13 @@ use rig_tui::{ChipFilter, NucleoSearchEngine, SearchEngine};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog_service::{
-    CachedAurHit, CliListOpts, CliTxOpts, CliTxOutcome, HostBackends, LockDecision,
-    confirm_cli_plan, evaluate_lock, format_plan_marker_label, load_aur_catalog_cli,
-    load_or_sync_catalog, lookup_aur_cached, print_pkg_detail, print_plan_summary,
-    protected_targets_for_plan, resolve_pkg_keys, run_cli_non_arch_tx, run_cli_tx,
-    spawn_and_stream_pty, try_load_warm_catalog, wrap_command_with_privilege,
+    CachedAurHit, CliListOpts, CliTxOpts, CliTxOutcome, HostBackends, LockDecision, TargetRoute,
+    classify_target_route, confirm_cli_plan, empty_prefix_error, evaluate_lock,
+    format_not_found_error, format_plan_marker_label, is_pkg_not_found_msg, load_aur_catalog_cli,
+    load_or_sync_catalog, looks_like_flatpak_app_id, lookup_aur_cached, print_pkg_detail,
+    print_plan_summary, protected_targets_for_plan, resolve_pkg_keys, run_cli_non_arch_tx,
+    run_cli_tx, spawn_and_stream_pty, try_load_warm_catalog, validate_remove_all_targets,
+    wrap_command_with_privilege,
 };
 use crate::cli::CompletionShell;
 
@@ -770,7 +772,22 @@ pub async fn run_cli_info_aur(
     }
     let cancel = CancellationToken::new();
     let key = PkgKey::new(BackendId::Aur, "aur", PkgScope::System, name);
-    let detail = aur.inspect(&key, &cancel).await?;
+    let detail = match aur.inspect(&key, &cancel).await {
+        Ok(detail) => detail,
+        Err(BackendError::Cancelled) => return Err(BackendError::Cancelled.into()),
+        Err(err) => {
+            let msg = err.to_string();
+            if is_pkg_not_found_msg(&msg) {
+                return Err(color_eyre::eyre::eyre!(
+                    "Package '{name}' was not found in the AUR. Run 'rig info --all {name}' to search all enabled sources."
+                ));
+            }
+            return Err(color_eyre::eyre::eyre!(
+                "Could not inspect AUR package '{name}': {}",
+                msg.strip_prefix("backend command failed: ").unwrap_or(&msg)
+            ));
+        }
+    };
     print_pkg_detail(&key, detail);
     Ok(())
 }
@@ -787,27 +804,69 @@ pub async fn run_cli_info_all(
     package: &str,
 ) -> color_eyre::Result<()> {
     let cancel = CancellationToken::new();
-    if let Some(name) = package.strip_prefix("aur/") {
-        let helper = aur.ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper found in $PATH"))?;
-        return run_cli_info_aur(helper, cache_file, name).await;
-    }
-    if let Some(rest) = package.strip_prefix("flatpak/") {
-        let fp = flatpak.ok_or_else(|| color_eyre::eyre::eyre!("flatpak is not installed"))?;
-        let key = PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, rest);
-        let detail = fp.inspect(&key, &cancel).await?;
-        print_pkg_detail(&key, detail);
-        return Ok(());
-    }
-    if let Some(rest) = package.strip_prefix("snap/") {
-        let s = snap.ok_or_else(|| color_eyre::eyre::eyre!("snap is not installed"))?;
-        let key = PkgKey::new(BackendId::Snap, "snap", PkgScope::System, rest);
-        let detail = s.inspect(&key, &cancel).await?;
-        print_pkg_detail(&key, detail);
-        return Ok(());
+    match classify_target_route(package, flatpak.is_some()) {
+        TargetRoute::EmptyPrefix(prefix) => {
+            return Err(color_eyre::eyre::eyre!(empty_prefix_error(prefix, "info")));
+        }
+        TargetRoute::Aur(name) => {
+            let helper = aur.ok_or_else(|| {
+                color_eyre::eyre::eyre!(
+                    "No AUR helper (paru/yay) found in PATH. Run 'rig setup' to install or configure one."
+                )
+            })?;
+            return run_cli_info_aur(helper, cache_file, name).await;
+        }
+        TargetRoute::Flatpak(rest) => {
+            let fp = flatpak.ok_or_else(|| {
+                color_eyre::eyre::eyre!(
+                    "Flatpak is not installed on this system. Run 'rig setup' to install it, or omit the 'flatpak/' prefix for native packages."
+                )
+            })?;
+            let key = PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, rest);
+            let detail = match fp.inspect(&key, &cancel).await {
+                Ok(detail) => detail,
+                Err(BackendError::Cancelled) => return Err(BackendError::Cancelled.into()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("not found in configured remotes") {
+                        return Err(color_eyre::eyre::eyre!(
+                            "Flatpak app '{rest}' was not found in configured remotes. Check the app ID spelling or run 'flatpak remotes'."
+                        ));
+                    }
+                    return Err(color_eyre::eyre::eyre!(
+                        "Could not inspect Flatpak app '{rest}': {msg}"
+                    ));
+                }
+            };
+            print_pkg_detail(&key, detail);
+            return Ok(());
+        }
+        TargetRoute::Snap(rest) => {
+            let s = snap.ok_or_else(|| {
+                color_eyre::eyre::eyre!(
+                    "Snap is not installed on this system. Install snapd to query 'snap/' packages, or omit the 'snap/' prefix for native packages."
+                )
+            })?;
+            let key = PkgKey::new(BackendId::Snap, "snap", PkgScope::System, rest);
+            let detail = match s.inspect(&key, &cancel).await {
+                Ok(detail) => detail,
+                Err(BackendError::Cancelled) => return Err(BackendError::Cancelled.into()),
+                Err(err) => {
+                    return Err(color_eyre::eyre::eyre!(
+                        "Could not inspect Snap package '{rest}': {err}"
+                    ));
+                }
+            };
+            print_pkg_detail(&key, detail);
+            return Ok(());
+        }
+        TargetRoute::ReverseDnsFlatpak(_) | TargetRoute::Default(_) => {}
     }
 
     let mut found_any = false;
+    let mut searched = Vec::new();
     if let Some(b) = primary {
+        searched.push("official repos");
         let catalog = load_or_sync_catalog(b, stamps, cache_file, distro_id, &cancel).await?;
         if let Some(pkg) = catalog
             .packages
@@ -820,17 +879,19 @@ pub async fn run_cli_info_all(
             found_any = true;
         }
     }
-    if aur.is_some()
-        && let Some(hit) = lookup_aur_cached(cache_file, package)
-    {
-        if found_any {
-            println!();
+    if aur.is_some() {
+        searched.push("AUR");
+        if let Some(hit) = lookup_aur_cached(cache_file, package) {
+            if found_any {
+                println!();
+            }
+            println!("=== AUR ===");
+            print_cached_aur_hit(&hit);
+            found_any = true;
         }
-        println!("=== AUR ===");
-        print_cached_aur_hit(&hit);
-        found_any = true;
     }
     if let Some(f) = flatpak {
+        searched.push("Flatpak");
         let key = PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, package);
         if let Ok(detail) = f.inspect(&key, &cancel).await {
             if found_any {
@@ -842,6 +903,7 @@ pub async fn run_cli_info_all(
         }
     }
     if let Some(s) = snap {
+        searched.push("Snap");
         let key = PkgKey::new(BackendId::Snap, "snap", PkgScope::System, package);
         if let Ok(detail) = s.inspect(&key, &cancel).await {
             if found_any {
@@ -861,9 +923,11 @@ pub async fn run_cli_info_all(
         }
     }
     if !found_any {
-        return Err(color_eyre::eyre::eyre!(
-            "Package '{package}' was not found in official repos, AUR, Flatpak, or Snap."
-        ));
+        return Err(color_eyre::eyre::eyre!(format_not_found_error(
+            package,
+            &searched,
+            flatpak.is_none() && looks_like_flatpak_app_id(package),
+        )));
     }
     Ok(())
 }
@@ -1608,13 +1672,20 @@ pub async fn run_cli_remove_all(
     packages: &[String],
     opts: CliTxOpts,
 ) -> color_eyre::Result<CliTxOutcome> {
+    let has_flatpak = backends.flatpak.is_some();
+    let needs_native_catalog = validate_remove_all_targets(packages, has_flatpak)
+        .map_err(|msg| color_eyre::eyre::eyre!(msg))?;
     let cancel = CancellationToken::new();
     let primary = backends.primary_backend();
-    let catalog = match &primary {
-        Some(b) => {
-            Some(load_or_sync_catalog(b.as_ref(), stamps, cache_file, distro_id, &cancel).await?)
+    let catalog = if needs_native_catalog {
+        match &primary {
+            Some(b) => Some(
+                load_or_sync_catalog(b.as_ref(), stamps, cache_file, distro_id, &cancel).await?,
+            ),
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
     let fp_installed = match &backends.flatpak {
         Some(f) => f
@@ -1628,27 +1699,40 @@ pub async fn run_cli_remove_all(
     let mut native_rm = Vec::new();
     let mut fp_rm = Vec::new();
     for raw in packages {
-        if let Some(app_id) = raw.strip_prefix("flatpak/") {
-            if let Some(pkg) = fp_installed.iter().find(|p| p.key.name == app_id) {
-                fp_rm.push(pkg.key.clone());
-            } else {
-                fp_rm.push(PkgKey::new(
-                    BackendId::Flatpak,
-                    "flatpak",
-                    PkgScope::System,
-                    app_id,
+        match classify_target_route(raw, backends.flatpak.is_some()) {
+            TargetRoute::EmptyPrefix(prefix) => {
+                return Err(color_eyre::eyre::eyre!(empty_prefix_error(
+                    prefix, "remove"
+                )));
+            }
+            TargetRoute::Flatpak(app_id) => {
+                if let Some(pkg) = fp_installed.iter().find(|p| p.key.name == app_id) {
+                    fp_rm.push(pkg.key.clone());
+                } else {
+                    fp_rm.push(PkgKey::new(
+                        BackendId::Flatpak,
+                        "flatpak",
+                        PkgScope::System,
+                        app_id,
+                    ));
+                }
+                continue;
+            }
+            TargetRoute::Snap(name) => {
+                return Err(color_eyre::eyre::eyre!(
+                    "Removing 'snap/{name}' via routed/mixed 'rig remove' is not supported yet. Run 'snap remove {name}' directly."
                 ));
             }
-            continue;
-        }
-        if let Some(name) = raw.strip_prefix("aur/") {
-            native_rm.push(PkgKey::new(
-                BackendId::Arch,
-                "local",
-                PkgScope::System,
-                name,
-            ));
-            continue;
+            TargetRoute::Aur(name) => {
+                native_rm.push(PkgKey::new(
+                    BackendId::Arch,
+                    "local",
+                    PkgScope::System,
+                    name,
+                ));
+                continue;
+            }
+            TargetRoute::ReverseDnsFlatpak(_) | TargetRoute::Default(_) => {}
         }
         if let Some(cat) = &catalog
             && cat
@@ -1724,7 +1808,11 @@ pub async fn run_cli_remove_all(
             )
             .await?
         } else {
-            CliTxOutcome::skipped(0)
+            let names: Vec<&str> = native_rm.iter().map(|k| k.name.as_str()).collect();
+            return Err(color_eyre::eyre::eyre!(
+                "Mixed/routed removal for this distro's native package manager is not supported yet (packages: {}). Run 'rig remove <native-pkgs>' and 'rig remove flatpak/<id>' separately.",
+                names.join(", ")
+            ));
         };
         exit_code = outcome.exit_code;
         executed |= outcome.executed;
@@ -1735,9 +1823,14 @@ pub async fn run_cli_remove_all(
             });
         }
     }
-    if !fp_rm.is_empty()
-        && let Some(fp) = &backends.flatpak
-    {
+    if !fp_rm.is_empty() {
+        let Some(fp) = &backends.flatpak else {
+            let names: Vec<&str> = fp_rm.iter().map(|k| k.name.as_str()).collect();
+            return Err(color_eyre::eyre::eyre!(
+                "Flatpak is not installed on this system; cannot remove: {}. Run 'rig setup' to install Flatpak, or omit the 'flatpak/' prefix for native packages.",
+                names.join(", ")
+            ));
+        };
         let outcome = run_cli_flatpak_tx(
             fp,
             state_dir,

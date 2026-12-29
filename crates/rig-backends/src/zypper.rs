@@ -185,6 +185,12 @@ impl Backend for ZypperBackend {
             key.name.to_string(),
         ];
         let out = run_capture(&self.cfg.zypper_bin, &args, ZYPPER_OK_CODES, cancel).await?;
+        if zypper_info_not_found(&out.stdout) {
+            return Err(BackendError::Command(format!(
+                "package '{}' was not found",
+                key.name
+            )));
+        }
         Ok(parse_zypper_info(&out.stdout))
     }
 
@@ -399,6 +405,17 @@ pub fn parse_zypper_updates_xml(xml: &str) -> BTreeMap<String, CompactString> {
     map
 }
 
+/// Returns `true` when `zypper info` reports a missing package (which can still exit `106`
+/// when repositories are skipped offline).
+#[must_use]
+pub fn zypper_info_not_found(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let t = line.trim();
+        t.eq_ignore_ascii_case("No matching items found.")
+            || (t.starts_with("package '") && t.ends_with("' not found."))
+    })
+}
+
 #[must_use]
 pub fn parse_zypper_info(raw: &str) -> PkgDetail {
     let mut detail = PkgDetail::default();
@@ -581,6 +598,12 @@ mod tests {
         assert_eq!(plan.to_install[0].name, "figlet");
         assert_eq!(plan.download_size, Some(rig_core::ByteSize(2_999_052)));
         assert_eq!(plan.installed_size_delta, Some(78_842_067));
+
+        let missing = "Loading repository data...\nReading installed packages...\n\n\npackage 'com.example.App' not found.\nNo matching items found.\n";
+        assert!(zypper_info_not_found(missing));
+        assert!(!zypper_info_not_found(
+            "Repository : repo-oss\nName : bash\nDescription :\n    Handles package 'x' not found. errors cleanly\n"
+        ));
     }
 
     #[tokio::test]

@@ -727,3 +727,137 @@ fn lookup_aur_cached_reads_rkyv_cache_without_network() {
     assert!(!hit.installed);
     assert!(lookup_aur_cached(Some(&main_cache), "missing-pkg").is_none());
 }
+
+#[test]
+fn classify_target_route_handles_prefixes_reverse_dns_and_rejects_versions() {
+    assert_eq!(
+        classify_target_route("aur/paru", true),
+        TargetRoute::Aur("paru")
+    );
+    assert_eq!(
+        classify_target_route("flatpak/com.github.tchx84.Flatseal", false),
+        TargetRoute::Flatpak("com.github.tchx84.Flatseal")
+    );
+    assert_eq!(
+        classify_target_route("snap/vlc", false),
+        TargetRoute::Snap("vlc")
+    );
+    assert_eq!(
+        classify_target_route("org.nickvision.tubeconverter", true),
+        TargetRoute::ReverseDnsFlatpak("org.nickvision.tubeconverter")
+    );
+    assert_eq!(
+        classify_target_route("org.nickvision.tubeconverter", false),
+        TargetRoute::Default("org.nickvision.tubeconverter")
+    );
+    assert_eq!(
+        classify_target_route("ai.lmstudio.lm-studio", true),
+        TargetRoute::ReverseDnsFlatpak("ai.lmstudio.lm-studio")
+    );
+    assert_eq!(
+        classify_target_route("net.pcsx2.PCSX2", true),
+        TargetRoute::ReverseDnsFlatpak("net.pcsx2.PCSX2")
+    );
+    assert_eq!(
+        classify_target_route("aur/", true),
+        TargetRoute::EmptyPrefix("aur")
+    );
+    assert_eq!(
+        classify_target_route("flatpak/", true),
+        TargetRoute::EmptyPrefix("flatpak")
+    );
+    assert_eq!(
+        classify_target_route("snap/", true),
+        TargetRoute::EmptyPrefix("snap")
+    );
+    for plain in [
+        "libstdc++.so.6",
+        "libfoo.so.6",
+        "gcc-14.2.1",
+        "foo.1.2",
+        "ripgrep",
+        "cachyos-v3/ripgrep",
+        "org.bad app",
+    ] {
+        assert_eq!(
+            classify_target_route(plain, true),
+            TargetRoute::Default(plain),
+            "unexpected route for {plain:?}"
+        );
+    }
+}
+
+#[test]
+fn semantic_routing_error_messages_are_honest_and_actionable() {
+    assert_eq!(
+        empty_prefix_error("flatpak", "info"),
+        "missing Flatpak app ID after 'flatpak/' (example: rig info flatpak/com.github.tchx84.Flatseal)"
+    );
+    assert_eq!(
+        empty_prefix_error("aur", "files"),
+        "missing package name after 'aur/' (example: rig files aur/paru)"
+    );
+    assert_eq!(
+        empty_prefix_error("snap", "remove"),
+        "missing Snap package name after 'snap/' (example: rig remove snap/vlc)"
+    );
+
+    assert_eq!(
+        format_not_found_error("foo", &["official repos"], false),
+        "Package 'foo' was not found in official repos."
+    );
+    assert_eq!(
+        format_not_found_error("foo", &["official repos", "AUR"], false),
+        "Package 'foo' was not found in official repos or AUR."
+    );
+    assert_eq!(
+        format_not_found_error("foo", &["official repos", "AUR", "Flatpak"], false),
+        "Package 'foo' was not found in official repos, AUR, or Flatpak."
+    );
+    assert_eq!(
+        format_not_found_error("com.example.App", &["official repos"], true),
+        "Package 'com.example.App' was not found in official repos. It looks like a Flatpak app ID, but Flatpak is not installed — run 'rig setup' to install it."
+    );
+
+    // Not-found classification across pacman, apt-cache, dnf, zypper.
+    assert!(is_pkg_not_found_msg("error: package 'foo' was not found"));
+    assert!(is_pkg_not_found_msg(
+        "backend command failed: /usr/bin/apt-cache [\"show\"] exited with 100: E: No packages found"
+    ));
+    assert!(is_pkg_not_found_msg("No match for argument: foo"));
+    assert!(is_pkg_not_found_msg("No matching items found."));
+    assert!(!is_pkg_not_found_msg(
+        "network error: could not resolve host"
+    ));
+
+    // Fail-fast remove target validation.
+    assert_eq!(
+        validate_remove_all_targets(&["flatpak/com.example.App".to_owned()], true),
+        Ok(false)
+    );
+    assert_eq!(
+        validate_remove_all_targets(
+            &["flatpak/com.example.App".to_owned(), "bash".to_owned()],
+            true
+        ),
+        Ok(true)
+    );
+    assert!(
+        validate_remove_all_targets(
+            &["flatpak/com.example.App".to_owned(), "bash".to_owned()],
+            false
+        )
+        .unwrap_err()
+        .contains("Flatpak is not installed")
+    );
+    assert!(
+        validate_remove_all_targets(&["snap/vlc".to_owned()], true)
+            .unwrap_err()
+            .contains("snap remove vlc")
+    );
+    assert!(
+        validate_remove_all_targets(&["flatpak/".to_owned()], true)
+            .unwrap_err()
+            .contains("missing Flatpak app ID")
+    );
+}

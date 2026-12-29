@@ -29,8 +29,9 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
 use crate::catalog_service::{
-    CliListOpts, CliTxOpts, HostBackends, is_arch_host, resolve_pkg_keys, run_cli_aur_search,
-    run_cli_complete, run_cli_info, run_cli_list, run_cli_non_arch_tx, run_cli_search, run_cli_tx,
+    CliListOpts, CliTxOpts, HostBackends, TargetRoute, classify_target_route, empty_prefix_error,
+    is_arch_host, resolve_pkg_keys, run_cli_aur_search, run_cli_complete, run_cli_info,
+    run_cli_list, run_cli_non_arch_tx, run_cli_search, run_cli_tx,
 };
 use crate::cli::{Commands, HostCliProfile, parse_cli};
 use crate::config_io::{load_config, load_custom_themes};
@@ -322,9 +323,21 @@ async fn async_main(
                     | Commands::Remove { aur: true, .. }
                     | Commands::Update { aur: true, .. }
             )
+        )
+        || matches!(
+            &cli.command,
+            Some(Commands::Info { package, .. } | Commands::Files { package })
+                if package.starts_with("aur/")
+        )
+        || matches!(
+            &cli.command,
+            Some(Commands::Remove { packages, .. })
+                if packages.iter().any(|p| p.starts_with("aur/"))
         );
     if aur_requested && !is_arch {
-        eprintln!("error: AUR is only available on Arch-based Linux distributions.");
+        eprintln!(
+            "error: AUR packages ('aur/...') and --aur are only available on Arch-based Linux distributions."
+        );
         std::process::exit(1);
     }
 
@@ -536,7 +549,21 @@ async fn async_main(
             package,
             ..
         }) => {
-            if all {
+            let route = classify_target_route(&package, host_backends.flatpak.is_some());
+            if let TargetRoute::EmptyPrefix(prefix) = route {
+                eprintln!("error: {}", empty_prefix_error(prefix, "info"));
+                std::process::exit(2);
+            }
+            let auto_multi_info = !all
+                && !aur_only
+                && matches!(
+                    route,
+                    TargetRoute::Aur(_)
+                        | TargetRoute::Flatpak(_)
+                        | TargetRoute::Snap(_)
+                        | TargetRoute::ReverseDnsFlatpak(_)
+                );
+            let info_result = if all || auto_multi_info {
                 let primary = host_backends.primary_backend();
                 let stamps = host_backends.primary_source_stamps();
                 run_cli_info_all(
@@ -549,26 +576,40 @@ async fn async_main(
                     &distro,
                     &package,
                 )
-                .await?;
+                .await
             } else if aur_only {
-                let helper = aur
-                    .as_deref()
-                    .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found"))?;
-                run_cli_info_aur(helper, app_paths.cache_file.as_deref(), &package).await?;
+                match aur.as_deref() {
+                    Some(helper) => {
+                        run_cli_info_aur(helper, app_paths.cache_file.as_deref(), &package).await
+                    }
+                    None => Err(color_eyre::eyre::eyre!(
+                        "No AUR helper (paru/yay) found in PATH. Run 'rig setup' to install or configure one."
+                    )),
+                }
             } else {
-                let primary = host_backends
-                    .primary_backend()
-                    .ok_or_else(|| color_eyre::eyre::eyre!("No supported backend available"))?;
-                let stamps = host_backends.primary_source_stamps();
-                run_cli_info(
-                    primary.as_ref(),
-                    aur.as_deref(),
-                    stamps,
-                    app_paths.cache_file.as_deref(),
-                    &distro,
-                    &package,
-                )
-                .await?;
+                match host_backends.primary_backend() {
+                    Some(primary) => {
+                        let stamps = host_backends.primary_source_stamps();
+                        run_cli_info(
+                            primary.as_ref(),
+                            aur.as_deref(),
+                            host_backends.flatpak.is_some(),
+                            stamps,
+                            app_paths.cache_file.as_deref(),
+                            &distro,
+                            &package,
+                        )
+                        .await
+                    }
+                    None => Err(color_eyre::eyre::eyre!(
+                        "No supported package manager backend was detected on this host."
+                    )),
+                }
+            };
+            if let Err(err) = info_result {
+                eprintln!("error: {err}");
+                drop(_log_guard);
+                std::process::exit(1);
             }
             return Ok(());
         }
@@ -745,6 +786,14 @@ async fn async_main(
             packages,
             ..
         }) => {
+            for raw in &packages {
+                if let TargetRoute::EmptyPrefix(prefix) =
+                    classify_target_route(raw, host_backends.flatpak.is_some())
+                {
+                    eprintln!("error: {}", empty_prefix_error(prefix, "remove"));
+                    std::process::exit(2);
+                }
+            }
             let _lock = match (!dry_run)
                 .then_some(app_paths.lock_file.as_deref())
                 .flatten()
@@ -767,13 +816,17 @@ async fn async_main(
             let auto_multi_remove = !all
                 && !aur_only
                 && packages.iter().any(|raw| {
-                    raw.starts_with("flatpak/")
-                        || raw.starts_with("snap/")
-                        || (host_backends.flatpak.is_some() && raw.matches('.').count() >= 2)
+                    matches!(
+                        classify_target_route(raw, host_backends.flatpak.is_some()),
+                        TargetRoute::Aur(_)
+                            | TargetRoute::Flatpak(_)
+                            | TargetRoute::Snap(_)
+                            | TargetRoute::ReverseDnsFlatpak(_)
+                    )
                 });
             let outcome = if all || auto_multi_remove {
                 let stamps = host_backends.primary_source_stamps();
-                run_cli_remove_all(
+                match run_cli_remove_all(
                     &host_backends,
                     stamps,
                     app_paths.cache_file.as_deref(),
@@ -783,7 +836,15 @@ async fn async_main(
                     &packages,
                     opts,
                 )
-                .await?
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        drop(_log_guard);
+                        std::process::exit(1);
+                    }
+                }
             } else if aur_only {
                 let arch = host_backends
                     .arch
