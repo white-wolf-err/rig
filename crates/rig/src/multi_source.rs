@@ -384,7 +384,7 @@ __SCOPE_CASE__      -*) ;;
         if [[ "$_rig_q" == __PREFIX_PAT__/* ]]; then
           _rig_q="${_rig_q#*/}"
         fi
-__PREVIEW_CASE__        _rig_picked="$(command rig __complete --describe --with-summary -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null | command awk -F'\t' '{ if ($2 != "") { disp = $2; if ($3 != "") disp = disp " \033[2m· " $3 "\033[0m"; print $1 "\t" disp } else { print $1 "\t" $1 } }' | command fzf --ansi --exact --tiebreak=begin,length --height=60% --layout=reverse --border=rounded --delimiter=$'\t' --with-nth=2 --query="$_rig_q" --preview-window='right:45%:wrap,<100(down:40%:wrap)' --preview="$_rig_prev")"
+__PREVIEW_CASE__        _rig_picked="$(command rig __complete --describe --with-summary -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null | command awk -F'\t' '{ if ($2 != "") { disp = $2; if ($3 != "") disp = disp " \033[2m· " $3 "\033[0m"; print $1 "\t" disp } else { print $1 "\t" $1 } }' | command fzf --ansi --exact --tiebreak=begin,length --height=60% --layout=reverse --border=rounded --delimiter=$'\t' --with-nth=2 --query="$_rig_q" --preview-window='right:45%:wrap,<50(down:40%:wrap)' --preview="$_rig_prev")"
         _ftb_finish=1
         if [[ -n "$_rig_picked" ]]; then
           builtin compadd -Q -U -- "${_rig_picked%%$'\t'*}"
