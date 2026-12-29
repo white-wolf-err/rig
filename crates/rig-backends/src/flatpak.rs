@@ -458,6 +458,16 @@ fn flatpak_scope_flag(scope: PkgScope) -> &'static str {
     }
 }
 
+fn format_flatpak_display_desc(name: &str, desc: &str) -> CompactString {
+    if desc.is_empty() {
+        CompactString::new(name)
+    } else if name.is_empty() {
+        CompactString::new(desc)
+    } else {
+        CompactString::new(format!("{name} - {desc}"))
+    }
+}
+
 /// Parses `flatpak list --columns=application,name,version,origin,installation,description`.
 #[must_use]
 pub fn parse_flatpak_list_output(stdout: &str) -> Vec<Package> {
@@ -482,13 +492,7 @@ pub fn parse_flatpak_list_output(stdout: &str) -> Vec<Package> {
             PkgScope::System
         };
         let repo = origin.unwrap_or("flatpak");
-        let display_desc = if desc.is_empty() {
-            CompactString::new(name)
-        } else if name.is_empty() {
-            CompactString::new(desc)
-        } else {
-            CompactString::new(format!("{name} - {desc}"))
-        };
+        let display_desc = format_flatpak_display_desc(name, desc);
         pkgs.push(Package {
             key: PkgKey::new(BackendId::Flatpak, repo, scope, app_id),
             version: CompactString::new(version),
@@ -534,13 +538,7 @@ pub fn parse_flatpak_search_output(stdout: &str) -> Vec<Package> {
             .filter(|s| !s.is_empty())
             .unwrap_or("flatpak");
         let ver_display = if version.is_empty() { branch } else { version };
-        let display_desc = if desc.is_empty() {
-            CompactString::new(name)
-        } else if name.is_empty() {
-            CompactString::new(desc)
-        } else {
-            CompactString::new(format!("{name} - {desc}"))
-        };
+        let display_desc = format_flatpak_display_desc(name, desc);
         pkgs.push(Package {
             key: PkgKey::new(BackendId::Flatpak, remote, PkgScope::System, app_id),
             version: CompactString::new(ver_display),
@@ -558,8 +556,9 @@ pub fn parse_flatpak_search_output(stdout: &str) -> Vec<Package> {
     pkgs
 }
 
-/// Parses `flatpak remote-ls --app --columns=application,version,description,origin`
-/// while preserving canonical `(BackendId::Flatpak, remote, scope, app_id)` identity.
+/// Parses `flatpak remote-ls --app --columns=application,name,version,description,origin`
+/// while preserving canonical `(BackendId::Flatpak, remote, scope, app_id)` identity and
+/// formatting `desc` as `"{name} - {description}"` (matching `list` and `search`).
 #[must_use]
 pub fn parse_flatpak_remote_ls_output(stdout: &str, scope: PkgScope) -> Vec<Package> {
     let mut pkgs = Vec::new();
@@ -572,6 +571,7 @@ pub fn parse_flatpak_remote_ls_output(stdout: &str, scope: PkgScope) -> Vec<Pack
         let Some(app_id) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
+        let name = cols.next().map(str::trim).unwrap_or("");
         let version = cols.next().map(str::trim).unwrap_or("");
         let desc = cols.next().map(str::trim).unwrap_or("");
         let origin = cols
@@ -579,11 +579,12 @@ pub fn parse_flatpak_remote_ls_output(stdout: &str, scope: PkgScope) -> Vec<Pack
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("flatpak");
+        let display_desc = format_flatpak_display_desc(name, desc);
         pkgs.push(Package {
             key: PkgKey::new(BackendId::Flatpak, origin, scope, app_id),
             version: CompactString::new(version),
             installed_version: None,
-            desc: CompactString::new(desc),
+            desc: display_desc,
             installed_size: None,
             download_size: None,
             installed: false,
@@ -709,7 +710,7 @@ async fn query_flatpak_scope_remote_ls(
     if cached_only {
         args.push("--cached".to_owned());
     }
-    args.push("--columns=application,version,description,origin".to_owned());
+    args.push("--columns=application,name,version,description,origin".to_owned());
     let out = run_capture_scrubbed(flatpak_bin, &args, &[0], cancel).await?;
     Ok(parse_flatpak_remote_ls_output(&out.stdout, scope))
 }
@@ -1063,23 +1064,28 @@ Installed Size: 352.2\u{a0}MB
     #[test]
     fn parses_real_flatpak_remote_ls_preserving_scope_and_classifies_errors() {
         let sample = "\
-org.ladybird.Ladybird\t2026.51.1\tTruly independent web browser\tladybird
-ai.jan.Jan\t0.8.8\tPrivate offline AI assistant\tflathub
-org.no.desc\t1.0\t\tflathub
+org.ladybird.Ladybird\tLadybird\t2026.51.1\tTruly independent web browser\tladybird
+ai.jan.Jan\tJan\t0.8.8\tPrivate offline AI assistant\tflathub
+org.no.desc\tNoDesc\t1.0\t\tflathub
+org.no.name\t\t1.0\t\tflathub
 ";
         let sys = parse_flatpak_remote_ls_output(sample, PkgScope::System);
         let usr = parse_flatpak_remote_ls_output(sample, PkgScope::User);
-        assert_eq!(sys.len(), 3);
+        assert_eq!(sys.len(), 4);
         assert_eq!(sys[0].key.backend, BackendId::Flatpak);
         assert_eq!(sys[0].key.repo.as_str(), "ladybird");
         assert_eq!(sys[0].key.scope, PkgScope::System);
         assert_eq!(sys[0].key.name.as_str(), "org.ladybird.Ladybird");
         assert_eq!(sys[0].version.as_str(), "2026.51.1");
-        assert_eq!(sys[0].desc.as_str(), "Truly independent web browser");
+        assert_eq!(
+            sys[0].desc.as_str(),
+            "Ladybird - Truly independent web browser"
+        );
         assert!(!sys[0].installed);
         assert_eq!(usr[1].key.scope, PkgScope::User);
         assert_ne!(sys[1].key, usr[1].key);
-        assert!(sys[2].desc.is_empty());
+        assert_eq!(sys[2].desc.as_str(), "NoDesc");
+        assert!(sys[3].desc.is_empty());
 
         assert!(
             classify_flatpak_error("error: Unable to load summary: Could not resolve host")
@@ -1109,12 +1115,12 @@ if [ "$1" = "remotes" ]; then
   exit 0
 fi
 if [ "$1" = "remote-ls" ] && [ "$2" = "--system" ]; then
-  printf "org.app.One\t1.0\tSystem App\tflathub\n"
+  printf "org.app.One\tOne\t1.0\tSystem App\tflathub\n"
   exit 0
 fi
 if [ "$1" = "remote-ls" ] && [ "$2" = "--user" ]; then
-  printf "org.app.One\t1.0\tUser App\tflathub\n"
-  printf "org.app.Two\t2.0\tSecond App\tflathub\n"
+  printf "org.app.One\tOne\t1.0\tUser App\tflathub\n"
+  printf "org.app.Two\tTwo\t2.0\tSecond App\tflathub\n"
   exit 0
 fi
 exit 1

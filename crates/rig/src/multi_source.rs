@@ -374,7 +374,7 @@ __SCOPE_CASE__      -*) ;;
       # >25s in fzf-tab vs ~0.1s piped straight to fzf).
       if (( ${#raw} > 2000 )) && (( $+commands[fzf] )) && [[ -r /dev/tty && -w /dev/tty ]]; then
         local _rig_prev _rig_picked
-__PREVIEW_CASE__        _rig_picked="$(command rig __complete --describe -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null | command fzf --height=60% --layout=reverse --border=rounded --delimiter=$'\t' --nth=1.. --query="$cur" --preview-window=right:55%:wrap --preview="$_rig_prev")"
+__PREVIEW_CASE__        _rig_picked="$(command rig __complete --describe -- "$cmd" "${scope_flags[@]}" "$cur" 2>/dev/null | command awk -F'\t' '{ if ($2 != "") print $1 "\t" $2 " — " $1; else print $1 "\t" $1 }' | command fzf --height=60% --layout=reverse --border=rounded --delimiter=$'\t' --with-nth=2 --nth=2 --query="$cur" --preview-window='right:45%:wrap,<100(down:40%:wrap)' --preview="$_rig_prev")"
         _ftb_finish=1
         if [[ -n "$_rig_picked" ]]; then
           builtin compadd -Q -U -- "${_rig_picked%%$'\t'*}"
@@ -384,13 +384,14 @@ __PREVIEW_CASE__        _rig_picked="$(command rig __complete --describe -- "$cm
       described=(${(M)raw:#*$'\t'*})
       plain=(${raw:#*$'\t'*})
       if (( ${#described} )); then
-        local -a _rig_fmt=()
+        local -a _rig_vals=() _rig_disp=()
         for line in "${described[@]}"; do
           val="${line%%$'\t'*}"
           desc="${line#*$'\t'}"
-          _rig_fmt+=("${val//:/\\:}:${desc//:/\\:}")
+          _rig_vals+=("$val")
+          _rig_disp+=("${desc} — ${val}")
         done
-        _describe -t packages 'packages' _rig_fmt
+        compadd -Q -U -l -d _rig_disp -a _rig_vals
       fi
       if (( ${#plain} )); then
         compadd -Q -a plain

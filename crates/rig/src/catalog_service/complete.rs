@@ -198,26 +198,55 @@ pub(super) fn write_cli_complete<W: Write>(
     let name_matches = |name: &str| -> bool {
         name_prefix.is_empty() || name.to_ascii_lowercase().starts_with(name_prefix)
     };
-    let installed_matches =
+    fn flatpak_display_name(desc: &str) -> Option<&str> {
+        let head = desc.split(" - ").next().unwrap_or(desc).trim();
+        (!head.is_empty()).then_some(head)
+    }
+    fn entry_display_desc<'a>(
+        backend: &rig_core::identity::ArchivedBackendId,
+        desc: &'a str,
+    ) -> Option<&'a str> {
+        match backend {
+            rig_core::identity::ArchivedBackendId::Flatpak => flatpak_display_name(desc),
+            rig_core::identity::ArchivedBackendId::Snap => {
+                let trimmed = desc.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        }
+    }
+    let entry_matches =
         |backend: &rig_core::identity::ArchivedBackendId, name: &str, desc: &str| -> bool {
             if name_matches(name) {
                 return true;
             }
-            if matches!(backend, rig_core::identity::ArchivedBackendId::Flatpak) {
-                // Match reverse-DNS ID segments (e.g. `tube` -> `org.nickvision.tubeconverter`)
-                // or display name before " - " (e.g. `para` -> `Parabolic`).
-                if name
-                    .split('.')
-                    .any(|seg| seg.to_ascii_lowercase().starts_with(name_prefix))
+            match backend {
+                rig_core::identity::ArchivedBackendId::Flatpak => {
+                    // Match reverse-DNS ID segments (e.g. `tube` -> `org.nickvision.tubeconverter`)
+                    // or display name / words before " - " (e.g. `para` -> `Parabolic`, `tweaks` -> `Tweaks`).
+                    if name
+                        .split('.')
+                        .any(|seg| seg.to_ascii_lowercase().starts_with(name_prefix))
+                    {
+                        return true;
+                    }
+                    if let Some(display_name) = flatpak_display_name(desc) {
+                        let lower = display_name.to_ascii_lowercase();
+                        if lower.starts_with(name_prefix)
+                            || lower.split_whitespace().any(|w| w.starts_with(name_prefix))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                rig_core::identity::ArchivedBackendId::Snap
+                    if desc
+                        .split_whitespace()
+                        .any(|w| w.to_ascii_lowercase().starts_with(name_prefix)) =>
                 {
                     return true;
                 }
-                let display_name = desc.split(" - ").next().unwrap_or(desc).trim();
-                if !display_name.is_empty()
-                    && display_name.to_ascii_lowercase().starts_with(name_prefix)
-                {
-                    return true;
-                }
+                _ => {}
             }
             false
         };
@@ -278,7 +307,8 @@ pub(super) fn write_cli_complete<W: Write>(
             with_cache_any(p, false, &mut |archived| {
                 for pkg in archived.catalog.packages.iter() {
                     let name = pkg.key.name.as_str();
-                    if !name_matches(name) {
+                    let desc = pkg.desc.as_str();
+                    if !entry_matches(&pkg.key.backend, name, desc) {
                         continue;
                     }
                     let candidate = if flatpak_prefix.is_some() {
@@ -286,10 +316,9 @@ pub(super) fn write_cli_complete<W: Write>(
                     } else {
                         name.to_owned()
                     };
-                    let desc = pkg.desc.as_str();
-                    let head = desc.split(" - ").next().unwrap_or(desc).trim();
-                    let display_desc = (!head.is_empty()).then_some(head);
-                    if !emitter.emit_with_desc(candidate, display_desc) {
+                    if !emitter
+                        .emit_with_desc(candidate, entry_display_desc(&pkg.key.backend, desc))
+                    {
                         break;
                     }
                 }
@@ -306,7 +335,8 @@ pub(super) fn write_cli_complete<W: Write>(
                         continue;
                     }
                     let name = pkg.key.name.as_str();
-                    if !name_matches(name) {
+                    let desc = pkg.desc.as_str();
+                    if !entry_matches(&pkg.key.backend, name, desc) {
                         continue;
                     }
                     let candidate = if flatpak_prefix.is_some() {
@@ -314,10 +344,9 @@ pub(super) fn write_cli_complete<W: Write>(
                     } else {
                         name.to_owned()
                     };
-                    let desc = pkg.desc.as_str();
-                    let head = desc.split(" - ").next().unwrap_or(desc).trim();
-                    let display_desc = (!head.is_empty()).then_some(head);
-                    if !emitter.emit_with_desc(candidate, display_desc) {
+                    if !emitter
+                        .emit_with_desc(candidate, entry_display_desc(&pkg.key.backend, desc))
+                    {
                         break;
                     }
                 }
@@ -352,9 +381,15 @@ pub(super) fn write_cli_complete<W: Write>(
             let name = pkg.key.name.as_str();
             let desc = pkg.desc.as_str();
             let matched = if only_installed {
-                installed_matches(&pkg.key.backend, name, desc)
+                entry_matches(&pkg.key.backend, name, desc)
             } else {
-                name_matches(name)
+                match pkg.key.backend {
+                    rig_core::identity::ArchivedBackendId::Flatpak
+                    | rig_core::identity::ArchivedBackendId::Snap => {
+                        entry_matches(&pkg.key.backend, name, desc)
+                    }
+                    _ => name_matches(name),
+                }
             };
             if !matched {
                 continue;
@@ -368,12 +403,7 @@ pub(super) fn write_cli_complete<W: Write>(
             } else {
                 name.to_owned()
             };
-            let display_desc = if is_flatpak {
-                let head = desc.split(" - ").next().unwrap_or(desc).trim();
-                (!head.is_empty()).then_some(head)
-            } else {
-                None
-            };
+            let display_desc = entry_display_desc(&pkg.key.backend, desc);
             if !emitter.emit_with_desc(candidate, display_desc) {
                 break;
             }
@@ -404,7 +434,7 @@ pub(super) fn write_cli_complete<W: Write>(
                 }
                 let name = pkg.key.name.as_str();
                 let desc = pkg.desc.as_str();
-                if !installed_matches(&pkg.key.backend, name, desc) {
+                if !entry_matches(&pkg.key.backend, name, desc) {
                     continue;
                 }
                 let candidate = if flatpak_prefix.is_some() || (!want_flatpak && is_flatpak) {
@@ -414,12 +444,7 @@ pub(super) fn write_cli_complete<W: Write>(
                 } else {
                     name.to_owned()
                 };
-                let display_desc = if is_flatpak {
-                    let head = desc.split(" - ").next().unwrap_or(desc).trim();
-                    (!head.is_empty()).then_some(head)
-                } else {
-                    None
-                };
+                let display_desc = entry_display_desc(&pkg.key.backend, desc);
                 if !emitter.emit_with_desc(candidate, display_desc) {
                     break;
                 }
@@ -435,7 +460,13 @@ pub(super) fn write_cli_complete<W: Write>(
             with_cache_any(p, false, &mut |archived| {
                 for pkg in archived.catalog.packages.iter() {
                     let name = pkg.key.name.as_str();
-                    if name_matches(name) && !emitter.emit(name.to_owned()) {
+                    let desc = pkg.desc.as_str();
+                    if entry_matches(&pkg.key.backend, name, desc)
+                        && !emitter.emit_with_desc(
+                            name.to_owned(),
+                            entry_display_desc(&pkg.key.backend, desc),
+                        )
+                    {
                         break;
                     }
                 }
@@ -449,7 +480,13 @@ pub(super) fn write_cli_complete<W: Write>(
             with_cache_any(p, false, &mut |archived| {
                 for pkg in archived.catalog.packages.iter() {
                     let name = pkg.key.name.as_str();
-                    if name_matches(name) && !emitter.emit(name.to_owned()) {
+                    let desc = pkg.desc.as_str();
+                    if entry_matches(&pkg.key.backend, name, desc)
+                        && !emitter.emit_with_desc(
+                            name.to_owned(),
+                            entry_display_desc(&pkg.key.backend, desc),
+                        )
+                    {
                         break;
                     }
                 }

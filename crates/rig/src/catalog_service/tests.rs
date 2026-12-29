@@ -622,6 +622,156 @@ fn write_cli_complete_uses_lazy_aur_and_flatpak_caches_without_200_cap() {
 }
 
 #[test]
+fn completion_matches_display_names_ambiguously_and_snap_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_cache = dir.path().join("catalog.rkyv");
+    let fp_cache = dir.path().join(FLATPAK_CATALOG_CACHE_FILE);
+    let extras_cache = dir.path().join(INSTALLED_EXTRAS_CACHE_FILE);
+
+    write_catalog_atomic(
+        &main_cache,
+        &CachedCatalog {
+            stamps: Vec::new(),
+            catalog: Catalog {
+                distro_id: "cachyos".into(),
+                packages: Vec::new(),
+                repo_counts: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    write_catalog_atomic(
+        &fp_cache,
+        &CachedCatalog {
+            stamps: Vec::new(),
+            catalog: Catalog {
+                distro_id: "flatpak".into(),
+                packages: vec![
+                    Package {
+                        key: PkgKey::new(
+                            BackendId::Flatpak,
+                            "flathub",
+                            PkgScope::System,
+                            "dev.edfloreshz.CosmicTweaks",
+                        ),
+                        version: "0.2.7".into(),
+                        installed_version: None,
+                        desc: "Tweaks - Beyond the limits of your desktop".into(),
+                        installed_size: None,
+                        download_size: None,
+                        installed: false,
+                        explicit: false,
+                        orphan: false,
+                        foreign: false,
+                        has_update: false,
+                    },
+                    Package {
+                        key: PkgKey::new(
+                            BackendId::Flatpak,
+                            "flathub",
+                            PkgScope::System,
+                            "org.gnome.tweaks",
+                        ),
+                        version: "46.0".into(),
+                        installed_version: None,
+                        desc: "Tweaks - Tweak advanced GNOME settings".into(),
+                        installed_size: None,
+                        download_size: None,
+                        installed: false,
+                        explicit: false,
+                        orphan: false,
+                        foreign: false,
+                        has_update: false,
+                    },
+                    Package {
+                        key: PkgKey::new(
+                            BackendId::Flatpak,
+                            "flathub",
+                            PkgScope::User,
+                            "com.github.wwmm.easyeffects",
+                        ),
+                        version: "8.3.3".into(),
+                        installed_version: None,
+                        desc: "Easy Effects - Simple audio effects".into(),
+                        installed_size: None,
+                        download_size: None,
+                        installed: false,
+                        explicit: false,
+                        orphan: false,
+                        foreign: false,
+                        has_update: false,
+                    },
+                ],
+                repo_counts: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    write_catalog_atomic(
+        &extras_cache,
+        &CachedCatalog {
+            stamps: Vec::new(),
+            catalog: Catalog {
+                distro_id: "extras".into(),
+                packages: vec![Package {
+                    key: PkgKey::new(BackendId::Snap, "snap", PkgScope::System, "vlc"),
+                    version: "3.0.20".into(),
+                    installed_version: Some("3.0.20".into()),
+                    desc: "Media player and streamer".into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: true,
+                    explicit: true,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                }],
+                repo_counts: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| -> Vec<String> {
+        let mut buf = Vec::new();
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        write_cli_complete(&[], Some(&main_cache), &owned, true, true, &mut buf);
+        String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // Ambiguous display name "Tweaks" must keep BOTH canonical IDs distinct.
+    assert_eq!(
+        run(&["--describe", "install", "--flatpak", "tweaks"]),
+        vec![
+            "dev.edfloreshz.CosmicTweaks\tTweaks",
+            "org.gnome.tweaks\tTweaks",
+        ]
+    );
+    // Word inside display name matches on install --flatpak and --all.
+    assert_eq!(
+        run(&["--describe", "install", "--flatpak", "effects"]),
+        vec!["com.github.wwmm.easyeffects\tEasy Effects"]
+    );
+    assert_eq!(
+        run(&["--describe", "install", "--all", "effects"]),
+        vec!["com.github.wwmm.easyeffects\tEasy Effects"]
+    );
+    // Snap matches slug AND summary words and emits its summary.
+    assert_eq!(
+        run(&["--describe", "remove", "streamer"]),
+        vec!["snap/vlc\tMedia player and streamer"]
+    );
+    assert_eq!(
+        run(&["--describe", "remove", "vlc"]),
+        vec!["snap/vlc\tMedia player and streamer"]
+    );
+}
+
+#[test]
 fn pacman_retrieval_hint_detects_404_and_stale_mirror() {
     let screenshot_tail = vec![
         "error: failed retrieving file 'zen-browser-bin-1.27.1b-1-x86_64.pkg.tar.zst.sig' from mirror6.krfoss.org : The requested URL returned error: 404".to_owned(),
