@@ -523,3 +523,206 @@ fn merge_remote_search_hits_strips_unauthoritative_aur_installed_flag() {
     assert!(!aur.foreign);
     assert!(!aur.has_update);
 }
+
+fn make_test_pkg(
+    backend: BackendId,
+    repo: &str,
+    scope: PkgScope,
+    name: &str,
+    installed: bool,
+) -> Package {
+    Package {
+        key: PkgKey::new(backend, repo, scope, name),
+        version: "1.0".into(),
+        installed_version: installed.then(|| "1.0".into()),
+        desc: CompactString::default(),
+        installed_size: None,
+        download_size: None,
+        installed,
+        explicit: installed,
+        orphan: false,
+        foreign: backend == BackendId::Aur && installed,
+        has_update: false,
+    }
+}
+
+fn read_extras_names(cache_file: &std::path::Path) -> Vec<String> {
+    let path = cache_file
+        .parent()
+        .unwrap()
+        .join(crate::catalog_service::INSTALLED_EXTRAS_CACHE_FILE);
+    rig_backends::with_validated_archive_allow_stale(&path, |archived| {
+        archived
+            .catalog
+            .packages
+            .iter()
+            .map(|p| p.key.name.as_str().to_owned())
+            .collect()
+    })
+    .expect("expected valid installed-extras cache")
+}
+
+#[tokio::test]
+async fn sync_and_merge_extras_updates_cache_preserves_on_failure_and_respects_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_file = dir.path().join("catalog.rkyv");
+    let base = Catalog {
+        distro_id: "cachyos".into(),
+        packages: vec![
+            make_test_pkg(BackendId::Arch, "core", PkgScope::System, "bash", true),
+            Package {
+                foreign: true,
+                ..make_test_pkg(BackendId::Arch, "local", PkgScope::System, "paru", true)
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+    let latest_gen = AtomicU64::new(1);
+    let cancel = CancellationToken::new();
+
+    // 1. Fresh install of Flatpak + Snap + installed AUR merges cleanly and writes extras cache.
+    let merged = super::catalog_loads::sync_and_merge_extras_with(
+        &base,
+        Some(async {
+            Ok(vec![
+                make_test_pkg(
+                    BackendId::Flatpak,
+                    "flathub",
+                    PkgScope::User,
+                    "com.github.tchx84.Flatseal",
+                    true,
+                ),
+                make_test_pkg(
+                    BackendId::Flatpak,
+                    "flathub",
+                    PkgScope::System,
+                    "org.available.Only",
+                    false,
+                ),
+            ])
+        }),
+        Some(async {
+            Ok(vec![make_test_pkg(
+                BackendId::Snap,
+                "snap",
+                PkgScope::System,
+                "vlc",
+                true,
+            )])
+        }),
+        Some(async {
+            Ok(vec![make_test_pkg(
+                BackendId::Aur,
+                "aur",
+                PkgScope::System,
+                "paru",
+                true,
+            )])
+        }),
+        Some(&cache_file),
+        &cancel,
+        &latest_gen,
+        1,
+    )
+    .await
+    .expect("merged catalog");
+    assert_eq!(
+        read_extras_names(&cache_file),
+        vec!["com.github.tchx84.Flatseal", "vlc"]
+    );
+    assert!(
+        merged
+            .packages
+            .iter()
+            .any(|p| p.key.backend == BackendId::Aur && p.key.name == "paru")
+    );
+    assert!(
+        !merged
+            .packages
+            .iter()
+            .any(|p| p.key.backend == BackendId::Arch
+                && p.key.repo == "local"
+                && p.key.name == "paru")
+    );
+
+    // 2. Transient Flatpak failure preserves prior installed-extras.rkyv intact.
+    let _ = super::catalog_loads::sync_and_merge_extras_with(
+        &base,
+        Some(async {
+            Err(rig_backends::BackendError::Command(
+                "flatpak unavailable".into(),
+            ))
+        }),
+        Some(async { Ok(Vec::new()) }),
+        None::<std::future::Ready<Result<Vec<Package>, rig_backends::BackendError>>>,
+        Some(&cache_file),
+        &cancel,
+        &latest_gen,
+        1,
+    )
+    .await
+    .expect("partial catalog still returned");
+    assert_eq!(
+        read_extras_names(&cache_file),
+        vec!["com.github.tchx84.Flatseal", "vlc"]
+    );
+
+    // 3. Superseded sync_gen refuses to overwrite installed-extras.rkyv.
+    latest_gen.store(2, Ordering::Release);
+    let stale = super::catalog_loads::sync_and_merge_extras_with(
+        &base,
+        Some(async { Ok(Vec::new()) }),
+        Some(async { Ok(Vec::new()) }),
+        None::<std::future::Ready<Result<Vec<Package>, rig_backends::BackendError>>>,
+        Some(&cache_file),
+        &cancel,
+        &latest_gen,
+        1,
+    )
+    .await;
+    assert!(stale.is_none());
+    assert_eq!(
+        read_extras_names(&cache_file),
+        vec!["com.github.tchx84.Flatseal", "vlc"]
+    );
+
+    // 4. Removing all Flatpak & Snap apps succeeds and updates extras cache to empty.
+    let _ = super::catalog_loads::sync_and_merge_extras_with(
+        &base,
+        Some(async { Ok(Vec::new()) }),
+        Some(async { Ok(Vec::new()) }),
+        None::<std::future::Ready<Result<Vec<Package>, rig_backends::BackendError>>>,
+        Some(&cache_file),
+        &cancel,
+        &latest_gen,
+        2,
+    )
+    .await
+    .expect("empty extras refresh succeeds");
+    assert!(read_extras_names(&cache_file).is_empty());
+
+    // 5. Cold missing cache writes available Snap entries even if Flatpak fails.
+    let cold_dir = tempfile::tempdir().unwrap();
+    let cold_cache = cold_dir.path().join("catalog.rkyv");
+    let _ = super::catalog_loads::sync_and_merge_extras_with(
+        &base,
+        Some(async { Err(rig_backends::BackendError::Command("boom".into())) }),
+        Some(async {
+            Ok(vec![make_test_pkg(
+                BackendId::Snap,
+                "snap",
+                PkgScope::System,
+                "ripgrep",
+                true,
+            )])
+        }),
+        None::<std::future::Ready<Result<Vec<Package>, rig_backends::BackendError>>>,
+        Some(&cold_cache),
+        &cancel,
+        &latest_gen,
+        2,
+    )
+    .await
+    .expect("cold partial catalog");
+    assert_eq!(read_extras_names(&cold_cache), vec!["ripgrep"]);
+}

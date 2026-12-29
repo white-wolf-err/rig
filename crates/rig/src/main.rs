@@ -1316,8 +1316,11 @@ async fn async_main(
             .is_some_and(|b| matches!(b.to_ascii_lowercase().as_str(), "pacman" | "arch"))
     {
         TuiSourceMode::Official
-    } else if (is_arch && host_backends.aur.is_some()) || host_backends.snap.is_some() {
-        // Interactive TUI lazy-loads installed AUR/Snap packages in background and
+    } else if (is_arch && host_backends.aur.is_some())
+        || host_backends.flatpak.is_some()
+        || host_backends.snap.is_some()
+    {
+        // Interactive TUI lazy-loads installed AUR/Flatpak/Snap packages in background and
         // queries live remote search on demand (never in non-TUI CLI mode unless --aur/--all).
         TuiSourceMode::Default
     } else {

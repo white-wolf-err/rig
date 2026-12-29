@@ -1,5 +1,173 @@
 use super::*;
 
+struct ExtraBackends {
+    aur: Option<Arc<AurBackend>>,
+    flatpak: Option<Arc<rig_backends::FlatpakBackend>>,
+    snap: Option<Arc<rig_backends::SnapBackend>>,
+}
+
+impl ExtraBackends {
+    fn any(&self) -> bool {
+        self.aur.is_some() || self.flatpak.is_some() || self.snap.is_some()
+    }
+}
+
+fn select_extra_backends(services: &LoopServices, primary_id: BackendId) -> ExtraBackends {
+    let include_extras = matches!(
+        services.tui_mode,
+        TuiSourceMode::Default | TuiSourceMode::All
+    );
+    ExtraBackends {
+        aur: include_extras
+            .then(|| services.backends.aur.clone())
+            .flatten(),
+        flatpak: (include_extras && primary_id != BackendId::Flatpak)
+            .then(|| services.backends.flatpak.clone())
+            .flatten(),
+        snap: (include_extras && primary_id != BackendId::Snap)
+            .then(|| services.backends.snap.clone())
+            .flatten(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn sync_and_merge_extras_with<FF, FS, FA>(
+    base: &Catalog,
+    fp_fut: Option<FF>,
+    snap_fut: Option<FS>,
+    aur_fut: Option<FA>,
+    cache_file: Option<&std::path::Path>,
+    cancel: &CancellationToken,
+    latest_sync_gen: &AtomicU64,
+    sync_gen: u64,
+) -> Option<Catalog>
+where
+    FF: std::future::Future<Output = Result<Vec<Package>, rig_backends::BackendError>>,
+    FS: std::future::Future<Output = Result<Vec<Package>, rig_backends::BackendError>>,
+    FA: std::future::Future<Output = Result<Vec<Package>, rig_backends::BackendError>>,
+{
+    let has_fp = fp_fut.is_some();
+    let has_snap = snap_fut.is_some();
+    if !has_fp && !has_snap && aur_fut.is_none() {
+        return None;
+    }
+
+    let mut merged = base.clone();
+    let mut seen: std::collections::BTreeSet<PkgKey> =
+        merged.packages.iter().map(|p| p.key.clone()).collect();
+    let mut extras = Vec::new();
+    let mut fp_ok = !has_fp;
+    let mut snap_ok = !has_snap;
+
+    if let Some(fut) = fp_fut {
+        match fut.await {
+            Ok(pkgs) => {
+                fp_ok = true;
+                for pkg in pkgs {
+                    if pkg.installed {
+                        extras.push(pkg.clone());
+                    }
+                    if seen.insert(pkg.key.clone()) {
+                        merged.packages.push(pkg);
+                    }
+                }
+            }
+            Err(rig_backends::BackendError::Cancelled) => return None,
+            Err(err) => {
+                tracing::warn!(error = %err, "Flatpak snapshot sync failed; preserving cached extras");
+            }
+        }
+    }
+
+    if let Some(fut) = snap_fut {
+        match fut.await {
+            Ok(pkgs) => {
+                snap_ok = true;
+                for pkg in pkgs {
+                    if pkg.installed {
+                        extras.push(pkg.clone());
+                    }
+                    if seen.insert(pkg.key.clone()) {
+                        merged.packages.push(pkg);
+                    }
+                }
+            }
+            Err(rig_backends::BackendError::Cancelled) => return None,
+            Err(err) => {
+                tracing::warn!(error = %err, "Snap snapshot sync failed; preserving cached extras");
+            }
+        }
+    }
+
+    if cancel.is_cancelled() || latest_sync_gen.load(Ordering::Acquire) != sync_gen {
+        return None;
+    }
+
+    if has_fp || has_snap {
+        let all_extras_ok = fp_ok && snap_ok;
+        let extras_exists = cache_file.and_then(|p| p.parent()).is_some_and(|d| {
+            d.join(crate::catalog_service::INSTALLED_EXTRAS_CACHE_FILE)
+                .is_file()
+        });
+        // Never wipe a valid cached installed-extras.rkyv on a transient single-backend failure.
+        if all_extras_ok || (!extras_exists && (fp_ok || snap_ok) && !extras.is_empty()) {
+            write_installed_extras_cache(cache_file, extras);
+        }
+    }
+
+    if let Some(fut) = aur_fut {
+        match fut.await {
+            Ok(pkgs) => {
+                merged = merge_installed_aur_replacing_local(&merged, &pkgs);
+            }
+            Err(rig_backends::BackendError::Cancelled) => return None,
+            Err(err) => {
+                tracing::warn!(error = %err, "AUR installed snapshot sync failed");
+            }
+        }
+    }
+
+    if cancel.is_cancelled() || latest_sync_gen.load(Ordering::Acquire) != sync_gen {
+        return None;
+    }
+
+    merged.recompute_repo_counts();
+    Some(merged)
+}
+
+async fn sync_extra_backends(
+    base: &Catalog,
+    extras: &ExtraBackends,
+    cache_file: Option<&std::path::Path>,
+    cancel: &CancellationToken,
+    latest_sync_gen: &AtomicU64,
+    sync_gen: u64,
+) -> Option<Catalog> {
+    let fp_fut = extras.flatpak.as_ref().map(|f| async move {
+        let ctx = QueryContext::new();
+        f.sync_snapshot(&ctx, cancel).await.map(|s| s.packages)
+    });
+    let snap_fut = extras.snap.as_ref().map(|s| async move {
+        let ctx = QueryContext::new();
+        s.sync_snapshot(&ctx, cancel).await.map(|s| s.packages)
+    });
+    let aur_fut = extras.aur.as_ref().map(|a| async move {
+        let ctx = QueryContext::new();
+        a.sync_snapshot(&ctx, cancel).await.map(|s| s.packages)
+    });
+    sync_and_merge_extras_with(
+        base,
+        fp_fut,
+        snap_fut,
+        aur_fut,
+        cache_file,
+        cancel,
+        latest_sync_gen,
+        sync_gen,
+    )
+    .await
+}
+
 pub(super) fn spawn_startup_load(services: &mut LoopServices) {
     if services.tui_mode == TuiSourceMode::Aur {
         let Some(aur) = services.backends.aur.clone() else {
@@ -64,23 +232,7 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
     let latest_sync_gen = Arc::clone(&services.latest_sync_gen);
     let stamps = services.backends.primary_source_stamps();
     let arch = services.backends.arch.clone();
-    let aur_opt = if matches!(
-        services.tui_mode,
-        TuiSourceMode::Default | TuiSourceMode::All
-    ) {
-        services.backends.aur.clone()
-    } else {
-        None
-    };
-    let fp_opt = if matches!(
-        services.tui_mode,
-        TuiSourceMode::Default | TuiSourceMode::All
-    ) && primary.id() != BackendId::Flatpak
-    {
-        services.backends.flatpak.clone()
-    } else {
-        None
-    };
+    let extras = select_extra_backends(services, primary.id());
     let aur_label = services
         .backends
         .aur
@@ -88,15 +240,6 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
         .map(|a| a.helper_kind().as_str().to_owned());
     let has_flatpak = services.backends.flatpak.is_some();
     let has_snap = services.backends.snap.is_some();
-    let snap_opt = if matches!(
-        services.tui_mode,
-        TuiSourceMode::Default | TuiSourceMode::All
-    ) && primary.id() != BackendId::Snap
-    {
-        services.backends.snap.clone()
-    } else {
-        None
-    };
     let cache_file = services.cache_file.clone();
     let distro = services.distro_id.clone();
     let tx = services.msg_tx.clone();
@@ -176,53 +319,23 @@ pub(super) fn spawn_startup_load(services: &mut LoopServices) {
             })
             .await;
 
-        if aur_opt.is_some() || fp_opt.is_some() || snap_opt.is_some() {
-            let ctx = QueryContext::new();
-            let mut merged = (*arc_cat).clone();
-            let mut seen: std::collections::BTreeSet<PkgKey> =
-                merged.packages.iter().map(|p| p.key.clone()).collect();
-            let mut extras = Vec::new();
-            if let Some(f) = &fp_opt
-                && let Ok(snap) = f.sync_snapshot(&ctx, &cancel).await
-            {
-                for pkg in snap.packages {
-                    if pkg.installed {
-                        extras.push(pkg.clone());
-                    }
-                    if seen.insert(pkg.key.clone()) {
-                        merged.packages.push(pkg);
-                    }
-                }
-            }
-            if let Some(s) = &snap_opt
-                && let Ok(snap) = s.sync_snapshot(&ctx, &cancel).await
-            {
-                for pkg in snap.packages {
-                    if pkg.installed {
-                        extras.push(pkg.clone());
-                    }
-                    if seen.insert(pkg.key.clone()) {
-                        merged.packages.push(pkg);
-                    }
-                }
-            }
-            if fp_opt.is_some() || snap_opt.is_some() {
-                write_installed_extras_cache(cache_file.as_deref(), extras);
-            }
-            if let Some(a) = &aur_opt
-                && let Ok(snap) = a.sync_snapshot(&ctx, &cancel).await
-            {
-                merged = merge_installed_aur_replacing_local(&merged, &snap.packages);
-            }
-            merged.recompute_repo_counts();
-            if !cancel.is_cancelled() && latest_sync_gen.load(Ordering::Acquire) == sync_gen {
-                let _ = tx
-                    .send(Msg::CatalogLoadedGen {
-                        generation: sync_gen,
-                        catalog: Box::new(Arc::new(merged)),
-                    })
-                    .await;
-            }
+        if extras.any()
+            && let Some(merged) = sync_extra_backends(
+                &arc_cat,
+                &extras,
+                cache_file.as_deref(),
+                &cancel,
+                &latest_sync_gen,
+                sync_gen,
+            )
+            .await
+        {
+            let _ = tx
+                .send(Msg::CatalogLoadedGen {
+                    generation: sync_gen,
+                    catalog: Box::new(Arc::new(merged)),
+                })
+                .await;
         }
 
         if let Some(arch) = arch {
@@ -950,6 +1063,7 @@ pub(super) fn spawn_refresh(services: &mut LoopServices) {
     let latest_sync_gen = Arc::clone(&services.latest_sync_gen);
     let stamps = services.backends.primary_source_stamps();
     let arch = services.backends.arch.clone();
+    let extras = select_extra_backends(services, primary.id());
     let cache_file = services.cache_file.clone();
     let distro = services.distro_id.clone();
     let tx = services.msg_tx.clone();
@@ -970,10 +1084,34 @@ pub(super) fn spawn_refresh(services: &mut LoopServices) {
                     return;
                 }
                 let arc_cat = Arc::new(catalog);
+                let final_cat = if extras.any() {
+                    match sync_extra_backends(
+                        &arc_cat,
+                        &extras,
+                        cache_file.as_deref(),
+                        &cancel,
+                        &latest_sync_gen,
+                        sync_gen,
+                    )
+                    .await
+                    {
+                        Some(merged) => Arc::new(merged),
+                        None => {
+                            if cancel.is_cancelled()
+                                || latest_sync_gen.load(Ordering::Acquire) != sync_gen
+                            {
+                                return;
+                            }
+                            Arc::clone(&arc_cat)
+                        }
+                    }
+                } else {
+                    Arc::clone(&arc_cat)
+                };
                 let _ = tx
                     .send(Msg::CatalogLoadedGen {
                         generation: sync_gen,
-                        catalog: Box::new(Arc::clone(&arc_cat)),
+                        catalog: Box::new(final_cat),
                     })
                     .await;
                 if let Some(arch) = arch {
