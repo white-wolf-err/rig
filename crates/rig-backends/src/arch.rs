@@ -327,6 +327,104 @@ impl ArchBackend {
         }
         self.query_updates_map(ctx, cancel).await
     }
+
+    async fn query_sync_installed_sizes(
+        &self,
+        keys: &[PkgKey],
+        cancel: &CancellationToken,
+    ) -> Result<HashMap<(String, String), u64>, BackendError> {
+        let mut targets = Vec::new();
+        let mut seen = BTreeSet::new();
+        for key in keys {
+            let target = if key.repo.is_empty() || key.repo == "local" || key.repo == "sync" {
+                key.name.to_string()
+            } else {
+                format!("{}/{}", key.repo, key.name)
+            };
+            if seen.insert(target.clone()) {
+                targets.push(target);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        if let Some(expac) = &self.cfg.expac_bin {
+            let mut args = vec!["-S".to_string(), "%r/%n %m".to_string(), "--".to_string()];
+            args.extend(targets.iter().cloned());
+            match run_capture(expac, &args, &[0, 1], cancel).await {
+                Ok(out) if !out.stdout.trim().is_empty() => {
+                    return Ok(parse_expac_repo_sizes(&out.stdout));
+                }
+                Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+                _ => {}
+            }
+        }
+
+        let mut args = vec![
+            "--color".to_string(),
+            "never".to_string(),
+            "-Si".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(targets);
+        match run_capture(&self.cfg.pacman_bin, &args, &[0, 1], cancel).await {
+            Ok(out) => Ok(parse_pacman_si_output(&out.stdout)
+                .into_iter()
+                .filter_map(|p| {
+                    p.installed_size
+                        .map(|sz| ((p.key.repo.to_string(), p.key.name.to_string()), sz.0))
+                })
+                .collect()),
+            Err(BackendError::Cancelled) => Err(BackendError::Cancelled),
+            Err(_) => Ok(HashMap::new()),
+        }
+    }
+
+    async fn query_installed_sizes_for(
+        &self,
+        keys: &[PkgKey],
+        cancel: &CancellationToken,
+    ) -> Result<HashMap<String, u64>, BackendError> {
+        let mut names = Vec::new();
+        let mut seen = BTreeSet::new();
+        for key in keys {
+            if seen.insert(key.name.to_string()) {
+                names.push(key.name.to_string());
+            }
+        }
+        if names.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        if let Some(expac) = &self.cfg.expac_bin {
+            let mut args = vec!["-Q".to_string(), "%n %m".to_string(), "--".to_string()];
+            args.extend(names.iter().cloned());
+            match run_capture(expac, &args, &[0, 1], cancel).await {
+                Ok(out) if out.exit_code == 0 || !out.stdout.trim().is_empty() => {
+                    return Ok(parse_expac_installed_sizes(&out.stdout));
+                }
+                Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+                _ => {}
+            }
+        }
+
+        let mut args = vec![
+            "--color".to_string(),
+            "never".to_string(),
+            "-Qi".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(names);
+        match run_capture(&self.cfg.pacman_bin, &args, &[0, 1], cancel).await {
+            Ok(out) => {
+                let (sizes, _) = parse_pacman_qi_metadata(&out.stdout);
+                Ok(sizes.into_iter().map(|(k, v)| (k, v.0)).collect())
+            }
+            Err(BackendError::Cancelled) => Err(BackendError::Cancelled),
+            Err(_) => Ok(HashMap::new()),
+        }
+    }
 }
 
 #[async_trait]
@@ -469,6 +567,8 @@ impl Backend for ArchBackend {
         }
         let mut download_bytes: u64 = 0;
         let mut saw_download_size = false;
+        let mut installed_delta: i128 = 0;
+        let mut saw_installed_delta = false;
         let ctx = QueryContext::new();
 
         if req.upgrade {
@@ -608,7 +708,7 @@ impl Backend for ArchBackend {
                     });
                 }
             } else {
-                let rows: Vec<(String, Option<CompactString>)> = out
+                let rows: Vec<(String, Option<CompactString>, Option<u64>)> = out
                     .stdout
                     .lines()
                     .map(str::trim)
@@ -617,12 +717,13 @@ impl Backend for ArchBackend {
                         let mut parts = line.split_whitespace();
                         let name = parts.next()?.to_owned();
                         let ver = parts.next().map(CompactString::new);
-                        Some((name, ver))
+                        let size = parts.next().and_then(|s| s.parse::<u64>().ok());
+                        Some((name, ver, size))
                     })
                     .collect();
                 let needs_lookup = rows
                     .iter()
-                    .any(|(name, _)| !req_remove_repos.contains_key(name.as_str()));
+                    .any(|(name, _, _)| !req_remove_repos.contains_key(name.as_str()));
                 let lookup = if needs_lookup {
                     match self.resolve_repos_for_plan(&ctx, cancel).await {
                         Ok(data) => Some(data),
@@ -647,7 +748,7 @@ impl Backend for ArchBackend {
                     .map(|(_, sync_pkgs, _)| build_sync_repo_index(&repo_rank, sync_pkgs))
                     .unwrap_or_default();
 
-                for (name, ver) in rows {
+                for (name, ver, size) in rows {
                     let repo = if let Some(&known) = req_remove_repos.get(name.as_str()) {
                         known
                     } else {
@@ -657,6 +758,10 @@ impl Backend for ArchBackend {
                             .or(ver.as_deref());
                         resolve_installed_repo(&name, inst_ver, false, &by_name).unwrap_or("local")
                     };
+                    if let Some(sz) = size {
+                        installed_delta -= i128::from(sz);
+                        saw_installed_delta = true;
+                    }
                     let key = PkgKey::new(BackendId::Arch, repo, PkgScope::System, name.as_str());
                     plan.to_remove.push(key.clone());
                     remove_candidates.push(Package {
@@ -664,7 +769,7 @@ impl Backend for ArchBackend {
                         version: ver.clone().unwrap_or_default(),
                         installed_version: ver,
                         desc: CompactString::default(),
-                        installed_size: None,
+                        installed_size: size.map(ByteSize),
                         download_size: None,
                         installed: true,
                         explicit: false,
@@ -676,8 +781,32 @@ impl Backend for ArchBackend {
             }
         }
 
+        if !plan.to_install.is_empty() || !plan.to_upgrade.is_empty() {
+            let mut size_keys = Vec::with_capacity(plan.to_install.len() + plan.to_upgrade.len());
+            size_keys.extend(plan.to_install.iter().cloned());
+            size_keys.extend(plan.to_upgrade.iter().cloned());
+            let (sync_res, inst_res) = tokio::join!(
+                self.query_sync_installed_sizes(&size_keys, cancel),
+                self.query_installed_sizes_for(&size_keys, cancel),
+            );
+            let sync_sizes = sync_res?;
+            let inst_sizes = inst_res?;
+            if let Some(delta) = compute_arch_size_delta(
+                &plan.to_install,
+                &plan.to_upgrade,
+                &sync_sizes,
+                &inst_sizes,
+            ) {
+                installed_delta += i128::from(delta);
+                saw_installed_delta = true;
+            }
+        }
+
         if saw_download_size {
             plan.download_size = Some(ByteSize(download_bytes));
+        }
+        if saw_installed_delta {
+            plan.installed_size_delta = i64::try_from(installed_delta).ok();
         }
 
         // Reuse `protected_packages` so `bash`, kernel variants, `extra_protected`, and running
@@ -1400,6 +1529,68 @@ fn parse_expac_installed_meta(
         }
     }
     (sizes, descs)
+}
+
+fn parse_expac_repo_sizes(stdout: &str) -> HashMap<(String, String), u64> {
+    let mut map = HashMap::new();
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut parts = line.split_whitespace();
+        let (Some(repo_pkg), Some(size_s)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some((repo, name)) = repo_pkg.split_once('/') else {
+            continue;
+        };
+        if let Ok(bytes) = size_s.parse::<u64>() {
+            map.insert((repo.to_string(), name.to_string()), bytes);
+        }
+    }
+    map
+}
+
+fn parse_expac_installed_sizes(stdout: &str) -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(size_s)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let Ok(bytes) = size_s.parse::<u64>() {
+            map.insert(name.to_string(), bytes);
+        }
+    }
+    map
+}
+
+/// Computes net installed-size delta (bytes) for `to_install` and `to_upgrade` targets.
+/// Upgrades only contribute when both new sync size and current installed size are known.
+fn compute_arch_size_delta(
+    to_install: &[PkgKey],
+    to_upgrade: &[PkgKey],
+    sync_sizes: &HashMap<(String, String), u64>,
+    installed_sizes: &HashMap<String, u64>,
+) -> Option<i64> {
+    let mut delta: i128 = 0;
+    let mut saw_any = false;
+
+    for key in to_install {
+        if let Some(&new_sz) = sync_sizes.get(&(key.repo.to_string(), key.name.to_string())) {
+            let old_sz = installed_sizes.get(key.name.as_str()).copied().unwrap_or(0);
+            delta += i128::from(new_sz) - i128::from(old_sz);
+            saw_any = true;
+        }
+    }
+    for key in to_upgrade {
+        if let (Some(&new_sz), Some(&old_sz)) = (
+            sync_sizes.get(&(key.repo.to_string(), key.name.to_string())),
+            installed_sizes.get(key.name.as_str()),
+        ) {
+            delta += i128::from(new_sz) - i128::from(old_sz);
+            saw_any = true;
+        }
+    }
+
+    saw_any.then(|| i64::try_from(delta).ok()).flatten()
 }
 
 fn parse_first_column_set(stdout: &str) -> BTreeSet<String> {
@@ -2527,5 +2718,172 @@ Installed Size  : 2.00 MiB
             plan.explicit_targets.is_empty(),
             "already-up-to-date targets must not emit a no-op sudo pacman step"
         );
+    }
+
+    #[test]
+    fn expac_size_parsers_and_delta_math_handle_install_upgrade_shrink_and_unknown() {
+        let sync_sizes = parse_expac_repo_sizes(
+            "cachyos-extra-v3/figlet 669265\nextra/figlet 656977\ncore/glibc 1200000\nextra/slim 500000\n",
+        );
+        let inst_sizes = parse_expac_installed_sizes("glibc 1000000\nslim 800000\n");
+
+        assert_eq!(
+            sync_sizes.get(&("cachyos-extra-v3".to_string(), "figlet".to_string())),
+            Some(&669_265)
+        );
+        assert_eq!(
+            sync_sizes.get(&("extra".to_string(), "figlet".to_string())),
+            Some(&656_977)
+        );
+        assert_eq!(inst_sizes.get("glibc"), Some(&1_000_000));
+
+        // Fresh install (+669265) + dep upgrade (+200000) + shrinking upgrade (-300000).
+        let to_install = vec![
+            PkgKey::new(
+                BackendId::Arch,
+                "cachyos-extra-v3",
+                PkgScope::System,
+                "figlet",
+            ),
+            PkgKey::new(BackendId::Arch, "core", PkgScope::System, "glibc"),
+        ];
+        let to_upgrade = vec![
+            PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "slim"),
+            // Missing installed size on upgrade must be skipped rather than inflating delta.
+            PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "figlet"),
+        ];
+        assert_eq!(
+            compute_arch_size_delta(&to_install, &to_upgrade, &sync_sizes, &inst_sizes),
+            Some(669_265 + 200_000 - 300_000)
+        );
+
+        // No matching sizes returns None (honest unknown).
+        let unknown = vec![PkgKey::new(
+            BackendId::Arch,
+            "extra",
+            PkgScope::System,
+            "ghost",
+        )];
+        assert_eq!(
+            compute_arch_size_delta(&unknown, &[], &sync_sizes, &inst_sizes),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_tx_populates_installed_size_delta_with_expac_fallback_and_remove() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let write_script = |dir: &std::path::Path, name: &str, body: &str| {
+            let path = dir.join(name);
+            let mut f = std::fs::File::create(&path).expect("create script");
+            f.write_all(body.as_bytes()).expect("write script");
+            f.sync_all().expect("sync script");
+            drop(f);
+            let mut perms = std::fs::metadata(&path).expect("stat").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("chmod");
+            path
+        };
+
+        let dir = TempDir::new().expect("tempdir");
+        let pacman = write_script(
+            dir.path(),
+            "pacman",
+            r#"#!/bin/sh
+case "$*" in
+  *"-Sp"*)
+    printf "cachyos-extra-v3 figlet 2.2.5-6.1 110850\ncore glibc 2.42-1 10000\n"
+    exit 0
+    ;;
+  *"-Rp"*)
+    printf "paru 2.2.1-1 8168390\n"
+    exit 0
+    ;;
+  *"-Si"*)
+    printf "Repository      : cachyos-extra-v3\nName            : figlet\nVersion         : 2.2.5-6.1\nDescription     : Banner tool\nDownload Size   : 108.25 KiB\nInstalled Size  : 653.58 KiB\n\nRepository      : core\nName            : glibc\nVersion         : 2.42-1\nDescription     : C library\nDownload Size   : 10.00 KiB\nInstalled Size  : 1.50 MiB\n"
+    exit 0
+    ;;
+  *"-Qi"*)
+    printf "error: package 'figlet' was not found\n" >&2
+    printf "Name            : glibc\nVersion         : 2.41-1\nInstalled Size  : 1.00 MiB\n"
+    exit 1
+    ;;
+esac
+exit 1
+"#,
+        );
+        let expac = write_script(
+            dir.path(),
+            "expac",
+            r#"#!/bin/sh
+if [ "$1" = "-S" ]; then
+  printf "cachyos-extra-v3/figlet 669265\ncore/glibc 1200000\n"
+  exit 0
+fi
+if [ "$1" = "-Q" ]; then
+  printf "glibc 1000000\n"
+  exit 0
+fi
+exit 1
+"#,
+        );
+        let broken_expac = write_script(dir.path(), "expac-broken", "#!/bin/sh\nexit 1\n");
+
+        // 1. Install with expac: exact bytes (+669265 + (1200000 - 1000000) = +869265).
+        let with_expac = ArchBackend::new(ArchBackendConfig {
+            pacman_bin: pacman.clone(),
+            expac_bin: Some(expac),
+            ..ArchBackendConfig::default()
+        });
+        let install_req = TxRequest {
+            install: vec![PkgKey::new(
+                BackendId::Arch,
+                "cachyos-extra-v3",
+                PkgScope::System,
+                "figlet",
+            )],
+            ..TxRequest::default()
+        };
+        let p_expac = with_expac
+            .plan_tx(&install_req, &CancellationToken::new())
+            .await
+            .expect("plan with expac");
+        assert_eq!(p_expac.download_size, Some(ByteSize(120_850)));
+        assert_eq!(p_expac.installed_size_delta, Some(869_265));
+
+        // 2. Broken expac falls back cleanly to pacman -Si + mixed exit-1 -Qi.
+        let with_fallback = ArchBackend::new(ArchBackendConfig {
+            pacman_bin: pacman.clone(),
+            expac_bin: Some(broken_expac),
+            ..ArchBackendConfig::default()
+        });
+        let p_fb = with_fallback
+            .plan_tx(&install_req, &CancellationToken::new())
+            .await
+            .expect("plan with pacman fallback");
+        assert_eq!(p_fb.download_size, Some(ByteSize(120_850)));
+        let expected_fb = parse_bytes("653.58 KiB").unwrap().0 as i64
+            + parse_bytes("1.50 MiB").unwrap().0 as i64
+            - parse_bytes("1.00 MiB").unwrap().0 as i64;
+        assert_eq!(p_fb.installed_size_delta, Some(expected_fb));
+
+        // 3. Removal uses -Rp %s directly (negative bytes).
+        let rm_req = TxRequest {
+            remove: vec![PkgKey::new(
+                BackendId::Arch,
+                "cachyos",
+                PkgScope::System,
+                "paru",
+            )],
+            ..TxRequest::default()
+        };
+        let p_rm = with_expac
+            .plan_tx(&rm_req, &CancellationToken::new())
+            .await
+            .expect("remove plan");
+        assert_eq!(p_rm.installed_size_delta, Some(-8_168_390));
     }
 }
