@@ -11,6 +11,7 @@ mod paths;
 mod runtime;
 mod setup;
 mod terminal_guard;
+mod updates;
 
 use std::env;
 use std::fs::{self, File};
@@ -1068,6 +1069,7 @@ async fn async_main(
             };
             if !dry_run {
                 tracing::info!(aur_only, all, "planning CLI update");
+                updates::print_pre_update_checklist(&host_backends, &cfg);
             } else {
                 tracing::info!(aur_only, all, "running CLI update dry-run");
             }
@@ -1167,6 +1169,9 @@ async fn async_main(
                         success: outcome.exit_code == 0,
                     },
                 );
+                if outcome.exit_code == 0 {
+                    updates::print_post_update_checklist(&host_backends, &cfg);
+                }
                 tracing::info!(
                     exit_code = outcome.exit_code,
                     success = (outcome.exit_code == 0),
@@ -1175,6 +1180,35 @@ async fn async_main(
             }
             drop(_log_guard);
             std::process::exit(outcome.exit_code);
+        }
+        Some(Commands::CheckUpdates {
+            notify,
+            refresh_cache,
+            force,
+            from_timer,
+            json,
+        }) => {
+            let code = updates::run_cli_check_updates(
+                &host_backends,
+                &cfg,
+                &app_paths,
+                &distro,
+                updates::CheckUpdatesOpts {
+                    notify,
+                    refresh_cache,
+                    force,
+                    from_timer,
+                    json,
+                },
+            )
+            .await?;
+            drop(_log_guard);
+            std::process::exit(code);
+        }
+        Some(Commands::Schedule { command }) => {
+            let code = updates::run_cli_schedule(command, &cfg, &app_paths)?;
+            drop(_log_guard);
+            std::process::exit(code);
         }
         Some(Commands::Doctor { json }) => {
             let lc_all = non_empty_env("LC_ALL");

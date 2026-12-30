@@ -113,6 +113,7 @@ quick-starts/tui.md#4-next-steps
 quick-starts/tui.md#quick-start-tui-mode
 reference/cli.md
 reference/cli.md#__complete
+reference/cli.md#check-updates
 reference/cli.md#clean
 reference/cli.md#cli-commands-and-flags-reference
 reference/cli.md#completions
@@ -128,6 +129,7 @@ reference/cli.md#install
 reference/cli.md#list
 reference/cli.md#owns
 reference/cli.md#remove
+reference/cli.md#schedule
 reference/cli.md#search
 reference/cli.md#setup
 reference/cli.md#subcommands

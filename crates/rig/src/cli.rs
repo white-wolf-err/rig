@@ -383,6 +383,21 @@ pub enum ConfigCommand {
     },
 }
 
+#[derive(Debug, Clone, Subcommand)]
+pub enum ScheduleCommand {
+    /// Show current update-check cadence, timer state, and last notification
+    Status,
+    /// Enable scheduled update checks (defaults to weekly if currently off)
+    Enable,
+    /// Disable scheduled update checks and remove generated user timer units
+    Disable,
+    /// Set update-check cadence (`off`, `weekly`, `twice-weekly`, `daily`, or systemd OnCalendar)
+    Set {
+        /// Desired schedule cadence or quoted systemd OnCalendar expression
+        cadence: String,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Run a command inside rig's terminal screen (internal debugging command)
@@ -510,6 +525,29 @@ pub enum Commands {
         /// Skip confirmation prompt (except for protected packages)
         #[arg(long)]
         yes: bool,
+    },
+    /// Check for pending updates without root (optionally notify and warm user caches)
+    CheckUpdates {
+        /// Send a desktop notification when updates exist (respects schedule cooldown)
+        #[arg(long)]
+        notify: bool,
+        /// Refresh user-owned `.rkyv` caches only (never runs `pacman -Sy`)
+        #[arg(long)]
+        refresh_cache: bool,
+        /// Bypass schedule cooldown when `--notify` is set
+        #[arg(long)]
+        force: bool,
+        /// Internal flag used by the generated systemd user service
+        #[arg(long, hide = true)]
+        from_timer: bool,
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage opt-in scheduled update checks (`systemd --user` timer or cron snippet)
+    Schedule {
+        #[command(subcommand)]
+        command: Option<ScheduleCommand>,
     },
     /// Detect OS, install optional helpers/backends, initialize config, and install shell completions
     Setup {

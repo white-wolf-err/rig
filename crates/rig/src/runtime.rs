@@ -452,6 +452,23 @@ pub async fn run_event_loop(
             let aur_live = services.cfg.general.aur_fetch_policy == FetchPolicy::Live;
             spawn_aur_catalog_load(&mut services, aur_live);
         }
+        if services.cfg.updates.background_warmup {
+            let warm_backends = services.backends.clone();
+            let warm_cache = services.cache_file.clone();
+            let warm_distro = services.distro_id.clone();
+            let warm_cfg = services.cfg.clone();
+            tokio::spawn(async move {
+                let cancel = CancellationToken::new();
+                let _ = crate::updates::warm_user_caches(
+                    &warm_backends,
+                    warm_cache.as_deref(),
+                    &warm_distro,
+                    &warm_cfg,
+                    &cancel,
+                )
+                .await;
+            });
+        }
     }
 
     let mut events = event::EventStream::new();

@@ -78,7 +78,23 @@ Compute and print a removal [Transaction Plan](../learn/04-backends-and-safety.m
 rig update [--aur | --flatpak | --all] [--dry-run] [--yes]
 ```
 
-Preview and run a full system upgrade (on Arch, always full `pacman -Syu`, never partial upgrades). See [Arch backend](../learn/04-backends-and-safety.md#arch-backend).
+Preview and run a full system upgrade (on Arch, always full `pacman -Syu`, never partial upgrades). When `[updates].guided_checklist = true`, prints a brief pre-update Arch News headline (when Arch/CachyOS is online) and a post-update checklist (`.pacnew`/`.pacsave`/`.rpmnew`/`.dpkg-new`/`.apk-new`, orphans, cache size, and reboot/kernel status). See [Arch backend](../learn/04-backends-and-safety.md#arch-backend).
+
+### `check-updates`
+
+```text
+rig check-updates [--notify] [--refresh-cache] [--force] [--json]
+```
+
+Read-only, non-root check across the native package manager (`checkupdates` on Arch — never `pacman -Sy`, `--cacheonly` on DNF, `--no-refresh` on Zypper, `--no-network` on APK, local lists on APT), AUR (`-Qua`), Flatpak (`remote-ls --updates`), and Snap (`refresh --list`). With `--refresh-cache`, warms user-owned `.rkyv` caches only. With `--notify`, sends one `notify-send` desktop alert per configured schedule cooldown (`--force` bypasses cooldown).
+
+### `schedule`
+
+```text
+rig schedule [status | enable | disable | set <off|weekly|twice-weekly|daily|OnCalendar>]
+```
+
+Inspect or manage opt-in scheduled update checks using zero-daemon `systemd --user` timer units (`rig-check-updates.{service,timer}` with `OnStartupSec=5m` and `Persistent=true`). On hosts without a `systemd --user` bus, prints a ready-to-use `cron` entry instead.
 
 ### `setup`
 

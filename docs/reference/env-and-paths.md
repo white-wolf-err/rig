@@ -37,5 +37,7 @@ Learn concepts: [Themes, color depth, and icons](../learn/06-tui-and-theming.md#
 | `$XDG_STATE_HOME/rig/rig.log` | Tracing log file (`0600`, `O_NOFOLLOW`, rotates above 5 MiB). |
 | `$XDG_STATE_HOME/rig/history.jsonl` | UTC-timestamped transaction history log. |
 | `$XDG_STATE_HOME/rig/active_run.json` | In-flight transaction crash marker (cleared cleanly on exit). |
+| `$XDG_STATE_HOME/rig/last-update-notify.json` | Cooldown state for `rig check-updates --notify` so alerts match the configured schedule. |
+| `$XDG_CONFIG_HOME/systemd/user/rig-check-updates.{service,timer}` | Opt-in user timer units written by `rig schedule enable` / `set`. |
 | `$XDG_STATE_HOME/rig/pkgbuilds/` | Opt-in AUR `PKGBUILD` baseline files (`0700` dir, `0600` files, `O_NOFOLLOW`). |
 | `$XDG_RUNTIME_DIR/rig/rig.lock` | Instance `flock(2)` file (falls back to `$XDG_STATE_HOME/rig/rig.lock`; never unlinked). |

@@ -122,7 +122,13 @@ def check_coverage_and_ref_links(errors: list[str]) -> dict[str, str]:
     cmd_block = re.search(r"pub enum Commands\s*\{(.*?)\n\}", cli_rs, re.DOTALL)
     if cmd_block:
         for variant in re.findall(r"^\s{4}([A-Z][A-Za-z0-9]*)\s*(?:\{|\(|,)", cmd_block.group(1), re.MULTILINE):
-            expected = "__complete" if variant == "Complete" else variant.lower()
+            expected = (
+                "__complete"
+                if variant == "Complete"
+                else "check-updates"
+                if variant == "CheckUpdates"
+                else variant.lower()
+            )
             if f"### `{expected}`" not in cli_doc:
                 errors.append(f"cli coverage: subcommand `{expected}` missing heading in docs/reference/cli.md")
     cfg_cmd_block = re.search(r"pub enum ConfigCommand\s*\{(.*?)\n\}", cli_rs, re.DOTALL)
