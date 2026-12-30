@@ -15,7 +15,8 @@ use crate::backend::{
 };
 use crate::cache::SourceStamp;
 use crate::util::{
-    find_in_path, is_running_kernel_package, run_capture, running_kernel_release, stat_source_stamp,
+    find_in_path, host_is_offline, is_running_kernel_package, run_capture, running_kernel_release,
+    stat_source_stamp,
 };
 
 #[derive(Debug, Clone)]
@@ -119,9 +120,14 @@ impl Backend for ApkBackend {
         ctx: &QueryContext,
         cancel: &CancellationToken,
     ) -> Result<BackendSnapshot, BackendError> {
-        let avail_args = vec!["list".to_owned(), "--available".to_owned()];
+        let offline = host_is_offline();
+        let mut avail_args = vec!["list".to_owned(), "--available".to_owned()];
         let inst_args = vec!["list".to_owned(), "--installed".to_owned()];
-        let upg_args = vec!["list".to_owned(), "--upgradable".to_owned()];
+        let mut upg_args = vec!["list".to_owned(), "--upgradable".to_owned()];
+        if offline {
+            avail_args.push("--no-network".to_owned());
+            upg_args.push("--no-network".to_owned());
+        }
 
         let (avail_res, inst_res, upg_res) = tokio::join!(
             self.run_cached(ctx, &avail_args, &[0], cancel),
@@ -130,8 +136,18 @@ impl Backend for ApkBackend {
         );
 
         let installed = parse_apk_list_output(&inst_res?.stdout);
-        let upgradable = parse_apk_upgradable_output(&upg_res?.stdout);
-        let available = parse_apk_list_output(&avail_res?.stdout);
+        let upgradable = match upg_res {
+            Ok(out) => parse_apk_upgradable_output(&out.stdout),
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+            Err(_) if offline => BTreeMap::new(),
+            Err(err) => return Err(err),
+        };
+        let available = match avail_res {
+            Ok(out) => parse_apk_list_output(&out.stdout),
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+            Err(_) if offline => Vec::new(),
+            Err(err) => return Err(err),
+        };
 
         let mut map: BTreeMap<String, Package> = BTreeMap::new();
         for (name, ver) in available {
@@ -190,13 +206,16 @@ impl Backend for ApkBackend {
         key: &PkgKey,
         cancel: &CancellationToken,
     ) -> Result<PkgDetail, BackendError> {
-        let args = vec![
+        let mut args = vec![
             "info".to_owned(),
             "-s".to_owned(),
             "-d".to_owned(),
             "-w".to_owned(),
             key.name.to_string(),
         ];
+        if host_is_offline() {
+            args.insert(1, "--no-network".to_owned());
+        }
         let out = run_capture(&self.cfg.apk_bin, &args, &[0], cancel).await?;
         Ok(parse_apk_info_output(&out.stdout))
     }

@@ -15,7 +15,8 @@ use crate::backend::{
 };
 use crate::cache::SourceStamp;
 use crate::util::{
-    find_in_path, is_running_kernel_package, run_capture, running_kernel_release, stat_source_stamp,
+    find_in_path, host_is_offline, is_running_kernel_package, run_capture, running_kernel_release,
+    stat_source_stamp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +149,8 @@ impl Backend for DnfBackend {
             "--qf".to_owned(),
             "%{NAME}\t%{EVR}\t%{SIZE}\t%{SUMMARY}\n".to_owned(),
         ];
-        let rq_args = match self.cfg.flavor {
+        let offline = host_is_offline();
+        let mut rq_args = match self.cfg.flavor {
             DnfFlavor::Dnf5 => vec![
                 "repoquery".to_owned(),
                 "--available".to_owned(),
@@ -166,11 +168,15 @@ impl Backend for DnfBackend {
                     .to_owned(),
             ],
         };
-        let upd_args = match self.cfg.flavor {
+        let mut upd_args = match self.cfg.flavor {
             DnfFlavor::Dnf5 => vec!["check-upgrade".to_owned(), "--json".to_owned()],
             // Verified on Rocky Linux 9.9 dnf4 4.14.0.
             DnfFlavor::Dnf4 => vec!["check-update".to_owned(), "--color=never".to_owned()],
         };
+        if offline {
+            rq_args.insert(0, "--cacheonly".to_owned());
+            upd_args.insert(0, "--cacheonly".to_owned());
+        }
 
         let (rpm_res, rq_res, upd_res) = tokio::join!(
             self.run_cached(ctx, &self.cfg.rpm_bin, &rpm_args, &[0], cancel),
@@ -180,13 +186,22 @@ impl Backend for DnfBackend {
         );
 
         let installed_map = parse_rpm_qa(&rpm_res?.stdout);
-        let upd_stdout = upd_res?.stdout;
-        let updates = match self.cfg.flavor {
-            DnfFlavor::Dnf5 => parse_dnf_check_update_json(&upd_stdout)
-                .unwrap_or_else(|_| parse_dnf_check_update(&upd_stdout)),
-            DnfFlavor::Dnf4 => parse_dnf_check_update(&upd_stdout),
+        let updates = match upd_res {
+            Ok(out) => match self.cfg.flavor {
+                DnfFlavor::Dnf5 => parse_dnf_check_update_json(&out.stdout)
+                    .unwrap_or_else(|_| parse_dnf_check_update(&out.stdout)),
+                DnfFlavor::Dnf4 => parse_dnf_check_update(&out.stdout),
+            },
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+            Err(_) if offline => BTreeMap::new(),
+            Err(err) => return Err(err),
         };
-        let mut packages = parse_dnf_repoquery(&rq_res?.stdout);
+        let mut packages = match rq_res {
+            Ok(out) => parse_dnf_repoquery(&out.stdout),
+            Err(BackendError::Cancelled) => return Err(BackendError::Cancelled),
+            Err(_) if offline => Vec::new(),
+            Err(err) => return Err(err),
+        };
         let running_kernel = running_kernel_release();
         merge_rpm_installed(
             &mut packages,
@@ -206,7 +221,7 @@ impl Backend for DnfBackend {
         key: &PkgKey,
         cancel: &CancellationToken,
     ) -> Result<PkgDetail, BackendError> {
-        let args = match self.cfg.flavor {
+        let mut args = match self.cfg.flavor {
             DnfFlavor::Dnf5 => vec![
                 "info".to_owned(),
                 "--color=never".to_owned(),
@@ -221,6 +236,9 @@ impl Backend for DnfBackend {
                 key.name.to_string(),
             ],
         };
+        if host_is_offline() {
+            args.insert(0, "--cacheonly".to_owned());
+        }
         let out = run_capture(&self.cfg.dnf_bin, &args, &[0], cancel).await?;
         Ok(parse_dnf_info(&out.stdout))
     }

@@ -138,6 +138,72 @@ pub fn is_running_kernel_package(
     false
 }
 
+/// Returns `true` only when Linux routing tables are readable and show no active default route.
+/// Returns `false` when online or when routing tables cannot be read (so online behavior stays unchanged).
+#[must_use]
+pub(crate) fn host_is_offline() -> bool {
+    let v4 = fs::read_to_string("/proc/net/route").ok();
+    let v6 = fs::read_to_string("/proc/net/ipv6_route").ok();
+    if v4.is_none() && v6.is_none() {
+        return false;
+    }
+    let has_v4 = v4.as_deref().is_some_and(has_active_ipv4_default_route);
+    let has_v6 = v6.as_deref().is_some_and(has_active_ipv6_default_route);
+    !has_v4 && !has_v6
+}
+
+fn is_iface_operstate_active(iface: &str) -> bool {
+    let path = format!("/sys/class/net/{iface}/operstate");
+    match fs::read_to_string(path) {
+        Ok(state) => {
+            let s = state.trim();
+            !matches!(s, "down" | "dormant" | "notpresent")
+        }
+        Err(_) => true,
+    }
+}
+
+fn has_active_ipv4_default_route(route_table: &str) -> bool {
+    for line in route_table.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(iface) = cols.next() else { continue };
+        let Some(dest) = cols.next() else { continue };
+        let _gw = cols.next();
+        let Some(flags_hex) = cols.next() else {
+            continue;
+        };
+        let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
+        // RTF_UP = 0x1
+        if dest == "00000000" && (flags & 0x1) != 0 && is_iface_operstate_active(iface) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_active_ipv6_default_route(route_table: &str) -> bool {
+    for line in route_table.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let dest = cols[0];
+        let prefix_len = cols[1];
+        let flags = u32::from_str_radix(cols[8], 16).unwrap_or(0);
+        let iface = cols[9];
+        // Skip loopback and link-down entries.
+        if dest == "00000000000000000000000000000000"
+            && prefix_len == "00"
+            && iface != "lo"
+            && (flags & 0x1) != 0
+            && is_iface_operstate_active(iface)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs a non-interactive read-only subprocess with `LC_ALL=C`, `LANG=C`, `NO_COLOR=1`,
 /// cooperative cancellation, and `kill_on_drop(true)`.
 pub(crate) async fn run_capture(
@@ -273,5 +339,14 @@ mod tests {
             Some("6.12.5-200.fc41.x86_64"),
             Some("6.12.5-200.fc41.x86_64")
         ));
+    }
+
+    #[test]
+    fn route_helpers_detect_empty_and_default_routes() {
+        let empty_v4 =
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n";
+        assert!(!has_active_ipv4_default_route(empty_v4));
+        let lo_v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000001 00000000 00000000 00000001 lo\n";
+        assert!(!has_active_ipv6_default_route(lo_v6));
     }
 }
