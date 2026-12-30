@@ -785,7 +785,7 @@ pub fn parse_dnf_assumeno_plan(stdout: &str) -> TxPlan {
             continue;
         }
 
-        if section.is_empty() {
+        if section.is_empty() || line.starts_with("replacing ") {
             continue;
         }
         let mut parts = line.split_whitespace();
@@ -1499,5 +1499,18 @@ audit-libs\t3.1.5-9.el9\tbaseos\t108000\t305000\tDynamic library for libaudit
         fn key_name(&self) -> &str {
             self.name.as_str()
         }
+    }
+
+    #[test]
+    fn parse_dnf5_assumeno_skips_replacing_continuation_lines() {
+        let raw = "\
+Upgrading:
+ fips-provider  x86_64  1.5.3-3.fc45  updates  1.0 MiB
+   replacing fips-provider  x86_64  0:1.5.3-2.fc45  @System  1.0 MiB
+Transaction Summary:
+";
+        let plan = parse_dnf_assumeno_plan(raw);
+        assert_eq!(plan.to_upgrade.len(), 1);
+        assert_eq!(plan.to_upgrade[0].name.as_str(), "fips-provider");
     }
 }

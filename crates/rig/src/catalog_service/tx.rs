@@ -150,6 +150,10 @@ pub async fn run_cli_tx(
             p.explicit_targets.push(aur_key.clone());
             p.to_install.push(aur_key.clone());
         }
+        // AUR source tarballs and build outputs have unknown size prior to fetching/building,
+        // so clear partial native totals rather than reporting e.g. `Download 0 B`.
+        p.download_size = None;
+        p.installed_size_delta = None;
         p.warnings.push(
             "AUR packages are built as your user via paru/yay; final installation via pacman -U is system-wide."
                 .to_owned(),
