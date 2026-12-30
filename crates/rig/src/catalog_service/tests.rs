@@ -362,6 +362,33 @@ fn plan_summary_hides_dry_run_unless_requested_and_confirm_defaults_yes() {
     assert!(!is_confirm_yes("n"));
     assert!(!is_confirm_yes("no"));
     assert!(!is_confirm_yes("q"));
+
+    let fp_plan = TxPlan {
+        to_install: vec![
+            PkgKey::new(
+                BackendId::Flatpak,
+                "flathub",
+                PkgScope::System,
+                "io.github.seadve.Kooha",
+            ),
+            PkgKey::new(
+                BackendId::Flatpak,
+                "flathub",
+                PkgScope::User,
+                "com.github.tchx84.Flatseal",
+            ),
+        ],
+        ..TxPlan::default()
+    };
+    let fp_text = format_plan_summary_text(&fp_plan, true, false);
+    assert!(
+        fp_text.contains("flathub/io.github.seadve.Kooha (system)"),
+        "got:\n{fp_text}"
+    );
+    assert!(
+        fp_text.contains("flathub/com.github.tchx84.Flatseal (user)"),
+        "got:\n{fp_text}"
+    );
 }
 
 #[test]

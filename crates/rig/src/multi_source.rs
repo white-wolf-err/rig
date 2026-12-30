@@ -1227,6 +1227,13 @@ pub async fn run_cli_install_all(
     let mut snap_targets = Vec::new();
 
     for raw in packages {
+        if let TargetRoute::EmptyPrefix(prefix) =
+            classify_target_route(raw, backends.flatpak.is_some())
+        {
+            return Err(color_eyre::eyre::eyre!(empty_prefix_error(
+                prefix, "install"
+            )));
+        }
         if let Some(name) = raw.strip_prefix("aur/") {
             aur_targets.push(PkgKey::new(BackendId::Aur, "aur", PkgScope::System, name));
             continue;
@@ -1335,8 +1342,14 @@ pub async fn run_cli_install_all(
 
         let picked = if candidates.len() == 1 {
             vec![candidates[0].key.clone()]
+        } else if let Some(preferred) = pick_same_native_exact_match(raw, &candidates) {
+            eprintln_note(&format!(
+                "multiple repositories provide '{raw}'; selecting '{}' in repo order.",
+                format_source_tag(&preferred)
+            ));
+            vec![preferred]
         } else {
-            prompt_pick_candidates(raw, &candidates)?
+            prompt_pick_candidates(raw, &candidates, opts.yes)?
         };
         if picked.is_empty() {
             println!("{}", fmt_cancelled(stdout_styled()));
@@ -1354,6 +1367,40 @@ pub async fn run_cli_install_all(
 
     let mut exit_code = 0;
     let mut executed = false;
+    // On Arch, chain official + AUR targets through `run_cli_tx` so both steps share ONE
+    // controlling PTY and reuse `sudo`'s per-TTY ticket while scrubbing askpass before AUR runs.
+    let chain_arch_and_aur =
+        backends.arch.is_some() && !native_targets.is_empty() && !aur_targets.is_empty();
+    if chain_arch_and_aur {
+        let helper = backends
+            .aur
+            .as_deref()
+            .ok_or_else(|| color_eyre::eyre::eyre!("No AUR helper (paru/yay) found in $PATH"))?;
+        for k in &aur_targets {
+            if let Err(err) = helper.inspect(k, &cancel).await {
+                if matches!(err, BackendError::Cancelled) {
+                    return Err(color_eyre::eyre::eyre!("cancelled"));
+                }
+                eprintln_error(&format!("could not verify AUR package '{}': {err}", k.name));
+                return Ok(CliTxOutcome::skipped(1));
+            }
+        }
+        let mut combined = Vec::with_capacity(native_targets.len() + aur_targets.len());
+        combined.append(&mut native_targets);
+        combined.append(&mut aur_targets);
+        let outcome = execute_native_install(
+            backends, cache_file, state_dir, distro_id, cfg, combined, opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+        if exit_code != 0 {
+            return Ok(CliTxOutcome {
+                exit_code,
+                executed,
+            });
+        }
+    }
     if !native_targets.is_empty() {
         let outcome = execute_native_install(
             backends,
@@ -1452,7 +1499,28 @@ pub async fn run_cli_install_all(
     })
 }
 
-fn prompt_pick_candidates(query: &str, candidates: &[Package]) -> color_eyre::Result<Vec<PkgKey>> {
+/// When multiple exact matches all share the same native backend and package name
+/// (e.g. CachyOS `cachyos-extra-v3/figlet` and `extra/figlet`), pick the first in repo order
+/// (matching `pacman -S <name>`). Never collapses across different backends or names.
+fn pick_same_native_exact_match(raw: &str, candidates: &[Package]) -> Option<PkgKey> {
+    let first = candidates.first()?;
+    if matches!(
+        first.key.backend,
+        BackendId::Aur | BackendId::Flatpak | BackendId::Snap
+    ) {
+        return None;
+    }
+    let all_same = candidates
+        .iter()
+        .all(|c| c.key.backend == first.key.backend && c.key.name.eq_ignore_ascii_case(raw));
+    all_same.then(|| first.key.clone())
+}
+
+fn prompt_pick_candidates(
+    query: &str,
+    candidates: &[Package],
+    yes: bool,
+) -> color_eyre::Result<Vec<PkgKey>> {
     let styled = stdout_styled();
     println!(
         "{}",
@@ -1471,9 +1539,14 @@ fn prompt_pick_candidates(query: &str, candidates: &[Package]) -> color_eyre::Re
         );
         println!("  {num} {row}");
     }
-    if !io::stdin().is_terminal() {
+    if yes || !io::stdin().is_terminal() {
+        let mode = if yes {
+            "with --yes"
+        } else {
+            "in non-interactive mode"
+        };
         eprintln_error(&format!(
-            "'{query}' is ambiguous in non-interactive mode; specify an explicit target (e.g. repo/name, aur/name, or flatpak/app-id)."
+            "'{query}' is ambiguous {mode}; specify an explicit target (e.g. repo/name, aur/name, or flatpak/app-id)."
         ));
         return Ok(Vec::new());
     }
@@ -2073,5 +2146,40 @@ mod tests {
         assert!(arch.contains("--aur|--flatpak|--all)"));
         assert!(arch.contains("(--aur, --all)"));
         assert!(!arch.contains("exec:"));
+    }
+
+    #[test]
+    fn pick_same_native_exact_match_prefers_first_repo_only_when_unambiguous() {
+        let mk = |backend, repo, name| Package {
+            key: PkgKey::new(backend, repo, PkgScope::System, name),
+            version: "1.0".into(),
+            installed_version: None,
+            desc: "".into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        };
+        let same = vec![
+            mk(BackendId::Arch, "cachyos-extra-v3", "figlet"),
+            mk(BackendId::Arch, "extra", "figlet"),
+        ];
+        let picked = pick_same_native_exact_match("figlet", &same).expect("same native exact");
+        assert_eq!(picked.repo.as_str(), "cachyos-extra-v3");
+
+        let cross_source = vec![
+            mk(BackendId::Arch, "extra", "figlet"),
+            mk(BackendId::Aur, "aur", "figlet"),
+        ];
+        assert!(pick_same_native_exact_match("figlet", &cross_source).is_none());
+
+        let diff_names = vec![
+            mk(BackendId::Arch, "extra", "figlet"),
+            mk(BackendId::Arch, "extra", "figlet-fonts"),
+        ];
+        assert!(pick_same_native_exact_match("figlet", &diff_names).is_none());
     }
 }

@@ -427,11 +427,24 @@ pub(super) fn format_plan_summary_text(plan: &TxPlan, dry_run: bool, styled: boo
             keys.len()
         ));
         for k in keys {
+            let scope_suffix = if k.backend == BackendId::Flatpak {
+                let label = match k.scope {
+                    PkgScope::User => "user",
+                    PkgScope::System => "system",
+                };
+                if styled {
+                    format!(" {dim}({label}){reset}")
+                } else {
+                    format!(" ({label})")
+                }
+            } else {
+                String::new()
+            };
             if k.repo.is_empty() {
-                buf.push_str(&format!("    {bold}{}{reset}\n", k.name));
+                buf.push_str(&format!("    {bold}{}{reset}{scope_suffix}\n", k.name));
             } else {
                 buf.push_str(&format!(
-                    "    {dim}{}/{reset}{bold}{}{reset}\n",
+                    "    {dim}{}/{reset}{bold}{}{reset}{scope_suffix}\n",
                     k.repo, k.name
                 ));
             }
@@ -542,6 +555,17 @@ pub(crate) fn confirm_cli_plan(
     Ok(true)
 }
 
+fn is_foreground_tty(stdin: &io::Stdin) -> bool {
+    if !stdin.is_terminal() {
+        return false;
+    }
+    // Avoid SIGTTOU/SIGTTIN when invoked in a background process group (e.g. GNU `timeout` without `--foreground`).
+    match rustix::termios::tcgetpgrp(stdin) {
+        Ok(fg_pgid) => fg_pgid == rustix::process::getpgrp(),
+        Err(_) => false,
+    }
+}
+
 struct TtyPassThroughGuard {
     stdin: io::Stdin,
     orig: rustix::termios::Termios,
@@ -550,7 +574,7 @@ struct TtyPassThroughGuard {
 impl TtyPassThroughGuard {
     fn enter() -> Option<Self> {
         let stdin = io::stdin();
-        if !stdin.is_terminal() {
+        if !is_foreground_tty(&stdin) {
             return None;
         }
         let orig = tcgetattr(&stdin).ok()?;
@@ -566,12 +590,14 @@ impl TtyPassThroughGuard {
 
 impl Drop for TtyPassThroughGuard {
     fn drop(&mut self) {
-        let _ = tcsetattr(&self.stdin, OptionalActions::Now, &self.orig);
+        if is_foreground_tty(&self.stdin) {
+            let _ = tcsetattr(&self.stdin, OptionalActions::Now, &self.orig);
+        }
     }
 }
 
 fn spawn_stdin_forwarder(ctrl: PtyController, stop: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
-    if !io::stdin().is_terminal() {
+    if !is_foreground_tty(&io::stdin()) {
         return None;
     }
     std::thread::Builder::new()
@@ -859,11 +885,20 @@ pub(crate) fn print_recovery_hint(backend: BackendId, tail_lines: &[String], no_
 pub(crate) async fn spawn_and_stream_pty_with_tail(
     spec: PtyCommandSpec,
     interactive: bool,
+    statusfd_rx: Option<watch::Receiver<ProgressState>>,
+) -> color_eyre::Result<(i32, Vec<String>)> {
+    spawn_and_stream_pty_with_tail_mode(spec, interactive, statusfd_rx, false).await
+}
+
+pub(crate) async fn spawn_and_stream_pty_with_tail_mode(
+    spec: PtyCommandSpec,
+    interactive: bool,
     mut statusfd_rx: Option<watch::Receiver<ProgressState>>,
+    is_remove: bool,
 ) -> color_eyre::Result<(i32, Vec<String>)> {
     if !io::stdout().is_terminal() {
         let handle = PtyHandle::spawn(spec)?;
-        return run_pty_streaming_with_tail(handle, interactive, statusfd_rx).await;
+        return run_pty_streaming_with_tail_mode(handle, interactive, statusfd_rx, is_remove).await;
     }
 
     let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -966,10 +1001,11 @@ pub(crate) async fn spawn_and_stream_pty(
         .map(|(rc, _)| rc)
 }
 
-pub(crate) async fn run_pty_streaming_with_tail(
+pub(crate) async fn run_pty_streaming_with_tail_mode(
     handle: PtyHandle,
     interactive: bool,
     mut statusfd_rx: Option<watch::Receiver<ProgressState>>,
+    is_remove: bool,
 ) -> color_eyre::Result<(i32, Vec<String>)> {
     let ctrl = handle.controller();
     let mut snap_rx = handle.subscribe_snapshots();
@@ -1019,7 +1055,7 @@ pub(crate) async fn run_pty_streaming_with_tail(
             }, if statusfd_rx.is_some() => {
                 if s_changed.is_ok() && let Some(rx) = statusfd_rx.as_ref() {
                     let st = rx.borrow().clone();
-                    print_statusfd_milestone(&st, &mut last_status_label, &mut seen_warnings);
+                    print_statusfd_milestone(&st, &mut last_status_label, &mut seen_warnings, is_remove);
                 } else {
                     statusfd_rx = None;
                 }
@@ -1035,7 +1071,7 @@ pub(crate) async fn run_pty_streaming_with_tail(
 
     if let Some(rx) = statusfd_rx.as_ref() {
         let st = rx.borrow().clone();
-        print_statusfd_milestone(&st, &mut last_status_label, &mut seen_warnings);
+        print_statusfd_milestone(&st, &mut last_status_label, &mut seen_warnings, is_remove);
     }
     if let Some(err) = completion.transcript_error {
         tracing::warn!(error = %err, "PTY transcript write failed");
@@ -1434,7 +1470,7 @@ pub async fn run_cli_non_arch_tx(
             };
             let sess = spawn_apt_statusfd_session()?;
             let spec = apt.build_status_fd_fifo_command(&rm_plan, &exec_opts, &sess.fifo_path);
-            sessions.push(Some(sess));
+            sessions.push((Some(sess), true));
             out.push(spec);
         }
         if !plan.to_install.is_empty() || !plan.to_upgrade.is_empty() {
@@ -1445,13 +1481,13 @@ pub async fn run_cli_non_arch_tx(
             };
             let sess = spawn_apt_statusfd_session()?;
             let spec = apt.build_status_fd_fifo_command(&add_plan, &exec_opts, &sess.fifo_path);
-            sessions.push(Some(sess));
+            sessions.push((Some(sess), false));
             out.push(spec);
         }
         if out.is_empty() {
             let sess = spawn_apt_statusfd_session()?;
             let spec = apt.build_status_fd_fifo_command(&plan, &exec_opts, &sess.fifo_path);
-            sessions.push(Some(sess));
+            sessions.push((Some(sess), false));
             out.push(spec);
         }
         out.into_iter().zip(sessions).collect::<Vec<_>>()
@@ -1459,13 +1495,13 @@ pub async fn run_cli_non_arch_tx(
         backend
             .build_tx_commands(&plan, &exec_opts)
             .into_iter()
-            .map(|c| (c, None))
+            .map(|c| (c, (None, false)))
             .collect()
     };
 
     crate::ops::write_active_run_marker(state_dir, &format_plan_marker_label(&plan));
     let mut exit_code = 0;
-    for (mut cmd, sess) in cmds {
+    for (mut cmd, (sess, is_remove)) in cmds {
         if use_apt_fancy {
             enable_apt_fancy_progress(&mut cmd);
         }
@@ -1505,8 +1541,13 @@ pub async fn run_cli_non_arch_tx(
         })?;
 
         let status_rx = sess.as_ref().map(|s| s.rx.clone());
-        let (rc, tail_lines) =
-            spawn_and_stream_pty_with_tail(pty_spec, pty_stdin_interactive, status_rx).await?;
+        let (rc, tail_lines) = spawn_and_stream_pty_with_tail_mode(
+            pty_spec,
+            pty_stdin_interactive,
+            status_rx,
+            is_remove,
+        )
+        .await?;
         exit_code = rc;
         drop(askpass_guard);
         if let Some(s) = sess {

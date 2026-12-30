@@ -174,6 +174,7 @@ pub(super) fn print_statusfd_milestone(
     state: &ProgressState,
     last_label: &mut String,
     seen_warnings: &mut BTreeSet<String>,
+    is_remove: bool,
 ) {
     for w in &state.warnings {
         if seen_warnings.insert(w.to_string()) {
@@ -182,6 +183,11 @@ pub(super) fn print_statusfd_milestone(
     }
     let mut parts = Vec::new();
     for phase in &state.phases {
+        let phase_label = if is_remove && phase.kind == rig_core::PhaseKind::Install {
+            "Remove"
+        } else {
+            phase.kind.label()
+        };
         match &phase.status {
             PhaseStatus::Active(ProgressSignal::Determinate {
                 done,
@@ -201,10 +207,10 @@ pub(super) fn print_statusfd_milestone(
                 if let Some(eta) = eta_secs {
                     extra.push_str(&format!(" ETA {eta}s"));
                 }
-                parts.push(format!("{}: {pct}%{extra}", phase.kind.label()));
+                parts.push(format!("{phase_label}: {pct}%{extra}"));
             }
             PhaseStatus::Active(ProgressSignal::Indeterminate { label }) => {
-                parts.push(format!("{}: {label}", phase.kind.label()));
+                parts.push(format!("{phase_label}: {label}"));
             }
             _ => {}
         }

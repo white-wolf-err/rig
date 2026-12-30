@@ -688,6 +688,14 @@ async fn async_main(
                 eprintln_error("no packages provided");
                 std::process::exit(2);
             }
+            for raw in &packages {
+                if let TargetRoute::EmptyPrefix(prefix) =
+                    classify_target_route(raw, host_backends.flatpak.is_some())
+                {
+                    eprintln_error(&empty_prefix_error(prefix, "install"));
+                    std::process::exit(2);
+                }
+            }
             let _lock = match (!dry_run)
                 .then_some(app_paths.lock_file.as_deref())
                 .flatten()
@@ -707,7 +715,17 @@ async fn async_main(
                 aur_scoped: host_backends.aur_scoped || aur_only,
             };
             let state_dir = app_paths.state_dir.as_deref();
-            let outcome = if all {
+            let auto_multi_install = !all
+                && !aur_only
+                && packages.iter().any(|raw| {
+                    matches!(
+                        classify_target_route(raw, host_backends.flatpak.is_some()),
+                        TargetRoute::Flatpak(_)
+                            | TargetRoute::Snap(_)
+                            | TargetRoute::ReverseDnsFlatpak(_)
+                    )
+                });
+            let outcome = if all || auto_multi_install {
                 let stamps = host_backends.primary_source_stamps();
                 run_cli_install_all(
                     &host_backends,
