@@ -165,13 +165,20 @@ pub fn clear_active_run_marker(state_dir: Option<&Path>) {
     let _ = fs::remove_file(dir.join("active_run.json"));
 }
 
-/// Returns a warning message if a prior run crashed while executing a transaction (`U-05`).
+/// Reads `active_run.json` when present and valid (`U-05`).
 #[must_use]
-pub fn check_stale_active_run(state_dir: Option<&Path>) -> Option<String> {
+pub fn read_active_run_marker(state_dir: Option<&Path>) -> Option<(PathBuf, ActiveRunMarker)> {
     let dir = state_dir?;
     let path = dir.join("active_run.json");
     let raw = fs::read_to_string(&path).ok()?;
     let marker: ActiveRunMarker = serde_json::from_str(&raw).ok()?;
+    Some((path, marker))
+}
+
+/// Returns a warning message if a prior run crashed while executing a transaction (`U-05`).
+#[must_use]
+pub fn check_stale_active_run(state_dir: Option<&Path>) -> Option<String> {
+    let (_, marker) = read_active_run_marker(state_dir)?;
     Some(format!(
         "Previous transaction '{}' (pid {}) ended unexpectedly; verify package state.",
         marker.label, marker.pid
@@ -424,6 +431,10 @@ pub async fn run_cli_doctor(
     let escalator = detect_escalator(cfg.general.privilege_escalator);
     let cached_cred = escalator.is_some_and(has_cached_credentials);
     let sudo_ver = probe_sudo_version();
+    let sudo_note = crate::doctor::sudo_timestamp_note(escalator, cached_cred);
+    let network_diag = crate::doctor::probe_network_status();
+    let completions_diag = crate::doctor::diagnose_completions(is_arch, backends.flatpak.is_some());
+    let now = crate::doctor::current_time();
     let aur_avail = if is_arch {
         AurHelperAvailability::probe()
     } else {
@@ -441,13 +452,24 @@ pub async fn run_cli_doctor(
     let cache_status = match app_paths.cache_file.as_deref() {
         Some(path) => {
             let stamps = backends.primary_source_stamps();
+            let age_secs = crate::doctor::file_age_secs(path, now);
             match load_catalog_validated(path, &stamps) {
                 CacheReadOutcome::Hit(cat) => {
                     let sz = fs::metadata(path).map_or(0, |m| m.len());
-                    json!({ "status": "valid", "path": path, "bytes": sz, "packages": cat.packages.len() })
+                    json!({
+                        "status": "valid",
+                        "path": path,
+                        "bytes": sz,
+                        "packages": cat.packages.len(),
+                        "age_secs": age_secs,
+                    })
                 }
                 CacheReadOutcome::Miss(reason) => {
-                    json!({ "status": format!("miss ({reason:?})"), "path": path })
+                    json!({
+                        "status": format!("miss ({reason:?})"),
+                        "path": path,
+                        "age_secs": age_secs,
+                    })
                 }
             }
         }
@@ -467,9 +489,21 @@ pub async fn run_cli_doctor(
             return json!({ "status": "not cached", "path": p });
         }
         let sz = fs::metadata(&p).map_or(0, |m| m.len());
+        let age_secs = crate::doctor::file_age_secs(&p, now);
         match with_validated_archive_allow_stale(&p, |a| a.catalog.packages.len()) {
-            Some(count) => json!({ "status": "valid", "path": p, "bytes": sz, "packages": count }),
-            None => json!({ "status": "invalid", "path": p, "bytes": sz }),
+            Some(count) => json!({
+                "status": "valid",
+                "path": p,
+                "bytes": sz,
+                "packages": count,
+                "age_secs": age_secs,
+            }),
+            None => json!({
+                "status": "invalid",
+                "path": p,
+                "bytes": sz,
+                "age_secs": age_secs,
+            }),
         }
     };
     let aur_cache_status = is_arch.then(|| optional_cache_info(AUR_CATALOG_CACHE_FILE));
@@ -477,24 +511,71 @@ pub async fn run_cli_doctor(
         .flatpak
         .is_some()
         .then(|| optional_cache_info(FLATPAK_CATALOG_CACHE_FILE));
+    let extras_cache_status = ((is_arch && backends.aur.is_some())
+        || backends.flatpak.is_some()
+        || backends.snap.is_some())
+    .then(|| optional_cache_info(crate::catalog_service::INSTALLED_EXTRAS_CACHE_FILE));
 
     let log_bytes = app_paths
         .state_dir
         .as_ref()
         .and_then(|d| fs::metadata(d.join("rig.log")).ok())
         .map_or(0, |m| m.len());
-    let stale_run = check_stale_active_run(app_paths.state_dir.as_deref());
+    let active_marker = read_active_run_marker(app_paths.state_dir.as_deref());
+    let stale_run = active_marker.as_ref().map(|(_, m)| {
+        format!(
+            "Previous transaction '{}' (pid {}) ended unexpectedly; verify package state.",
+            m.label, m.pid
+        )
+    });
+    let recovery_json = active_marker.as_ref().map(|(path, m)| {
+        let alive = crate::doctor::is_pid_alive(m.pid);
+        let age_secs = crate::doctor::age_from_unix_secs(m.timestamp_secs);
+        let verify_cmd = if backends.arch.is_some() {
+            "pacman -Qk"
+        } else if backends.apt.is_some() {
+            "dpkg --audit"
+        } else if backends.dnf.is_some() || backends.zypper.is_some() {
+            "rpm -Va"
+        } else if backends.apk.is_some() {
+            "apk fix"
+        } else {
+            "your package manager"
+        };
+        let hint = if alive {
+            format!(
+                "pid {} still appears active; check whether another rig transaction is running before removing '{}'",
+                m.pid,
+                path.display()
+            )
+        } else {
+            format!(
+                "verify package state with '{verify_cmd}', then remove '{}' (or re-open rig TUI)",
+                path.display()
+            )
+        };
+        json!({
+            "label": m.label,
+            "pid": m.pid,
+            "pid_alive": alive,
+            "age_secs": age_secs,
+            "path": path,
+            "hint": hint,
+        })
+    });
 
     let report = json!({
         "schema": 1,
         "distro": distro,
         "is_arch": is_arch,
+        "network": network_diag,
         "backends": backend_reports,
         "locks": lock_reports,
         "privilege": {
             "escalator": format!("{escalator:?}"),
             "cached_credentials": cached_cred,
             "sudo_version": sudo_ver,
+            "timestamp_note": sudo_note,
         },
         "aur": is_arch.then(|| json!({
             "mode": cfg.general.aur_helper.as_str(),
@@ -524,6 +605,8 @@ pub async fn run_cli_doctor(
         "cache": cache_status,
         "aur_cache": aur_cache_status,
         "flatpak_cache": flatpak_cache_status,
+        "installed_extras_cache": extras_cache_status,
+        "completions": completions_diag,
         "terminal": {
             "color_depth": format!("{color_depth:?}"),
             "icons": format!("{:?}", icons.kind),
@@ -537,6 +620,7 @@ pub async fn run_cli_doctor(
         },
         "log_bytes": log_bytes,
         "stale_active_run": stale_run,
+        "recovery": recovery_json,
     });
 
     if json_out {
@@ -551,12 +635,36 @@ pub async fn run_cli_doctor(
         fmt_kv(
             "  ",
             "distro",
-            12,
+            13,
             &paint(distro, BOLD_WHITE, styled),
             styled
         )
     );
-    println!("{}", fmt_kv("  ", "backends", 12, "", styled));
+    let net_tone = match network_diag.state {
+        crate::doctor::NetworkState::RouteUp => Tone::Ok,
+        crate::doctor::NetworkState::Offline => Tone::Warn,
+        crate::doctor::NetworkState::Unknown => Tone::Muted,
+    };
+    let net_label = match network_diag.state {
+        crate::doctor::NetworkState::RouteUp => "online",
+        crate::doctor::NetworkState::Offline => "offline",
+        crate::doctor::NetworkState::Unknown => "unknown",
+    };
+    println!(
+        "{}",
+        fmt_kv(
+            "  ",
+            "network",
+            13,
+            &format!(
+                "{} {}",
+                fmt_status(net_label, net_tone, styled),
+                paint(&format!("({})", network_diag.detail), DIM, styled)
+            ),
+            styled
+        )
+    );
+    println!("{}", fmt_kv("  ", "backends", 13, "", styled));
     for b in backend_reports {
         let id = b["id"].as_str().unwrap_or("?");
         let ver = b["version"].as_str().unwrap_or("-");
@@ -582,7 +690,7 @@ pub async fn run_cli_doctor(
             paint(cfg.general.aur_helper.as_str(), CYAN, styled),
             cfg.general.ignore_missing_aur_helper
         );
-        println!("{}", fmt_kv("  ", "aur helpers", 12, &val, styled));
+        println!("{}", fmt_kv("  ", "aur helpers", 13, &val, styled));
     }
     let fp_status = if backends.flatpak.is_some() {
         fmt_status("installed", Tone::Ok, styled)
@@ -594,7 +702,7 @@ pub async fn run_cli_doctor(
         fmt_kv(
             "  ",
             "flatpak",
-            12,
+            13,
             &format!(
                 "{fp_status} (ignored: {})",
                 cfg.general.ignore_missing_flatpak
@@ -608,13 +716,13 @@ pub async fn run_cli_doctor(
             fmt_kv(
                 "  ",
                 "snap",
-                12,
+                13,
                 &fmt_status("installed", Tone::Ok, styled),
                 styled
             )
         );
     }
-    println!("{}", fmt_kv("  ", "locks", 12, "", styled));
+    println!("{}", fmt_kv("  ", "locks", 13, "", styled));
     for l in lock_reports {
         let st = l["status"].as_str().unwrap_or("?");
         let tone = if st == "unlocked" {
@@ -649,7 +757,14 @@ pub async fn run_cli_doctor(
             .as_deref()
             .map_or(String::new(), |v| format!(", {}", paint(v, DIM, styled)))
     );
-    println!("{}", fmt_kv("  ", "privilege", 12, &priv_val, styled));
+    println!("{}", fmt_kv("  ", "privilege", 13, &priv_val, styled));
+    if let Some(ref note) = sudo_note {
+        println!(
+            "    {} {}",
+            paint("-", DIM, styled),
+            paint(note, DIM, styled)
+        );
+    }
     if let Some(pc) = pacman_conf {
         let pc_val = format!(
             "HoldPkg=[{}] IgnorePkg=[{}] DownloadUser={}",
@@ -657,7 +772,7 @@ pub async fn run_cli_doctor(
             pc.ignore_pkgs.join(", "),
             paint(pc.download_user.as_deref().unwrap_or("none"), CYAN, styled)
         );
-        println!("{}", fmt_kv("  ", "pacman-conf", 12, &pc_val, styled));
+        println!("{}", fmt_kv("  ", "pacman-conf", 13, &pc_val, styled));
         if let Some(n) = pacnew_count
             && n > 0
         {
@@ -666,7 +781,7 @@ pub async fn run_cli_doctor(
                 fmt_kv(
                     "  ",
                     ".pacnew",
-                    12,
+                    13,
                     &fmt_status(&format!("{n} file(s) in /etc"), Tone::Warn, styled),
                     styled
                 )
@@ -679,7 +794,7 @@ pub async fn run_cli_doctor(
         } else {
             fmt_status("issues found (run dpkg --audit)", Tone::Err, styled)
         };
-        println!("{}", fmt_kv("  ", "dpkg audit", 12, &val, styled));
+        println!("{}", fmt_kv("  ", "dpkg audit", 13, &val, styled));
     }
     if reboot_req == Some(true) {
         println!(
@@ -687,7 +802,7 @@ pub async fn run_cli_doctor(
             fmt_kv(
                 "  ",
                 "reboot",
-                12,
+                13,
                 &fmt_status(
                     "required (/var/run/reboot-required present)",
                     Tone::Warn,
@@ -705,27 +820,43 @@ pub async fn run_cli_doctor(
     } else {
         Tone::Warn
     };
-    println!(
-        "{}",
-        fmt_kv(
-            "  ",
-            "cache",
-            12,
-            &fmt_status(primary_st, primary_tone, styled),
-            styled
+    let primary_age = cache_status["age_secs"]
+        .as_u64()
+        .map(|s| format!(", {}", crate::doctor::format_age(s)))
+        .unwrap_or_default();
+    let primary_detail = if primary_st == "valid" {
+        let pkgs = cache_status["packages"].as_u64().unwrap_or(0);
+        let bytes = cache_status["bytes"].as_u64().unwrap_or(0);
+        format!(
+            "{} ({pkgs} entries, {}{primary_age})",
+            fmt_status("valid", Tone::Ok, styled),
+            paint(&format_bytes_iec(rig_core::ByteSize(bytes)), CYAN, styled)
         )
-    );
-    let print_opt_cache = |label: &str, v: &serde_json::Value| {
+    } else {
+        fmt_status(&format!("{primary_st}{primary_age}"), primary_tone, styled)
+    };
+    println!("{}", fmt_kv("  ", "cache", 13, &primary_detail, styled));
+    let print_opt_cache = |label: &str, v: &serde_json::Value, warn_if_old: bool| {
         let st = v["status"].as_str().unwrap_or("unknown");
+        let age_secs = v["age_secs"].as_u64();
+        let age_str = age_secs
+            .map(|s| format!(", {}", crate::doctor::format_age(s)))
+            .unwrap_or_default();
         if st == "valid" {
             let pkgs = v["packages"].as_u64().unwrap_or(0);
             let bytes = v["bytes"].as_u64().unwrap_or(0);
+            let is_old =
+                warn_if_old && age_secs.is_some_and(|s| s >= crate::doctor::REMOTE_CACHE_WARN_SECS);
+            let badge = if is_old {
+                fmt_status("valid (stale)", Tone::Warn, styled)
+            } else {
+                fmt_status("valid", Tone::Ok, styled)
+            };
             let detail = format!(
-                "{} ({pkgs} entries, {})",
-                fmt_status("valid", Tone::Ok, styled),
+                "{badge} ({pkgs} entries, {}{age_str})",
                 paint(&format_bytes_iec(rig_core::ByteSize(bytes)), CYAN, styled)
             );
-            println!("{}", fmt_kv("  ", label, 12, &detail, styled));
+            println!("{}", fmt_kv("  ", label, 13, &detail, styled));
         } else {
             let tone = if st == "invalid" {
                 Tone::Err
@@ -736,22 +867,64 @@ pub async fn run_cli_doctor(
             };
             println!(
                 "{}",
-                fmt_kv("  ", label, 12, &fmt_status(st, tone, styled), styled)
+                fmt_kv("  ", label, 13, &fmt_status(st, tone, styled), styled)
             );
         }
     };
     if let Some(ref v) = aur_cache_status {
-        print_opt_cache("aur cache", v);
+        print_opt_cache("aur cache", v, true);
     }
     if let Some(ref v) = flatpak_cache_status {
-        print_opt_cache("fp cache", v);
+        print_opt_cache("fp cache", v, true);
+    }
+    if let Some(ref v) = extras_cache_status {
+        print_opt_cache("extras cache", v, false);
+    }
+    println!("{}", fmt_kv("  ", "completions", 13, "", styled));
+    for c in &completions_diag {
+        let tone = match c.status {
+            crate::doctor::CompletionStatus::Ok if !c.shadowed && c.stale_compdump.is_none() => {
+                Tone::Ok
+            }
+            crate::doctor::CompletionStatus::NotInstalled => Tone::Muted,
+            crate::doctor::CompletionStatus::MissingHeader => Tone::Err,
+            _ => Tone::Warn,
+        };
+        let mut extras = Vec::new();
+        if c.shadowed {
+            extras.push(format!("shadowed by {} files", c.found_paths.len()));
+        }
+        if let Some(ref dump) = c.stale_compdump {
+            extras.push(format!("compdump older: {}", dump.display()));
+        }
+        let suffix = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", extras.join("; "))
+        };
+        let path_disp = c
+            .active_path
+            .as_ref()
+            .map(|p| format!("  {}", paint(&p.display().to_string(), DIM, styled)))
+            .unwrap_or_default();
+        println!(
+            "    {} {}: {}{}{}",
+            paint("-", DIM, styled),
+            paint(c.shell, BOLD_CYAN, styled),
+            fmt_status(c.status.label(), tone, styled),
+            paint(&suffix, BOLD_YELLOW, styled),
+            path_disp
+        );
+        if let Some(ref h) = c.hint {
+            println!("      {}", crate::cli_style::fmt_hint_line(h, styled));
+        }
     }
     println!(
         "{}",
         fmt_kv(
             "  ",
             "terminal",
-            12,
+            13,
             &format!("{:?}, icons={:?}", color_depth, icons.kind),
             styled
         )
@@ -761,7 +934,7 @@ pub async fn run_cli_doctor(
         fmt_kv(
             "  ",
             "log size",
-            12,
+            13,
             &paint(
                 &format_bytes_iec(rig_core::ByteSize(log_bytes)),
                 CYAN,
@@ -776,23 +949,31 @@ pub async fn run_cli_doctor(
             fmt_kv(
                 "  ",
                 "config warn",
-                12,
+                13,
                 &paint(w, BOLD_YELLOW, styled),
                 styled
             )
         );
     }
     if let Some(s) = stale_run {
+        let age_suffix = recovery_json
+            .as_ref()
+            .and_then(|r| r["age_secs"].as_u64())
+            .map(|secs| format!(" ({})", crate::doctor::format_age(secs)))
+            .unwrap_or_default();
         println!(
             "{}",
             fmt_kv(
                 "  ",
                 "recovery",
-                12,
-                &paint(&s, BOLD_MAGENTA, styled),
+                13,
+                &paint(&format!("{s}{age_suffix}"), BOLD_MAGENTA, styled),
                 styled
             )
         );
+        if let Some(h) = recovery_json.as_ref().and_then(|r| r["hint"].as_str()) {
+            println!("      {}", crate::cli_style::fmt_hint_line(h, styled));
+        }
     }
     Ok(())
 }

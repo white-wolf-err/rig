@@ -4,6 +4,7 @@ mod catalog_service;
 mod cli;
 mod cli_style;
 mod config_io;
+mod doctor;
 mod multi_source;
 mod ops;
 mod paths;
