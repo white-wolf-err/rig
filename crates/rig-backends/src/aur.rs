@@ -1241,7 +1241,7 @@ pub struct AurProgressExtractor;
 impl ProgressExtractor for AurProgressExtractor {
     fn observe_line(&mut self, line: &str, state: &mut ProgressState) {
         let trimmed = line.trim();
-        // UNVERIFIED: awaiting live AUR build/install PTY capture.
+        // Verified against live `paru v2.2.1` PTY capture (`tests/fixtures/aur/paru-install-pipes.txt`).
         if trimmed.starts_with(":: Resolving dependencies")
             || trimmed.starts_with(":: Downloading PKGBUILDs")
         {
@@ -1758,6 +1758,44 @@ aur/baz 3.0.0-1 [+1 ~0.00] [Installed]
         assert!(!validate_aur_pkg_name("aur/paru-bin"));
         assert!(!validate_aur_pkg_name("foo bar"));
         assert!(!validate_aur_pkg_name("foo\0bar"));
+    }
+
+    #[test]
+    fn aur_progress_extractor_replays_live_paru_fixture() {
+        let fixture = include_str!("../tests/fixtures/aur/paru-install-pipes.txt");
+        let mut ext = AurProgressExtractor;
+        let mut state = ProgressState::new(None);
+        let mut saw_sync_label = false;
+        let mut saw_build_label = false;
+        for line in fixture.lines() {
+            ext.observe_line(line, &mut state);
+            if let Some(step) = state.phases.iter().find(|p| p.kind == PhaseKind::Sync)
+                && matches!(
+                    &step.status,
+                    PhaseStatus::Active(ProgressSignal::Indeterminate { label })
+                        if label == "Fetching AUR PKGBUILDs"
+                )
+            {
+                saw_sync_label = true;
+            }
+            if let Some(step) = state.phases.iter().find(|p| p.kind == PhaseKind::Install)
+                && matches!(
+                    &step.status,
+                    PhaseStatus::Active(ProgressSignal::Indeterminate { label })
+                        if label == "Building AUR package"
+                )
+            {
+                saw_build_label = true;
+            }
+        }
+        assert!(
+            saw_sync_label,
+            "expected Sync indeterminate phase from paru fixture"
+        );
+        assert!(
+            saw_build_label,
+            "expected Install indeterminate phase from paru fixture"
+        );
     }
 
     #[test]

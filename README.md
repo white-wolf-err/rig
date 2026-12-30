@@ -137,7 +137,7 @@ Press `t` inside the TUI to cycle through all 7 built-in palettes (saved automat
 | Backend | Distros | Status |
 |---|---|---|
 | `pacman` | Arch, CachyOS, EndeavourOS | Verified live (host + `archlinux:latest` container) |
-| `aur` (`paru`/`yay`) | Arch family | Read-only + 131k lazy catalog verified; live AUR build/install unverified |
+| `aur` (`paru`/`yay`) | Arch family | Verified live (`paru v2.2.1` single-PTY official + AUR install/remove, 131k lazy catalog) |
 | `apt` | Debian, Ubuntu | Verified live (`debian:stable`, `ubuntu:latest` incl. non-root `sudo-rs` + `Status-Fd`) |
 | `dnf` (`dnf5`/`dnf4`) | Fedora, Rocky, RHEL | Verified live (`fedora:latest` `dnf5`, `rockylinux:9` `dnf4`) |
 | `apk` | Alpine Linux | Verified live (`alpine:latest` `apk-tools 3.x`) |

@@ -24,6 +24,7 @@ All notable changes to `rig` are documented in this file.
   - Added `proptest` fuzzing and malformed-input tests for `RIGCAT02` caches, `apk`, `zypper`, `flatpak`, and `aur`, config migration tests, and tiny-viewport wide-Unicode Settings render tests.
 
 ### Fixed
+- Fixed `rig info aur/<pkg>` reporting `Installed : no` from the cached AUR catalog by verifying installed state via `pacman -Q -- <pkg>`.
 - Eliminated parallel `ETXTBSY` test flake in `rig-backends` (`run_capture_inner` retries `ExecutableFileBusy` briefly).
 - Cold offline `dnf5`/`dnf4` (`--cacheonly`) and `apk` (`--no-network`) degrade gracefully to installed packages in milliseconds instead of hanging on DNS/mirrors.
 - Guarded CLI PTY pass-through and stdin forwarder with `tcgetpgrp == getpgrp` to prevent `SIGTTOU`/`SIGTTIN` hangs under `timeout` without `--foreground`.
@@ -32,8 +33,8 @@ All notable changes to `rig` are documented in this file.
 - Preserved `installed-extras.rkyv` across transient single-backend refresh failures and kept `fzf-tab` completion readable with Flatpak display names and side preview.
 
 ### Notes on verification & deferred items
-- Verified live across host CachyOS (`pacman`, `flatpak` system install/remove, `check-updates`, `schedule`, `notify-send` cooldown stub) and a 7-distro rootless Podman matrix (online + `--network=none` offline).
-- Still unverified / experimental: live AUR build/install PTY capture (`paru`/`yay` requires interactive `sudo`), live `snapd` PTY capture (Snap is marked experimental/best-effort), and the `ubuntu-24.04-arm` `rig-arm64` CI build (runs on GitHub push).
+- Verified live across host CachyOS (`pacman`, `paru v2.2.1` single-PTY AUR + mixed official/AUR install/remove, `flatpak` system install/remove, `check-updates --notify --force`, `schedule`, `notify-send` cooldown stub) and a 7-distro rootless Podman matrix (online + `--network=none` offline).
+- Still unverified / experimental: live `snapd` PTY capture (Snap is marked experimental/best-effort) and the `ubuntu-24.04-arm` `rig-arm64` CI build (runs on GitHub push). Live Flatpak `--user` install mutation was also skipped in the interactive host capture.
 - Deferred past `v1.0.0`: `.deb`/`.rpm` packaging, `rig self-update`, and AUR submission (new registrations closed).
 
 ## 0.1.1 — 2026-12-26

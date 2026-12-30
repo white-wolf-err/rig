@@ -848,8 +848,27 @@ pub async fn run_cli_all_list(
     Ok(())
 }
 
+fn is_installed_via_pacman(pkg_name: &str) -> Option<bool> {
+    let pacman = rig_exec::find_in_path("pacman")?;
+    let status = std::process::Command::new(pacman)
+        .args(["-Q", "--", pkg_name])
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    Some(status.success())
+}
+
 fn print_cached_aur_hit(hit: &CachedAurHit) {
     let styled = stdout_styled();
+    let installed = if hit.installed {
+        true
+    } else {
+        is_installed_via_pacman(&hit.name).unwrap_or(false)
+    };
     println!(
         "{}",
         fmt_kv(
@@ -875,7 +894,7 @@ fn print_cached_aur_hit(hit: &CachedAurHit) {
     if !hit.desc.is_empty() {
         println!("{}", fmt_kv("", "Description", 12, &hit.desc, styled));
     }
-    let inst = if hit.installed {
+    let inst = if installed {
         fmt_status("yes", Tone::Ok, styled)
     } else {
         fmt_status("no", Tone::Muted, styled)
