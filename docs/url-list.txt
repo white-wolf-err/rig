@@ -38,6 +38,7 @@ guides/release-and-packaging.md#2-update-version-and-changelog
 guides/release-and-packaging.md#3-build-the-static-binary-and-checksum
 guides/release-and-packaging.md#4-publish-and-verify
 guides/release-and-packaging.md#build-and-publish-a-release
+guides/release-and-packaging.md#deferred-packaging-options-post-10
 guides/release-and-packaging.md#release-asset-contract
 learn/01-why-rig-exists.md
 learn/01-why-rig-exists.md#how-rig-solves-them

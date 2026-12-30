@@ -50,7 +50,18 @@ cp target/x86_64-unknown-linux-musl/release/rig "$tmp/rig"
 (cd "$tmp" && sha256sum rig > SHA256SUMS && cat SHA256SUMS)
 ```
 
-If an `aarch64-unknown-linux-musl` linker is available, build `./build.sh --target aarch64-unknown-linux-musl`, copy it to `"$tmp/rig-arm64"`, and include it in `SHA256SUMS`. Otherwise note honestly in the release body that `rig-arm64` is not attached.
+If an `aarch64-unknown-linux-musl` linker is available (or downloaded from the `build-arm64` CI artifact `rig-arm64`), copy it to `"$tmp/rig-arm64"` and generate `SHA256SUMS` covering both binaries:
+
+```bash
+(cd "$tmp" && sha256sum rig rig-arm64 > SHA256SUMS && cat SHA256SUMS)
+```
+
+Otherwise note honestly in the release body that `rig-arm64` is not attached.
+
+## Deferred packaging options (post-1.0)
+
+- **Native `.deb` / `.rpm` packages** and **opt-in manual `rig self-update`** are intentionally deferred past `v1.0.0` to keep the release contract minimal and dependency-free.
+- **AUR packaging** is deferred while new AUR account registrations remain closed; revisit with a non-colliding package name (such as `rig-tui`) once registrations reopen.
 
 ## 4. Publish and verify
 
