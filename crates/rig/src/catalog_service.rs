@@ -1055,8 +1055,10 @@ pub(crate) fn is_pkg_not_found_msg(msg: &str) -> bool {
 pub(crate) fn validate_remove_all_targets(
     packages: &[String],
     has_flatpak: bool,
+    has_snap: bool,
 ) -> Result<bool, String> {
     let mut missing_flatpak = Vec::new();
+    let mut missing_snap = Vec::new();
     let mut needs_native_catalog = false;
     for raw in packages {
         match classify_target_route(raw, has_flatpak) {
@@ -1064,9 +1066,9 @@ pub(crate) fn validate_remove_all_targets(
                 return Err(empty_prefix_error(prefix, "remove"));
             }
             TargetRoute::Snap(name) => {
-                return Err(format!(
-                    "Removing 'snap/{name}' via routed/mixed 'rig remove' is not supported yet. Run 'snap remove {name}' directly."
-                ));
+                if !has_snap {
+                    missing_snap.push(name);
+                }
             }
             TargetRoute::Flatpak(app_id) => {
                 if !has_flatpak {
@@ -1082,6 +1084,12 @@ pub(crate) fn validate_remove_all_targets(
         return Err(format!(
             "Flatpak is not installed on this system; cannot remove: {}. Run 'rig setup' to install Flatpak, or omit the 'flatpak/' prefix for native packages.",
             missing_flatpak.join(", ")
+        ));
+    }
+    if !missing_snap.is_empty() {
+        return Err(format!(
+            "Snap is not installed on this system; cannot remove: {}. Install snapd first, or omit the 'snap/' prefix for native packages.",
+            missing_snap.join(", ")
         ));
     }
     Ok(needs_native_catalog)

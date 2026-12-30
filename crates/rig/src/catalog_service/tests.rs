@@ -1047,31 +1047,37 @@ fn semantic_routing_error_messages_are_honest_and_actionable() {
 
     // Fail-fast remove target validation.
     assert_eq!(
-        validate_remove_all_targets(&["flatpak/com.example.App".to_owned()], true),
+        validate_remove_all_targets(&["flatpak/com.example.App".to_owned()], true, false),
         Ok(false)
     );
     assert_eq!(
         validate_remove_all_targets(
             &["flatpak/com.example.App".to_owned(), "bash".to_owned()],
-            true
+            true,
+            false
         ),
         Ok(true)
     );
     assert!(
         validate_remove_all_targets(
             &["flatpak/com.example.App".to_owned(), "bash".to_owned()],
+            false,
             false
         )
         .unwrap_err()
         .contains("Flatpak is not installed")
     );
-    assert!(
-        validate_remove_all_targets(&["snap/vlc".to_owned()], true)
-            .unwrap_err()
-            .contains("snap remove vlc")
+    assert_eq!(
+        validate_remove_all_targets(&["snap/vlc".to_owned()], true, true),
+        Ok(false)
     );
     assert!(
-        validate_remove_all_targets(&["flatpak/".to_owned()], true)
+        validate_remove_all_targets(&["snap/vlc".to_owned()], true, false)
+            .unwrap_err()
+            .contains("Snap is not installed")
+    );
+    assert!(
+        validate_remove_all_targets(&["flatpak/".to_owned()], true, true)
             .unwrap_err()
             .contains("missing Flatpak app ID")
     );

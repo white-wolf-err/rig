@@ -1499,10 +1499,38 @@ pub async fn run_cli_install_all(
         exit_code = outcome.exit_code;
         executed |= outcome.executed;
     }
+    if exit_code == 0 && executed {
+        refresh_installed_extras_cache(backends, cache_file).await;
+    }
     Ok(CliTxOutcome {
         exit_code,
         executed,
     })
+}
+
+async fn refresh_installed_extras_cache(backends: &HostBackends, cache_file: Option<&Path>) {
+    if backends.flatpak.is_none() && backends.snap.is_none() {
+        return;
+    }
+    let cancel = CancellationToken::new();
+    let ctx = QueryContext::new();
+    let mut extras = Vec::new();
+    let mut ok = true;
+    if let Some(fp) = &backends.flatpak {
+        match fp.sync_snapshot(&ctx, &cancel).await {
+            Ok(snap) => extras.extend(snap.packages.into_iter().filter(|p| p.installed)),
+            Err(_) => ok = false,
+        }
+    }
+    if let Some(s) = &backends.snap {
+        match s.sync_snapshot(&ctx, &cancel).await {
+            Ok(snap) => extras.extend(snap.packages.into_iter().filter(|p| p.installed)),
+            Err(_) => ok = false,
+        }
+    }
+    if ok {
+        crate::catalog_service::write_installed_extras_cache(cache_file, extras);
+    }
 }
 
 /// When multiple exact matches all share the same native backend and package name
@@ -1585,13 +1613,14 @@ fn prompt_pick_candidates(
     Ok(chosen)
 }
 
-async fn execute_native_install(
+#[allow(clippy::too_many_arguments)]
+async fn execute_native_tx(
     backends: &HostBackends,
     cache_file: Option<&Path>,
     state_dir: Option<&Path>,
     distro_id: &str,
     cfg: &Config,
-    keys: Vec<PkgKey>,
+    req: TxRequest,
     opts: CliTxOpts,
 ) -> color_eyre::Result<CliTxOutcome> {
     if let Some(arch) = &backends.arch {
@@ -1602,47 +1631,48 @@ async fn execute_native_install(
             state_dir,
             distro_id,
             cfg,
-            |_| TxRequest {
-                install: keys,
-                remove: Vec::new(),
-                upgrade: false,
-            },
+            |_| req,
             opts,
         )
         .await
     } else if let Some(apt) = &backends.apt {
-        run_cli_non_arch_tx(
-            apt.as_ref(),
-            Some(apt.as_ref()),
-            state_dir,
-            cfg,
-            TxRequest {
-                install: keys,
-                remove: Vec::new(),
-                upgrade: false,
-            },
-            opts,
-        )
-        .await
+        run_cli_non_arch_tx(apt.as_ref(), Some(apt.as_ref()), state_dir, cfg, req, opts).await
     } else if let Some(dnf) = &backends.dnf {
-        run_cli_non_arch_tx(
-            dnf.as_ref(),
-            None,
-            state_dir,
-            cfg,
-            TxRequest {
-                install: keys,
-                remove: Vec::new(),
-                upgrade: false,
-            },
-            opts,
-        )
-        .await
+        run_cli_non_arch_tx(dnf.as_ref(), None, state_dir, cfg, req, opts).await
+    } else if let Some(zypper) = &backends.zypper {
+        run_cli_non_arch_tx(zypper.as_ref(), None, state_dir, cfg, req, opts).await
+    } else if let Some(apk) = &backends.apk {
+        run_cli_non_arch_tx(apk.as_ref(), None, state_dir, cfg, req, opts).await
     } else {
         Err(color_eyre::eyre::eyre!(
             "No native package manager available"
         ))
     }
+}
+
+async fn execute_native_install(
+    backends: &HostBackends,
+    cache_file: Option<&Path>,
+    state_dir: Option<&Path>,
+    distro_id: &str,
+    cfg: &Config,
+    keys: Vec<PkgKey>,
+    opts: CliTxOpts,
+) -> color_eyre::Result<CliTxOutcome> {
+    execute_native_tx(
+        backends,
+        cache_file,
+        state_dir,
+        distro_id,
+        cfg,
+        TxRequest {
+            install: keys,
+            remove: Vec::new(),
+            upgrade: false,
+        },
+        opts,
+    )
+    .await
 }
 
 pub async fn run_cli_flatpak_tx(
@@ -1794,45 +1824,17 @@ pub async fn run_cli_update_all(
 ) -> color_eyre::Result<CliTxOutcome> {
     let mut exit_code = 0;
     let mut executed = false;
-    if let Some(arch) = &backends.arch {
-        let outcome = run_cli_tx(
-            arch,
-            backends.aur.as_deref(),
+    if backends.primary_backend().is_some_and(|b| {
+        matches!(
+            b.id(),
+            BackendId::Arch | BackendId::Apt | BackendId::Dnf | BackendId::Zypper | BackendId::Apk
+        )
+    }) {
+        let outcome = execute_native_tx(
+            backends,
             cache_file,
             state_dir,
             distro_id,
-            cfg,
-            |_| TxRequest {
-                install: Vec::new(),
-                remove: Vec::new(),
-                upgrade: true,
-            },
-            opts,
-        )
-        .await?;
-        exit_code = outcome.exit_code;
-        executed |= outcome.executed;
-    } else if let Some(apt) = &backends.apt {
-        let outcome = run_cli_non_arch_tx(
-            apt.as_ref(),
-            Some(apt.as_ref()),
-            state_dir,
-            cfg,
-            TxRequest {
-                install: Vec::new(),
-                remove: Vec::new(),
-                upgrade: true,
-            },
-            opts,
-        )
-        .await?;
-        exit_code = outcome.exit_code;
-        executed |= outcome.executed;
-    } else if let Some(dnf) = &backends.dnf {
-        let outcome = run_cli_non_arch_tx(
-            dnf.as_ref(),
-            None,
-            state_dir,
             cfg,
             TxRequest {
                 install: Vec::new(),
@@ -1919,7 +1921,8 @@ pub async fn run_cli_remove_all(
     opts: CliTxOpts,
 ) -> color_eyre::Result<CliTxOutcome> {
     let has_flatpak = backends.flatpak.is_some();
-    let needs_native_catalog = validate_remove_all_targets(packages, has_flatpak)
+    let has_snap = backends.snap.is_some();
+    let needs_native_catalog = validate_remove_all_targets(packages, has_flatpak, has_snap)
         .map_err(|msg| color_eyre::eyre::eyre!(msg))?;
     let cancel = CancellationToken::new();
     let primary = backends.primary_backend();
@@ -1944,6 +1947,7 @@ pub async fn run_cli_remove_all(
 
     let mut native_rm = Vec::new();
     let mut fp_rm = Vec::new();
+    let mut snap_rm = Vec::new();
     for raw in packages {
         match classify_target_route(raw, backends.flatpak.is_some()) {
             TargetRoute::EmptyPrefix(prefix) => {
@@ -1965,9 +1969,8 @@ pub async fn run_cli_remove_all(
                 continue;
             }
             TargetRoute::Snap(name) => {
-                return Err(color_eyre::eyre::eyre!(
-                    "Removing 'snap/{name}' via routed/mixed 'rig remove' is not supported yet. Run 'snap remove {name}' directly."
-                ));
+                snap_rm.push(PkgKey::new(BackendId::Snap, "snap", PkgScope::System, name));
+                continue;
             }
             TargetRoute::Aur(name) => {
                 native_rm.push(PkgKey::new(
@@ -2009,57 +2012,20 @@ pub async fn run_cli_remove_all(
     let mut exit_code = 0;
     let mut executed = false;
     if !native_rm.is_empty() {
-        let outcome = if let Some(arch) = &backends.arch {
-            run_cli_tx(
-                arch,
-                backends.aur.as_deref(),
-                cache_file,
-                state_dir,
-                distro_id,
-                cfg,
-                |_| TxRequest {
-                    install: Vec::new(),
-                    remove: native_rm,
-                    upgrade: false,
-                },
-                opts,
-            )
-            .await?
-        } else if let Some(apt) = &backends.apt {
-            run_cli_non_arch_tx(
-                apt.as_ref(),
-                Some(apt.as_ref()),
-                state_dir,
-                cfg,
-                TxRequest {
-                    install: Vec::new(),
-                    remove: native_rm,
-                    upgrade: false,
-                },
-                opts,
-            )
-            .await?
-        } else if let Some(dnf) = &backends.dnf {
-            run_cli_non_arch_tx(
-                dnf.as_ref(),
-                None,
-                state_dir,
-                cfg,
-                TxRequest {
-                    install: Vec::new(),
-                    remove: native_rm,
-                    upgrade: false,
-                },
-                opts,
-            )
-            .await?
-        } else {
-            let names: Vec<&str> = native_rm.iter().map(|k| k.name.as_str()).collect();
-            return Err(color_eyre::eyre::eyre!(
-                "Mixed/routed removal for this distro's native package manager is not supported yet (packages: {}). Run 'rig remove <native-pkgs>' and 'rig remove flatpak/<id>' separately.",
-                names.join(", ")
-            ));
-        };
+        let outcome = execute_native_tx(
+            backends,
+            cache_file,
+            state_dir,
+            distro_id,
+            cfg,
+            TxRequest {
+                install: Vec::new(),
+                remove: native_rm,
+                upgrade: false,
+            },
+            opts,
+        )
+        .await?;
         exit_code = outcome.exit_code;
         executed |= outcome.executed;
         if exit_code != 0 {
@@ -2091,6 +2057,39 @@ pub async fn run_cli_remove_all(
         .await?;
         exit_code = outcome.exit_code;
         executed |= outcome.executed;
+        if exit_code != 0 {
+            return Ok(CliTxOutcome {
+                exit_code,
+                executed,
+            });
+        }
+    }
+    if !snap_rm.is_empty() {
+        let Some(s) = &backends.snap else {
+            let names: Vec<&str> = snap_rm.iter().map(|k| k.name.as_str()).collect();
+            return Err(color_eyre::eyre::eyre!(
+                "Snap is not installed on this system; cannot remove: {}.",
+                names.join(", ")
+            ));
+        };
+        let outcome = run_cli_non_arch_tx(
+            s.as_ref(),
+            None,
+            state_dir,
+            cfg,
+            TxRequest {
+                install: Vec::new(),
+                remove: snap_rm,
+                upgrade: false,
+            },
+            opts,
+        )
+        .await?;
+        exit_code = outcome.exit_code;
+        executed |= outcome.executed;
+    }
+    if exit_code == 0 && executed {
+        refresh_installed_extras_cache(backends, cache_file).await;
     }
     Ok(CliTxOutcome {
         exit_code,
