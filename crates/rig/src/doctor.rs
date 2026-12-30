@@ -140,6 +140,26 @@ pub(crate) fn completion_candidate_paths(
     paths
 }
 
+pub(crate) fn find_stale_zsh_compdump_for_file(comp_path: &Path) -> Option<PathBuf> {
+    let comp_mtime = fs::metadata(comp_path).ok()?.modified().ok()?;
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cache_home = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".cache")));
+    let zdotdir = std::env::var_os("ZDOTDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    find_stale_zsh_compdump(
+        comp_mtime,
+        home.as_deref(),
+        cache_home.as_deref(),
+        zdotdir.as_deref(),
+    )
+}
+
 fn find_stale_zsh_compdump(
     comp_mtime: SystemTime,
     home: Option<&Path>,
@@ -278,7 +298,8 @@ pub(crate) fn diagnose_completions_in(
         }
         if let Some(ref dump) = stale_compdump {
             hints.push(format!(
-                "zsh compdump '{}' is older than _rig; rebuild your shell cache or restart zsh",
+                "zsh compdump '{}' is older than _rig; run 'rm -f \"{}\" && exec zsh' to rebuild it",
+                dump.display(),
                 dump.display()
             ));
         }

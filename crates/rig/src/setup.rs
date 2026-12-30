@@ -79,6 +79,7 @@ pub struct SetupPlan {
     pub add_flathub_user: bool,
     pub init_config: bool,
     pub completions: Vec<(CompletionShell, PathBuf)>,
+    pub completions_up_to_date: Vec<CompletionShell>,
 }
 
 #[must_use]
@@ -371,19 +372,23 @@ pub fn build_setup_plan(probe: &HostProbe) -> SetupPlan {
         }
     };
 
+    let is_arch = probe.family == DistroFamily::Arch;
     let will_have_flatpak = probe.has_flatpak || pkgs.iter().any(|p| p == "flatpak");
     let add_flathub_user = will_have_flatpak && !probe.has_flathub_user;
     let init_config = probe.config_path.is_some() && !probe.config_exists;
-    let completions = if let Some(data_home) = &probe.data_home {
-        probe
-            .shells
-            .iter()
-            .copied()
-            .map(|sh| (sh, completion_dest(data_home, sh)))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut completions = Vec::new();
+    let mut completions_up_to_date = Vec::new();
+    if let Some(data_home) = &probe.data_home {
+        for sh in probe.shells.iter().copied() {
+            let dest = completion_dest(data_home, sh);
+            let expected = completion_script(sh, is_arch, will_have_flatpak);
+            if fs::read_to_string(&dest).ok().as_deref() == Some(expected.as_str()) {
+                completions_up_to_date.push(sh);
+            } else {
+                completions.push((sh, dest));
+            }
+        }
+    }
 
     SetupPlan {
         package_cmd,
@@ -392,6 +397,7 @@ pub fn build_setup_plan(probe: &HostProbe) -> SetupPlan {
         add_flathub_user,
         init_config,
         completions,
+        completions_up_to_date,
     }
 }
 
@@ -574,6 +580,19 @@ fn print_plan_summary(plan: &SetupPlan, no_color: bool) {
             paint(shell_name(*sh), BOLD_GREEN, styled),
             paint("->", DIM, styled),
             paint(&path.display().to_string(), CYAN, styled)
+        );
+    }
+    if plan.completions.is_empty() && !plan.completions_up_to_date.is_empty() {
+        let names = plan
+            .completions_up_to_date
+            .iter()
+            .copied()
+            .map(shell_name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "  {bullet} Completions: {}",
+            fmt_status(&format!("already up to date ({names})"), Tone::Ok, styled)
         );
     }
 }
@@ -770,13 +789,28 @@ pub async fn run_cli_setup(
             wrote_zsh = true;
         }
     }
-    if wrote_zsh {
+    let zsh_path = probe
+        .data_home
+        .as_deref()
+        .filter(|_| probe.shells.contains(&CompletionShell::Zsh))
+        .map(|d| completion_dest(d, CompletionShell::Zsh));
+    if let Some(ref zp) = zsh_path
+        && let Some(dump) = crate::doctor::find_stale_zsh_compdump_for_file(zp)
+    {
         println!(
             "{}",
             fmt_tip_line(
-                "restart your shell (or rebuild your zsh compdump) to pick up updated completions.",
+                &format!(
+                    "run 'rm -f \"{}\" && exec zsh' to rebuild your zsh completion cache.",
+                    dump.display()
+                ),
                 styled
             )
+        );
+    } else if wrote_zsh {
+        println!(
+            "{}",
+            fmt_tip_line("restart your shell to pick up updated completions.", styled)
         );
     }
 
@@ -880,5 +914,34 @@ mod tests {
         assert!(plan.manual_aur_note.is_none());
         assert!(!plan.add_flathub_user);
         assert!(!plan.init_config);
+    }
+
+    #[test]
+    fn setup_plan_skips_up_to_date_completions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut p = base_probe(DistroFamily::Arch);
+        p.has_expac = true;
+        p.has_checkupdates = true;
+        p.has_curl = true;
+        p.has_gzip = true;
+        p.has_paru = true;
+        p.has_flatpak = true;
+        p.has_flathub_user = true;
+        p.config_exists = true;
+        p.data_home = Some(dir.path().to_path_buf());
+        p.shells = vec![CompletionShell::Zsh, CompletionShell::Bash];
+
+        let zsh_dest = completion_dest(dir.path(), CompletionShell::Zsh);
+        fs::create_dir_all(zsh_dest.parent().unwrap()).unwrap();
+        fs::write(
+            &zsh_dest,
+            completion_script(CompletionShell::Zsh, true, true),
+        )
+        .unwrap();
+
+        let plan = build_setup_plan(&p);
+        assert_eq!(plan.completions_up_to_date, vec![CompletionShell::Zsh]);
+        assert_eq!(plan.completions.len(), 1);
+        assert_eq!(plan.completions[0].0, CompletionShell::Bash);
     }
 }
