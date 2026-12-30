@@ -1086,6 +1086,15 @@ fn flatpak_no_remotes_hint_and_settings_and_snap_banners_render_honestly() {
         "expected selected item scrolled into view:\n{s_txt}"
     );
 
+    // Tiny viewports and wide Unicode status notice never panic in Settings modal.
+    for (w, h) in [(50u16, 18u16), (40u16, 12u16)] {
+        let mut tiny = arch_st.clone();
+        tiny.status_notice = Some("日本語テスト 🚀".to_owned());
+        tiny.modal = Some(ModalState::Settings(SettingsModalState { selected: 24 }));
+        let mut t_tiny = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t_tiny.draw(|f| view(&tiny, f)).unwrap();
+    }
+
     // AddRepo modal renders live preview and distro examples cleanly.
     let mut ar = make();
     ar.repo_caps = rig_core::HostRepoCaps {

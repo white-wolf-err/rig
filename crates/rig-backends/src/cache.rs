@@ -557,4 +557,31 @@ mod tests {
             None
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_cache_rejects_arbitrary_corrupted_bytes_without_panic(
+            raw in proptest::collection::vec(proptest::num::u8::ANY, 0..256),
+            with_magic in proptest::bool::ANY,
+        ) {
+            let dir = TempDir::new().unwrap();
+            let cache_path = dir.path().join("fuzz.rkyv");
+            let mut bytes = raw;
+            if with_magic && bytes.len() >= CACHE_HEADER_LEN {
+                bytes[0..8].copy_from_slice(&CACHE_MAGIC);
+                bytes[8..12].copy_from_slice(&CACHE_SCHEMA_VERSION.to_le_bytes());
+                bytes[12..16].copy_from_slice(&current_arch_bits_endian().to_le_bytes());
+            }
+            fs::write(&cache_path, &bytes).unwrap();
+            let (_, stamps) = sample_cached_catalog();
+            assert!(matches!(
+                load_catalog_validated(&cache_path, &stamps),
+                CacheReadOutcome::Miss(_)
+            ));
+            assert_eq!(
+                with_validated_archive_allow_stale(&cache_path, |_| 1usize),
+                None
+            );
+        }
+    }
 }

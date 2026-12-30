@@ -1197,4 +1197,37 @@ exit 1
                 .is_some_and(|r| r.contains("No internet"))
         );
     }
+
+    #[test]
+    fn malformed_flatpak_outputs_never_panic() {
+        assert_eq!(
+            parse_flatpak_remotes_output("\t\nonlyone\n"),
+            vec![("onlyone".to_owned(), PkgScope::System)]
+        );
+        assert!(parse_flatpak_list_output("\n\tname\tver\n").is_empty());
+        let list_fallback = parse_flatpak_list_output("org.example.App\n");
+        assert_eq!(list_fallback.len(), 1);
+        assert_eq!(list_fallback[0].key.repo.as_str(), "flatpak");
+        assert_eq!(list_fallback[0].key.scope, PkgScope::System);
+
+        assert!(parse_flatpak_remote_ls_output("\n\tname\tver\n", PkgScope::User).is_empty());
+        let ls_fallback = parse_flatpak_remote_ls_output("org.example.App\n", PkgScope::User);
+        assert_eq!(ls_fallback.len(), 1);
+        assert_eq!(ls_fallback[0].key.repo.as_str(), "flatpak");
+        assert_eq!(ls_fallback[0].key.scope, PkgScope::User);
+
+        let detail = parse_flatpak_remote_info_detail("No colon lines\nInstalled: not-a-size\n");
+        assert!(detail.installed_size.is_none());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_flatpak_parsers_never_panic(s in ".{0,256}") {
+            let _ = parse_flatpak_remotes_output(&s);
+            let _ = parse_flatpak_list_output(&s);
+            let _ = parse_flatpak_remote_ls_output(&s, PkgScope::System);
+            let _ = parse_flatpak_search_output(&s);
+            let _ = classify_flatpak_error(&s);
+        }
+    }
 }

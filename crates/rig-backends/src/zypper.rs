@@ -685,4 +685,26 @@ exit 1
             .await;
         assert!(matches!(err, Err(BackendError::Cancelled)));
     }
+
+    #[test]
+    fn malformed_zypper_xml_and_info_never_panic() {
+        assert!(parse_zypper_solvables_xml("<solvable status=\"installed").is_empty());
+        assert!(parse_zypper_updates_xml("<update name=\"foo").is_empty());
+        let plan = parse_zypper_dry_run_xml("<install-summary download-size=\"NaN\"", "");
+        assert!(plan.to_install.is_empty());
+        assert!(plan.download_size.is_none());
+        let info = parse_zypper_info("Installed Size : not-a-size\nDescription :\n");
+        assert!(info.installed_size.is_none());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_zypper_parsers_never_panic(s in ".{0,256}") {
+            let _ = parse_zypper_solvables_xml(&s);
+            let _ = parse_zypper_updates_xml(&s);
+            let _ = parse_zypper_dry_run_xml(&s, &s);
+            let _ = parse_zypper_info(&s);
+            let _ = zypper_info_not_found(&s);
+        }
+    }
 }

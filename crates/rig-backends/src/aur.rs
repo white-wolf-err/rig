@@ -1759,4 +1759,33 @@ aur/baz 3.0.0-1 [+1 ~0.00] [Installed]
         assert!(!validate_aur_pkg_name("foo bar"));
         assert!(!validate_aur_pkg_name("foo\0bar"));
     }
+
+    #[test]
+    fn temp_files_guard_removes_partial_downloads_and_preserves_cache() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = dir.path().join(AUR_CATALOG_CACHE_FILE);
+        let original = b"preserved-cache-sentinel";
+        fs::write(&cache, original).unwrap();
+        let tmp_gz = dir.path().join(".aur-meta-test.json.gz.tmp");
+        let tmp_hdr = dir.path().join(".aur-meta-test.headers.tmp");
+        fs::write(&tmp_gz, b"partial").unwrap();
+        fs::write(&tmp_hdr, b"HTTP/2 200\r\n").unwrap();
+        {
+            let _guard = TempFilesGuard(vec![tmp_gz.clone(), tmp_hdr.clone()]);
+        }
+        assert!(!tmp_gz.exists());
+        assert!(!tmp_hdr.exists());
+        assert_eq!(fs::read(&cache).unwrap(), original);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_aur_parsers_never_panic(s in ".{0,256}") {
+            let _ = parse_http_headers(&s);
+            let _ = parse_aur_search_output(&s);
+            let _ = validate_aur_pkg_name(&s);
+            let _ = parse_aur_meta_json_reader(s.as_bytes());
+            let _ = classify_curl_error(18, s.len() as u64, &s);
+        }
+    }
 }

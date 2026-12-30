@@ -591,4 +591,37 @@ mod tests {
         assert!(!loaded.config.updates.guided_checklist);
         assert!(loaded.config.updates.background_warmup);
     }
+
+    #[test]
+    fn legacy_v010_config_migrates_with_safe_defaults() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[general]\ntheme = \"nord\"\nreduced_motion = true\n",
+        )
+        .unwrap();
+        let loaded = load_config(Some(&path));
+        assert!(loaded.warning.is_none(), "unexpected: {:?}", loaded.warning);
+        let cfg = loaded.config;
+        assert_eq!(cfg.general.theme, rig_core::ThemeId::Nord);
+        assert!(cfg.general.reduced_motion);
+        assert!(!cfg.general.sudo_loop);
+        assert_eq!(cfg.general.aur_fetch_policy, rig_core::FetchPolicy::Cached);
+        assert_eq!(
+            cfg.general.flatpak_fetch_policy,
+            rig_core::FetchPolicy::Cached
+        );
+        assert_eq!(cfg.general.snap_fetch_policy, rig_core::FetchPolicy::Cached);
+        assert_eq!(
+            cfg.general.flatpak_default_scope,
+            rig_core::FlatpakDefaultScope::User
+        );
+        assert_eq!(cfg.general.cache_ttl_hours, 24);
+        assert_eq!(cfg.updates.schedule, rig_core::UpdateSchedule::Off);
+        assert!(cfg.updates.notify);
+        assert!(cfg.updates.refresh_cache);
+        assert!(cfg.updates.guided_checklist);
+        assert!(!cfg.updates.background_warmup);
+    }
 }

@@ -191,9 +191,27 @@ async fn run_capture_inner(
         cmd.env_remove("SUDO_ASKPASS").env_remove("SSH_ASKPASS");
     }
 
-    let child = cmd.spawn().map_err(|err| {
-        BackendError::Command(format!("failed to spawn {}: {err}", program.display()))
-    })?;
+    // Retry briefly on Linux ETXTBSY (26) which can occur under parallel test threads when
+    // another thread forks while a freshly written mock script descriptor is closing.
+    let child = {
+        let mut attempt = 0u32;
+        loop {
+            match cmd.spawn() {
+                Ok(c) => break c,
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                    let delay_ms = 1u64 << attempt;
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                Err(err) => {
+                    return Err(BackendError::Command(format!(
+                        "failed to spawn {}: {err}",
+                        program.display()
+                    )));
+                }
+            }
+        }
+    };
 
     let output = tokio::select! {
         _ = cancel.cancelled() => return Err(BackendError::Cancelled),

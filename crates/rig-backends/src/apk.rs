@@ -517,4 +517,28 @@ mod tests {
         assert_eq!(plan.to_install.len(), 1);
         assert_eq!(plan.to_install[0].name, "figlet");
     }
+
+    #[test]
+    fn malformed_and_empty_apk_outputs_never_panic() {
+        assert_eq!(split_apk_name_version(""), None);
+        assert_eq!(split_apk_name_version("no-version"), None);
+        assert_eq!(split_apk_name_version("-r0"), None);
+        assert!(parse_apk_upgradable_output("").is_empty());
+        assert!(parse_apk_upgradable_output("garbage line\n[upgradable from: ]\n").is_empty());
+        let empty_info = parse_apk_info_output("garbage\nno sections here\n");
+        assert!(empty_info.url.is_none());
+        assert!(empty_info.installed_size.is_none());
+        let empty_plan = parse_apk_simulate_output("ERROR: unsatisfiable constraints\n", "bad");
+        assert!(empty_plan.to_install.is_empty());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_apk_parsers_never_panic(s in ".{0,256}") {
+            let _ = split_apk_name_version(&s);
+            let _ = parse_apk_upgradable_output(&s);
+            let _ = parse_apk_info_output(&s);
+            let _ = parse_apk_simulate_output(&s, &s);
+        }
+    }
 }
