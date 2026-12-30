@@ -1062,6 +1062,30 @@ fn flatpak_no_remotes_hint_and_settings_and_snap_banners_render_honestly() {
         );
     }
 
+    // Populated Arch + Flatpak + Snap scrolls cleanly on 80x24 with position badge.
+    let mut arch_st = make();
+    arch_st.source_status = crate::SourceStatus {
+        populated: true,
+        is_arch: true,
+        has_paru: true,
+        has_yay: false,
+        aur_mode: rig_core::AurHelperMode::Auto,
+        active_aur_helper: Some("paru".into()),
+        has_flatpak: true,
+        has_snap: true,
+        ignore_missing_aur_helper: false,
+        ignore_missing_flatpak: false,
+    };
+    arch_st.modal = Some(ModalState::Settings(SettingsModalState { selected: 14 }));
+    let mut t_scroll = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    t_scroll.draw(|f| view(&arch_st, f)).unwrap();
+    let s_txt = t_scroll.backend().to_string();
+    assert!(s_txt.contains("15/"), "expected scroll badge:\n{s_txt}");
+    assert!(
+        s_txt.contains("Flatpak default scope"),
+        "expected selected item scrolled into view:\n{s_txt}"
+    );
+
     // AddRepo modal renders live preview and distro examples cleanly.
     let mut ar = make();
     ar.repo_caps = rig_core::HostRepoCaps {

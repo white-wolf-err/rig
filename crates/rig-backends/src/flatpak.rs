@@ -724,6 +724,30 @@ pub async fn load_flatpak_catalog_cached<F>(
     cache_dir: &Path,
     force_refresh: bool,
     cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<FlatpakCatalogLoadResult, String>
+where
+    F: FnMut(FlatpakCatalogProgress) + Send,
+{
+    load_flatpak_catalog_cached_with_ttl(
+        flatpak_bin,
+        cache_dir,
+        force_refresh,
+        FLATPAK_CACHE_FRESH_SECS,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`load_flatpak_catalog_cached`] but with a caller-configured cache freshness window
+/// in seconds (`max_age_secs`).
+pub async fn load_flatpak_catalog_cached_with_ttl<F>(
+    flatpak_bin: &Path,
+    cache_dir: &Path,
+    force_refresh: bool,
+    max_age_secs: i64,
+    cancel: &CancellationToken,
     mut on_progress: F,
 ) -> Result<FlatpakCatalogLoadResult, String>
 where
@@ -747,7 +771,7 @@ where
     if !force_refresh
         && let Some((pkgs, saved_at)) = &cached
         && *saved_at > 0
-        && now.saturating_sub(*saved_at) < FLATPAK_CACHE_FRESH_SECS
+        && now.saturating_sub(*saved_at) < max_age_secs.max(0)
     {
         return Ok(FlatpakCatalogLoadResult {
             packages: pkgs.clone(),

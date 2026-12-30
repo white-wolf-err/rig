@@ -136,7 +136,7 @@ pub(super) fn handle_settings_modal_key(
     let Some(ModalState::Settings(mut settings)) = state.modal.clone() else {
         return;
     };
-    let items = SettingId::visible_for(state.source_status.is_arch);
+    let items = SettingId::visible_for_status(&state.source_status);
     if items.is_empty() {
         state.modal = None;
         state.dirty = true;
@@ -188,6 +188,29 @@ pub(super) fn handle_settings_modal_key(
             state.status_notice = Some(format!("Theme: {}", state.theme.display_name));
             effects.push(Effect::SaveTheme(next_id));
         }
+        SettingId::Color => {
+            const MODES: [ColorMode; 3] = [ColorMode::Auto, ColorMode::Always, ColorMode::Never];
+            let cur = MODES
+                .iter()
+                .position(|&m| m == state.color_mode)
+                .unwrap_or(0);
+            let next = MODES[(cur + if step > 0 { 1 } else { MODES.len() - 1 }) % MODES.len()];
+            state.color_mode = next;
+            state.color_depth = match next {
+                ColorMode::Never => crate::theme::ColorDepth::Monochrome,
+                ColorMode::Auto => state.detected_color_depth,
+                ColorMode::Always => {
+                    if state.detected_color_depth == crate::theme::ColorDepth::Monochrome {
+                        crate::theme::ColorDepth::Truecolor
+                    } else {
+                        state.detected_color_depth
+                    }
+                }
+            };
+            let cur_id = ThemeId::parse(&state.theme.id);
+            state.theme = crate::theme::resolve_theme(&cur_id, state.color_depth);
+            effects.push(Effect::SaveSetting(SettingChange::Color(next)));
+        }
         SettingId::Icons => {
             const MODES: [rig_core::IconMode; 4] = [
                 rig_core::IconMode::Auto,
@@ -225,6 +248,34 @@ pub(super) fn handle_settings_modal_key(
                 state.default_exec_mode,
             )));
         }
+        SettingId::PrivilegeEscalator => {
+            const MODES: [EscalatorMode; 3] = [
+                EscalatorMode::Auto,
+                EscalatorMode::Sudo,
+                EscalatorMode::Doas,
+            ];
+            let cur = MODES
+                .iter()
+                .position(|&m| m == state.privilege_escalator)
+                .unwrap_or(0);
+            let next = MODES[(cur + if step > 0 { 1 } else { MODES.len() - 1 }) % MODES.len()];
+            state.privilege_escalator = next;
+            effects.push(Effect::SaveSetting(SettingChange::PrivilegeEscalator(next)));
+        }
+        SettingId::SudoAskpassMode => {
+            let next = match state.sudo_askpass_mode {
+                AskpassMode::Pty => AskpassMode::Socket,
+                AskpassMode::Socket => AskpassMode::Pty,
+            };
+            state.sudo_askpass_mode = next;
+            effects.push(Effect::SaveSetting(SettingChange::SudoAskpassMode(next)));
+        }
+        SettingId::SudoLoop => {
+            state.sudo_loop = !state.sudo_loop;
+            effects.push(Effect::SaveSetting(SettingChange::SudoLoop(
+                state.sudo_loop,
+            )));
+        }
         SettingId::AurHelper => {
             let cur = AurHelperMode::ALL
                 .iter()
@@ -240,10 +291,99 @@ pub(super) fn handle_settings_modal_key(
             state.source_status.aur_mode = next;
             effects.push(Effect::SetAurHelper(next));
         }
+        SettingId::AurFetchPolicy => {
+            let next = match state.aur_fetch_policy {
+                FetchPolicy::Cached => FetchPolicy::Live,
+                FetchPolicy::Live => FetchPolicy::Cached,
+            };
+            state.aur_fetch_policy = next;
+            effects.push(Effect::SaveSetting(SettingChange::AurFetchPolicy(next)));
+        }
+        SettingId::AurEagerPreload => {
+            state.aur_eager_preload = !state.aur_eager_preload;
+            effects.push(Effect::SaveSetting(SettingChange::AurEagerPreload(
+                state.aur_eager_preload,
+            )));
+        }
         SettingId::PkgbuildReview => {
             state.pkgbuild_review = !state.pkgbuild_review;
             effects.push(Effect::SaveSetting(SettingChange::PkgbuildReview(
                 state.pkgbuild_review,
+            )));
+        }
+        SettingId::IgnoreMissingAurHelper => {
+            let next = !state.source_status.ignore_missing_aur_helper;
+            state.source_status.ignore_missing_aur_helper = next;
+            effects.push(Effect::SaveSetting(SettingChange::IgnoreMissingAurHelper(
+                next,
+            )));
+        }
+        SettingId::FlatpakFetchPolicy => {
+            let next = match state.flatpak_fetch_policy {
+                FetchPolicy::Cached => FetchPolicy::Live,
+                FetchPolicy::Live => FetchPolicy::Cached,
+            };
+            state.flatpak_fetch_policy = next;
+            effects.push(Effect::SaveSetting(SettingChange::FlatpakFetchPolicy(next)));
+        }
+        SettingId::FlatpakDefaultScope => {
+            let next = match state.flatpak_default_scope {
+                FlatpakDefaultScope::User => FlatpakDefaultScope::System,
+                FlatpakDefaultScope::System => FlatpakDefaultScope::User,
+            };
+            state.flatpak_default_scope = next;
+            effects.push(Effect::SaveSetting(SettingChange::FlatpakDefaultScope(
+                next,
+            )));
+        }
+        SettingId::IgnoreMissingFlatpak => {
+            let next = !state.source_status.ignore_missing_flatpak;
+            state.source_status.ignore_missing_flatpak = next;
+            effects.push(Effect::SaveSetting(SettingChange::IgnoreMissingFlatpak(
+                next,
+            )));
+        }
+        SettingId::SnapFetchPolicy => {
+            let next = match state.snap_fetch_policy {
+                FetchPolicy::Cached => FetchPolicy::Live,
+                FetchPolicy::Live => FetchPolicy::Cached,
+            };
+            state.snap_fetch_policy = next;
+            effects.push(Effect::SaveSetting(SettingChange::SnapFetchPolicy(next)));
+        }
+        SettingId::CacheTtlHours => {
+            let presets = SettingId::CACHE_TTL_PRESETS;
+            let cur = presets
+                .iter()
+                .position(|&v| v == state.cache_ttl_hours)
+                .unwrap_or(1);
+            let next =
+                presets[(cur + if step > 0 { 1 } else { presets.len() - 1 }) % presets.len()];
+            state.cache_ttl_hours = next;
+            effects.push(Effect::SaveSetting(SettingChange::CacheTtlHours(next)));
+        }
+        SettingId::UpdateSchedule => {
+            let presets = UpdateSchedule::PRESETS;
+            let cur = presets
+                .iter()
+                .position(|p| p == &state.update_schedule)
+                .unwrap_or(0);
+            let next = presets
+                [(cur + if step > 0 { 1 } else { presets.len() - 1 }) % presets.len()]
+            .clone();
+            state.update_schedule = next.clone();
+            effects.push(Effect::SaveSetting(SettingChange::UpdateSchedule(next)));
+        }
+        SettingId::UpdateGuidedChecklist => {
+            state.update_guided_checklist = !state.update_guided_checklist;
+            effects.push(Effect::SaveSetting(SettingChange::UpdateGuidedChecklist(
+                state.update_guided_checklist,
+            )));
+        }
+        SettingId::UpdateBackgroundWarmup => {
+            state.update_background_warmup = !state.update_background_warmup;
+            effects.push(Effect::SaveSetting(SettingChange::UpdateBackgroundWarmup(
+                state.update_background_warmup,
             )));
         }
         SettingId::TerminalProgress => {

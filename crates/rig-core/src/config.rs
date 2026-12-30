@@ -195,8 +195,136 @@ impl MissingSourceKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchPolicy {
+    #[default]
+    Cached,
+    Live,
+}
+
+impl FetchPolicy {
+    pub const ALL: [Self; 2] = [Self::Cached, Self::Live];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cached => "cached",
+            Self::Live => "live",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlatpakDefaultScope {
+    #[default]
+    User,
+    System,
+}
+
+impl FlatpakDefaultScope {
+    pub const ALL: [Self; 2] = [Self::User, Self::System];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_pkg_scope(self) -> crate::identity::PkgScope {
+        match self {
+            Self::User => crate::identity::PkgScope::User,
+            Self::System => crate::identity::PkgScope::System,
+        }
+    }
+}
+
+/// Update-check schedule cadence stored under `[updates].schedule` in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateSchedule {
+    #[default]
+    Off,
+    Daily,
+    TwiceWeekly,
+    Weekly,
+    #[serde(untagged)]
+    Custom(String),
+}
+
+impl<'de> Deserialize<'de> for UpdateSchedule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse(&raw))
+    }
+}
+
+impl UpdateSchedule {
+    pub const PRESETS: [Self; 4] = [Self::Off, Self::Weekly, Self::TwiceWeekly, Self::Daily];
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Off => "off",
+            Self::Daily => "daily",
+            Self::TwiceWeekly => "twice-weekly",
+            Self::Weekly => "weekly",
+            Self::Custom(expr) => expr.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "" | "off" | "disabled" | "none" => Self::Off,
+            "daily" => Self::Daily,
+            "twice-weekly" | "twice_weekly" | "biweekly" => Self::TwiceWeekly,
+            "weekly" => Self::Weekly,
+            _ => Self::Custom(trimmed.to_owned()),
+        }
+    }
+}
+
+/// Reserved `[updates]` configuration schema for guided updates, scheduled checks, and cache warm-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    pub schedule: UpdateSchedule,
+    #[serde(default = "default_true")]
+    pub notify: bool,
+    #[serde(default = "default_true")]
+    pub refresh_cache: bool,
+    #[serde(default = "default_true")]
+    pub guided_checklist: bool,
+    pub background_warmup: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            schedule: UpdateSchedule::Off,
+            notify: true,
+            refresh_cache: true,
+            guided_checklist: true,
+            background_warmup: false,
+        }
+    }
+}
+
 const fn default_true() -> bool {
     true
+}
+
+const fn default_cache_ttl_hours() -> u32 {
+    24
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,8 +360,15 @@ pub struct GeneralConfig {
     pub reduced_motion: bool,
     pub privilege_escalator: EscalatorMode,
     pub sudo_askpass_mode: AskpassMode,
+    pub sudo_loop: bool,
     pub aur_helper: AurHelperMode,
+    pub aur_fetch_policy: FetchPolicy,
     pub aur_eager_preload: bool,
+    pub flatpak_fetch_policy: FetchPolicy,
+    pub flatpak_default_scope: FlatpakDefaultScope,
+    pub snap_fetch_policy: FetchPolicy,
+    #[serde(default = "default_cache_ttl_hours")]
+    pub cache_ttl_hours: u32,
     pub pkgbuild_review: bool,
     pub ignore_missing_aur_helper: bool,
     pub ignore_missing_flatpak: bool,
@@ -257,8 +392,14 @@ impl Default for GeneralConfig {
             reduced_motion: false,
             privilege_escalator: EscalatorMode::Auto,
             sudo_askpass_mode: AskpassMode::Pty,
+            sudo_loop: false,
             aur_helper: AurHelperMode::Auto,
+            aur_fetch_policy: FetchPolicy::Cached,
             aur_eager_preload: false,
+            flatpak_fetch_policy: FetchPolicy::Cached,
+            flatpak_default_scope: FlatpakDefaultScope::User,
+            snap_fetch_policy: FetchPolicy::Cached,
+            cache_ttl_hours: 24,
             pkgbuild_review: false,
             ignore_missing_aur_helper: false,
             ignore_missing_flatpak: false,
@@ -279,12 +420,14 @@ impl Default for GeneralConfig {
 pub struct Config {
     pub general: GeneralConfig,
     pub search: SearchConfig,
+    pub updates: UpdatesConfig,
     pub keys: BTreeMap<String, String>,
 }
 
 impl Config {
     pub fn clamp_invariants(&mut self) {
         self.general.scrollback_rows = self.general.scrollback_rows.clamp(1_000, 50_000);
+        self.general.cache_ttl_hours = self.general.cache_ttl_hours.clamp(1, 720);
     }
 }
 
@@ -307,6 +450,36 @@ mod tests {
         assert_eq!(
             parse_de("my-custom"),
             ThemeId::Custom("my-custom".to_owned())
+        );
+    }
+
+    #[test]
+    fn update_schedule_and_cache_ttl_clamp_invariants() {
+        assert_eq!(UpdateSchedule::parse("off"), UpdateSchedule::Off);
+        assert_eq!(UpdateSchedule::parse("WEEKLY"), UpdateSchedule::Weekly);
+        assert_eq!(
+            UpdateSchedule::parse("twice_weekly"),
+            UpdateSchedule::TwiceWeekly
+        );
+        assert_eq!(UpdateSchedule::parse("daily"), UpdateSchedule::Daily);
+        assert_eq!(
+            UpdateSchedule::parse("Mon *-*-* 09:00:00"),
+            UpdateSchedule::Custom("Mon *-*-* 09:00:00".to_owned())
+        );
+        let mut cfg = Config::default();
+        cfg.general.cache_ttl_hours = 0;
+        cfg.clamp_invariants();
+        assert_eq!(cfg.general.cache_ttl_hours, 1);
+        cfg.general.cache_ttl_hours = 9_999;
+        cfg.clamp_invariants();
+        assert_eq!(cfg.general.cache_ttl_hours, 720);
+        assert_eq!(
+            FlatpakDefaultScope::User.to_pkg_scope(),
+            crate::identity::PkgScope::User
+        );
+        assert_eq!(
+            FlatpakDefaultScope::System.to_pkg_scope(),
+            crate::identity::PkgScope::System
         );
     }
 }

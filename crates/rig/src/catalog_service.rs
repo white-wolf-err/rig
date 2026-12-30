@@ -17,7 +17,7 @@ use rig_backends::{
     AUR_CATALOG_CACHE_FILE, ApkBackend, AptBackend, AptStatusFdExtractor, ArchBackend, AurBackend,
     Backend, BackendError, BackendRegistry, CacheReadOutcome, CachedCatalog, CommandSpec,
     DnfBackend, ExecOpts, FLATPAK_CATALOG_CACHE_FILE, FlatpakBackend, ProgressExtractor,
-    QueryContext, SnapBackend, SourceStamp, ZypperBackend, load_aur_catalog_cached,
+    QueryContext, SnapBackend, SourceStamp, ZypperBackend, load_aur_catalog_cached_with_ttl,
     load_catalog_validated, read_os_release, with_validated_archive,
     with_validated_archive_allow_stale, write_catalog_atomic,
 };
@@ -772,60 +772,84 @@ pub(crate) fn lookup_aur_cached(cache_file: Option<&Path>, pkg_name: &str) -> Op
     .flatten()
 }
 
-/// Loads the cached AUR catalog (24h TTL via `AUR_CACHE_FRESH_SECS`, ETag/304 conditional
+/// Loads the cached AUR catalog (TTL from `cache_ttl_hours`, ETag/304 conditional
 /// refresh, offline stale fallback) so non-TUI search avoids live `paru -Ssa` freezes.
 pub(crate) async fn load_aur_catalog_cli(
     cache_file: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<(Vec<Package>, bool, Option<String>), String> {
+    load_aur_catalog_cli_with_opts(
+        cache_file,
+        false,
+        rig_backends::AUR_CACHE_FRESH_SECS,
+        cancel,
+    )
+    .await
+}
+
+pub(crate) async fn load_aur_catalog_cli_with_opts(
+    cache_file: Option<&Path>,
+    force_refresh: bool,
+    max_age_secs: i64,
+    cancel: &CancellationToken,
+) -> Result<(Vec<Package>, bool, Option<String>), String> {
     let cache_dir = cache_file
         .and_then(Path::parent)
         .ok_or_else(|| "no cache directory available".to_owned())?;
-    let res = load_aur_catalog_cached(cache_dir, false, cancel, |_| {}).await?;
+    let res =
+        load_aur_catalog_cached_with_ttl(cache_dir, force_refresh, max_age_secs, cancel, |_| {})
+            .await?;
     Ok((res.packages, res.from_stale_cache, res.offline_reason))
 }
 
-/// AUR search backed by the 24h `aur-catalog.rkyv` cache (falls back to live helper only
-/// when no cache can be loaded).
+/// AUR search backed by the `aur-catalog.rkyv` cache (or live helper when `fetch_policy == Live`
+/// or no cache can be loaded).
 pub async fn run_cli_aur_search(
     aur: &AurBackend,
     cache_file: Option<&Path>,
     search_cfg: SearchConfig,
+    fetch_policy: rig_core::FetchPolicy,
+    cache_ttl_hours: u32,
     query: &str,
 ) -> color_eyre::Result<()> {
     let cancel = CancellationToken::new();
-    let results = match load_aur_catalog_cli(cache_file, &cancel).await {
-        Ok((pkgs, from_stale, offline_reason)) => {
-            if from_stale && let Some(reason) = offline_reason {
-                let _ = writeln!(
-                    io::stderr(),
-                    "{}",
-                    crate::cli_style::fmt_note_line(
-                        &format!("using cached AUR index ({reason})"),
-                        stderr_styled()
-                    )
-                );
+    let results = if fetch_policy == rig_core::FetchPolicy::Live {
+        aur.search_aur(query, &cancel).await?
+    } else {
+        let ttl_secs = i64::from(cache_ttl_hours.clamp(1, 720)) * 3_600;
+        match load_aur_catalog_cli_with_opts(cache_file, false, ttl_secs, &cancel).await {
+            Ok((pkgs, from_stale, offline_reason)) => {
+                if from_stale && let Some(reason) = offline_reason {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "{}",
+                        crate::cli_style::fmt_note_line(
+                            &format!("using cached AUR index ({reason})"),
+                            stderr_styled()
+                        )
+                    );
+                }
+                let cat = Catalog {
+                    distro_id: CompactString::from("aur"),
+                    packages: pkgs,
+                    repo_counts: Vec::new(),
+                };
+                let ast = parse_query(query);
+                let mut engine = NucleoSearchEngine::with_config(Arc::new(|| {}), search_cfg);
+                engine.set_catalog(&cat);
+                let mut outcome = engine.query(&cat, Tab::Install, &ChipFilter::All, &ast, 50);
+                while outcome.running {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    outcome = engine.tick(&cat, Tab::Install, &ChipFilter::All, &ast, 20);
+                }
+                outcome
+                    .indices
+                    .into_iter()
+                    .map(|i| cat.packages[i].clone())
+                    .collect()
             }
-            let cat = Catalog {
-                distro_id: CompactString::from("aur"),
-                packages: pkgs,
-                repo_counts: Vec::new(),
-            };
-            let ast = parse_query(query);
-            let mut engine = NucleoSearchEngine::with_config(Arc::new(|| {}), search_cfg);
-            engine.set_catalog(&cat);
-            let mut outcome = engine.query(&cat, Tab::Install, &ChipFilter::All, &ast, 50);
-            while outcome.running {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                outcome = engine.tick(&cat, Tab::Install, &ChipFilter::All, &ast, 20);
-            }
-            outcome
-                .indices
-                .into_iter()
-                .map(|i| cat.packages[i].clone())
-                .collect()
+            Err(_) => aur.search_aur(query, &cancel).await?,
         }
-        Err(_) => aur.search_aur(query, &cancel).await?,
     };
     let styled = stdout_styled();
     let mut out = io::stdout().lock();

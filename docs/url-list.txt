@@ -137,6 +137,7 @@ reference/config.md#custom-theme-files-xdg_config_homerigthemesnametoml
 reference/config.md#general
 reference/config.md#keys
 reference/config.md#search
+reference/config.md#updates
 reference/env-and-paths.md
 reference/env-and-paths.md#environment-variables-and-xdg-paths-reference
 reference/env-and-paths.md#environment-variables-read-by-rig
@@ -217,8 +218,10 @@ reference/rig-backends.md#host-utilities
 reference/rig-backends.md#is_protected_snap_package
 reference/rig-backends.md#is_running_kernel_package
 reference/rig-backends.md#load_aur_catalog_cached
+reference/rig-backends.md#load_aur_catalog_cached_with_ttl
 reference/rig-backends.md#load_catalog_validated
 reference/rig-backends.md#load_flatpak_catalog_cached
+reference/rig-backends.md#load_flatpak_catalog_cached_with_ttl
 reference/rig-backends.md#osreleaseinfo
 reference/rig-backends.md#pacmanconfinfo
 reference/rig-backends.md#pacmanprogressextractor
@@ -294,8 +297,10 @@ reference/rig-core.md#custom-repositories
 reference/rig-core.md#customrepospec
 reference/rig-core.md#detect_backend_from_command
 reference/rig-core.md#escalatormode
+reference/rig-core.md#fetchpolicy
 reference/rig-core.md#filterterm
 reference/rig-core.md#flathub_repo_url
+reference/rig-core.md#flatpakdefaultscope
 reference/rig-core.md#format_bytes_compact
 reference/rig-core.md#format_bytes_iec
 reference/rig-core.md#hostrepocaps
@@ -356,6 +361,8 @@ reference/rig-core.md#themeid
 reference/rig-core.md#txop
 reference/rig-core.md#txplan
 reference/rig-core.md#txrequest
+reference/rig-core.md#updateschedule
+reference/rig-core.md#updatesconfig
 reference/rig-core.md#usererror
 reference/rig-core.md#validationstatus
 reference/rig-exec.md

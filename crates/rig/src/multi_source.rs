@@ -1243,7 +1243,7 @@ pub async fn run_cli_install_all(
             flatpak_targets.push(PkgKey::new(
                 BackendId::Flatpak,
                 "flatpak",
-                PkgScope::System,
+                cfg.general.flatpak_default_scope.to_pkg_scope(),
                 app_id,
             ));
             continue;

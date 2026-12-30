@@ -3,7 +3,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rig_core::config::{AurHelperMode, ExecMode, IconMode, MissingSourceKind};
+use rig_core::config::{
+    AskpassMode, AurHelperMode, ColorMode, EscalatorMode, ExecMode, FetchPolicy,
+    FlatpakDefaultScope, IconMode, MissingSourceKind, UpdateSchedule,
+};
 use rig_core::{
     AppliedChange, BackendId, Catalog, HostRepoCaps, KeyCode, KeyEvent, KeyModifiers, MouseButton,
     MouseEvent, MouseEventKind, PhaseStatus, PkgDetail, PkgKey, PlannedRepoCommand, QueryAst, Tab,
@@ -152,11 +155,26 @@ pub enum Msg {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingChange {
+    Color(ColorMode),
     Icons(IconMode),
     ReducedMotion(bool),
     ShowTerminalPane(bool),
     DefaultExecMode(ExecMode),
+    PrivilegeEscalator(EscalatorMode),
+    SudoAskpassMode(AskpassMode),
+    SudoLoop(bool),
+    AurFetchPolicy(FetchPolicy),
+    AurEagerPreload(bool),
     PkgbuildReview(bool),
+    IgnoreMissingAurHelper(bool),
+    FlatpakFetchPolicy(FetchPolicy),
+    FlatpakDefaultScope(FlatpakDefaultScope),
+    IgnoreMissingFlatpak(bool),
+    SnapFetchPolicy(FetchPolicy),
+    CacheTtlHours(u32),
+    UpdateSchedule(UpdateSchedule),
+    UpdateGuidedChecklist(bool),
+    UpdateBackgroundWarmup(bool),
     TerminalProgress(bool),
     TerminalOsc52(bool),
     ScrollbackRows(usize),

@@ -217,7 +217,11 @@ Hand-written entry for every public export in `crates/rig-backends/src/lib.rs` (
 - Learn: [AUR backend](../learn/04-backends-and-safety.md#aur-backend).
 
 ### `load_aur_catalog_cached`
-- Loads `aur-catalog.rkyv` with HTTP `ETag`/`304`, real byte progress, and stale offline fallback.
+- Loads `aur-catalog.rkyv` with HTTP `ETag`/`304`, real byte progress, and stale offline fallback (24h TTL).
+- Learn: [AUR backend](../learn/04-backends-and-safety.md#aur-backend).
+
+### `load_aur_catalog_cached_with_ttl`
+- Same as [`load_aur_catalog_cached`](#load_aur_catalog_cached) with a caller-configured `max_age_secs` freshness window.
 - Learn: [AUR backend](../learn/04-backends-and-safety.md#aur-backend).
 
 ### `parse_aur_meta_json_reader`
@@ -431,7 +435,11 @@ Hand-written entry for every public export in `crates/rig-backends/src/lib.rs` (
 - Learn: [Flatpak backend](../learn/04-backends-and-safety.md#flatpak-backend).
 
 ### `load_flatpak_catalog_cached`
-- Loads `flatpak-catalog.rkyv` with `--cached` fast path, live refresh, and offline fallback.
+- Loads `flatpak-catalog.rkyv` with `--cached` fast path, live refresh, and offline fallback (24h TTL).
+- Learn: [Flatpak backend](../learn/04-backends-and-safety.md#flatpak-backend).
+
+### `load_flatpak_catalog_cached_with_ttl`
+- Same as [`load_flatpak_catalog_cached`](#load_flatpak_catalog_cached) with a caller-configured `max_age_secs` freshness window.
 - Learn: [Flatpak backend](../learn/04-backends-and-safety.md#flatpak-backend).
 
 ### `parse_flatpak_list_output`

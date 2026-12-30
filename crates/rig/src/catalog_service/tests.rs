@@ -885,6 +885,24 @@ fn build_mixed_pty_script_quotes_safely_and_scrubs_askpass_before_aur() {
         .status()
         .expect("sh -n");
     assert!(status.success(), "generated script failed sh -n:\n{script}");
+    assert!(!script.contains("sudo -n -v"));
+
+    // Opt-in sudo_loop keeps ticket alive non-interactively and cleans up via trap.
+    cfg.general.sudo_loop = true;
+    let loop_script =
+        build_mixed_pty_script(&cmds, &cfg, None, false, (100, 30)).expect("loop script");
+    assert!(loop_script.contains("sudo -n -v 2>/dev/null || exit 0"));
+    assert!(loop_script.contains("trap 'kill $_rig_sudo_loop"));
+    assert!(loop_script.contains("\n_rig_rc=$?\nexit $_rig_rc\n"));
+    assert!(!loop_script.contains("\nexec env -u SUDO_ASKPASS"));
+    assert!(!loop_script.contains("RIG_SUDO_PASS"));
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-n")
+        .arg("-c")
+        .arg(&loop_script)
+        .status()
+        .expect("sh -n loop");
+    assert!(status.success(), "loop script failed sh -n:\n{loop_script}");
 }
 
 #[test]

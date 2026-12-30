@@ -40,8 +40,19 @@ icons = "auto"
 reduced_motion = false
 privilege_escalator = "auto"
 sudo_askpass_mode = "pty"
+# Opt-in non-interactive `sudo -n -v` keepalive during long mixed builds (never stores passwords)
+sudo_loop = false
 # Arch only: auto | paru | yay | none
 aur_helper = "auto"
+# Per-source catalog lookup policy: cached | live
+aur_fetch_policy = "cached"
+aur_eager_preload = false
+flatpak_fetch_policy = "cached"
+# Default scope for Flatpak installs: user | system
+flatpak_default_scope = "user"
+snap_fetch_policy = "cached"
+# Freshness window (hours) for AUR/Flatpak catalog caches (1..=720)
+cache_ttl_hours = 24
 # Opt-in PKGBUILD review/diff before installing or upgrading AUR packages
 pkgbuild_review = false
 ignore_missing_aur_helper = false
@@ -53,6 +64,14 @@ scrollback_rows = 5000
 [search]
 smart_case = true
 normalize_latin = true
+
+[updates]
+# Update-check schedule: off | weekly | twice-weekly | daily | "<systemd OnCalendar>"
+schedule = "off"
+notify = true
+refresh_cache = true
+guided_checklist = true
+background_warmup = false
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -764,7 +764,10 @@ pub(crate) fn build_mixed_pty_script(
     no_color: bool,
     term_size: (u16, u16),
 ) -> Result<String, String> {
+    let escalator = detect_escalator(cfg.general.privilege_escalator);
+    let enable_sudo_loop = cfg.general.sudo_loop && escalator == Some(EscalatorKind::Sudo);
     let mut script = String::from("#!/bin/sh\n");
+    let mut sudo_loop_started = false;
     for (idx, cmd) in cmds.iter().enumerate() {
         let is_last = idx + 1 == cmds.len();
         let line = if cmd.needs_root {
@@ -842,12 +845,27 @@ pub(crate) fn build_mixed_pty_script(
             parts.join(" ")
         };
         if is_last {
-            script.push_str("exec ");
-            script.push_str(&line);
-            script.push('\n');
+            if sudo_loop_started {
+                script.push_str(&line);
+                script.push_str("\n_rig_rc=$?\nexit $_rig_rc\n");
+            } else {
+                script.push_str("exec ");
+                script.push_str(&line);
+                script.push('\n');
+            }
         } else {
             script.push_str(&line);
             script.push_str(" || exit $?\n");
+            if enable_sudo_loop && cmd.needs_root && !sudo_loop_started {
+                sudo_loop_started = true;
+                // Keep the cached sudo ticket alive non-interactively during subsequent long
+                // unprivileged AUR builds without storing passwords or leaking askpass vars.
+                script.push_str(
+                    "( while kill -0 $$ 2>/dev/null; do sleep 60; sudo -n -v 2>/dev/null || exit 0; done ) &\n\
+                     _rig_sudo_loop=$!\n\
+                     trap 'kill $_rig_sudo_loop 2>/dev/null; wait $_rig_sudo_loop 2>/dev/null' EXIT INT TERM HUP\n",
+                );
+            }
         }
     }
     Ok(script)

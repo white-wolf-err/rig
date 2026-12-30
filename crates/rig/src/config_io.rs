@@ -98,7 +98,7 @@ pub fn load_config(path: Option<&Path>) -> ConfigLoadOutcome {
 }
 
 fn find_unknown_config_keys(raw: &str) -> Vec<String> {
-    const KNOWN_ROOT: &[&str] = &["general", "search", "keys"];
+    const KNOWN_ROOT: &[&str] = &["general", "search", "updates", "keys"];
     const KNOWN_GENERAL: &[&str] = &[
         "theme",
         "color",
@@ -106,8 +106,14 @@ fn find_unknown_config_keys(raw: &str) -> Vec<String> {
         "reduced_motion",
         "privilege_escalator",
         "sudo_askpass_mode",
+        "sudo_loop",
         "aur_helper",
+        "aur_fetch_policy",
         "aur_eager_preload",
+        "flatpak_fetch_policy",
+        "flatpak_default_scope",
+        "snap_fetch_policy",
+        "cache_ttl_hours",
         "pkgbuild_review",
         "ignore_missing_aur_helper",
         "ignore_missing_flatpak",
@@ -120,6 +126,13 @@ fn find_unknown_config_keys(raw: &str) -> Vec<String> {
         "omarchy_guard_bypass",
     ];
     const KNOWN_SEARCH: &[&str] = &["smart_case", "normalize_latin"];
+    const KNOWN_UPDATES: &[&str] = &[
+        "schedule",
+        "notify",
+        "refresh_cache",
+        "guided_checklist",
+        "background_warmup",
+    ];
 
     let Ok(table) = toml::from_str::<toml::Table>(raw) else {
         return Vec::new();
@@ -144,6 +157,14 @@ fn find_unknown_config_keys(raw: &str) -> Vec<String> {
             for sk in sub.keys() {
                 if !KNOWN_SEARCH.contains(&sk.as_str()) {
                     unknown.push(format!("search.{sk}"));
+                }
+            }
+        } else if k == "updates"
+            && let Some(sub) = v.as_table()
+        {
+            for sk in sub.keys() {
+                if !KNOWN_UPDATES.contains(&sk.as_str()) {
+                    unknown.push(format!("updates.{sk}"));
                 }
             }
         }
@@ -279,6 +300,11 @@ pub fn save_general_setting(path: &Path, key: &str, value_toml: &str) -> Result<
 /// Atomically upserts one key inside `[search]` while preserving comments, CRLF, and root keys.
 pub fn save_search_setting(path: &Path, key: &str, value_toml: &str) -> Result<(), String> {
     save_section_setting(path, "search", key, value_toml)
+}
+
+/// Atomically upserts one key inside `[updates]` while preserving comments, CRLF, and root keys.
+pub fn save_updates_setting(path: &Path, key: &str, value_toml: &str) -> Result<(), String> {
+    save_section_setting(path, "updates", key, value_toml)
 }
 
 /// Atomically upserts one key inside `[section]` while preserving comments, CRLF, and root keys.
@@ -524,5 +550,45 @@ mod tests {
         assert!(loaded.config.general.reduced_motion);
         assert!(!loaded.config.search.smart_case);
         assert!(!loaded.config.search.normalize_latin);
+    }
+
+    #[test]
+    fn save_updates_setting_and_new_general_keys_produce_no_unknown_warnings() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        save_general_setting(&path, "sudo_loop", "true").unwrap();
+        save_general_setting(&path, "aur_fetch_policy", "\"live\"").unwrap();
+        save_general_setting(&path, "flatpak_fetch_policy", "\"cached\"").unwrap();
+        save_general_setting(&path, "flatpak_default_scope", "\"system\"").unwrap();
+        save_general_setting(&path, "snap_fetch_policy", "\"live\"").unwrap();
+        save_general_setting(&path, "cache_ttl_hours", "48").unwrap();
+        save_updates_setting(&path, "schedule", "\"weekly\"").unwrap();
+        save_updates_setting(&path, "notify", "true").unwrap();
+        save_updates_setting(&path, "refresh_cache", "true").unwrap();
+        save_updates_setting(&path, "guided_checklist", "false").unwrap();
+        save_updates_setting(&path, "background_warmup", "true").unwrap();
+
+        let loaded = load_config(Some(&path));
+        assert!(loaded.warning.is_none(), "unexpected: {:?}", loaded.warning);
+        assert!(loaded.config.general.sudo_loop);
+        assert_eq!(
+            loaded.config.general.aur_fetch_policy,
+            rig_core::FetchPolicy::Live
+        );
+        assert_eq!(
+            loaded.config.general.flatpak_default_scope,
+            rig_core::FlatpakDefaultScope::System
+        );
+        assert_eq!(
+            loaded.config.general.snap_fetch_policy,
+            rig_core::FetchPolicy::Live
+        );
+        assert_eq!(loaded.config.general.cache_ttl_hours, 48);
+        assert_eq!(
+            loaded.config.updates.schedule,
+            rig_core::UpdateSchedule::Weekly
+        );
+        assert!(!loaded.config.updates.guided_checklist);
+        assert!(loaded.config.updates.background_warmup);
     }
 }

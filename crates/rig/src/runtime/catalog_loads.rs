@@ -560,19 +560,22 @@ pub(super) fn spawn_aur_catalog_load(services: &mut LoopServices, force_refresh:
     let msg_tx = services.msg_tx.clone();
     let done_tx = services.aur_done_tx.clone();
 
+    let force_live = force_refresh || services.cfg.general.aur_fetch_policy == FetchPolicy::Live;
+    let ttl_secs = i64::from(services.cfg.general.cache_ttl_hours.clamp(1, 720)) * 3_600;
     tokio::spawn(async move {
         let progress_tx = msg_tx.clone();
         let progress_gen = Arc::clone(&latest_gen);
-        let res = load_aur_catalog_cached(&cache_dir, force_refresh, &cancel, move |p| {
-            if progress_gen.load(Ordering::Acquire) == gen_id {
-                let _ = progress_tx.try_send(Msg::AurCatalogProgress {
-                    phase: p.phase,
-                    bytes_done: p.bytes_done,
-                    bytes_total: p.bytes_total,
-                });
-            }
-        })
-        .await;
+        let res =
+            load_aur_catalog_cached_with_ttl(&cache_dir, force_live, ttl_secs, &cancel, move |p| {
+                if progress_gen.load(Ordering::Acquire) == gen_id {
+                    let _ = progress_tx.try_send(Msg::AurCatalogProgress {
+                        phase: p.phase,
+                        bytes_done: p.bytes_done,
+                        bytes_total: p.bytes_total,
+                    });
+                }
+            })
+            .await;
         if cancel.is_cancelled() || latest_gen.load(Ordering::Acquire) != gen_id {
             return;
         }
@@ -722,13 +725,17 @@ pub(super) fn spawn_flatpak_catalog_load(services: &mut LoopServices, force_refr
     let msg_tx = services.msg_tx.clone();
     let done_tx = services.flatpak_done_tx.clone();
 
+    let force_live =
+        force_refresh || services.cfg.general.flatpak_fetch_policy == FetchPolicy::Live;
+    let ttl_secs = i64::from(services.cfg.general.cache_ttl_hours.clamp(1, 720)) * 3_600;
     tokio::spawn(async move {
         let progress_tx = msg_tx.clone();
         let progress_gen = Arc::clone(&latest_gen);
-        let res = load_flatpak_catalog_cached(
+        let res = load_flatpak_catalog_cached_with_ttl(
             flatpak.binary_path(),
             &cache_dir,
-            force_refresh,
+            force_live,
+            ttl_secs,
             &cancel,
             move |p| {
                 if progress_gen.load(Ordering::Acquire) == gen_id {
@@ -840,10 +847,11 @@ pub(super) fn handle_snap_load_event(
 }
 
 pub(super) fn spawn_snap_catalog_load(services: &mut LoopServices, force_refresh: bool) {
-    if !force_refresh && services.snap_catalog_loading {
+    let force_live = force_refresh || services.cfg.general.snap_fetch_policy == FetchPolicy::Live;
+    if !force_live && services.snap_catalog_loading {
         return;
     }
-    if !force_refresh && let Some(cached) = services.snap_full_packages.clone() {
+    if !force_live && let Some(cached) = services.snap_full_packages.clone() {
         let gen_id = services.latest_snap_gen.load(Ordering::Acquire);
         let _ = services.snap_done_tx.send(SnapLoadEvent::Loaded {
             generation: gen_id,

@@ -30,8 +30,9 @@ pub use arch::{
 pub use aur::{
     AUR_CACHE_FRESH_SECS, AUR_CATALOG_CACHE_FILE, AUR_META_URL, AurBackend, AurBackendConfig,
     AurCatalogLoadResult, AurCatalogProgress, AurHelperAvailability, AurHelperKind,
-    AurProgressExtractor, classify_curl_error, load_aur_catalog_cached, parse_aur_meta_json_reader,
-    parse_aur_search_output, parse_http_headers, validate_aur_pkg_name,
+    AurProgressExtractor, classify_curl_error, load_aur_catalog_cached,
+    load_aur_catalog_cached_with_ttl, parse_aur_meta_json_reader, parse_aur_search_output,
+    parse_http_headers, validate_aur_pkg_name,
 };
 pub use backend::{
     Backend, BackendCaps, BackendDetection, BackendError, BackendRegistry, BackendSnapshot,
@@ -52,8 +53,9 @@ pub use flatpak::{
     FLATPAK_CACHE_FRESH_SECS, FLATPAK_CATALOG_CACHE_FILE, FlatpakBackend, FlatpakBackendConfig,
     FlatpakCatalogLoadResult, FlatpakCatalogProgress, FlatpakProgressExtractor,
     classify_flatpak_error, default_flatpak_source_stamps, load_flatpak_catalog_cached,
-    parse_flatpak_list_output, parse_flatpak_remote_info_detail, parse_flatpak_remote_ls_output,
-    parse_flatpak_remotes_output, parse_flatpak_search_output,
+    load_flatpak_catalog_cached_with_ttl, parse_flatpak_list_output,
+    parse_flatpak_remote_info_detail, parse_flatpak_remote_ls_output, parse_flatpak_remotes_output,
+    parse_flatpak_search_output,
 };
 pub use snap::{
     SnapBackend, SnapBackendConfig, SnapInfoParsed, SnapProgressExtractor,

@@ -3,7 +3,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use rig_core::config::{AurHelperMode, ExecMode, IconMode, MissingSourceKind};
+use rig_core::config::{
+    AskpassMode, AurHelperMode, ColorMode, EscalatorMode, ExecMode, FetchPolicy,
+    FlatpakDefaultScope, IconMode, MissingSourceKind, UpdateSchedule,
+};
 use rig_core::{
     AppliedChange, ByteSize, Catalog, Config, HostRepoCaps, Package, PkgDetail, PkgKey,
     PlannedRepoCommand, ProgressState, QueryAst, RepoSummary, SearchConfig, Tab, TermSnapshot,
@@ -484,12 +487,27 @@ pub struct AurHelperPickerState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingId {
     Theme,
+    Color,
     Icons,
     ReducedMotion,
     ShowTerminalPane,
     DefaultExecMode,
+    PrivilegeEscalator,
+    SudoAskpassMode,
+    SudoLoop,
     AurHelper,
+    AurFetchPolicy,
+    AurEagerPreload,
     PkgbuildReview,
+    IgnoreMissingAurHelper,
+    FlatpakFetchPolicy,
+    FlatpakDefaultScope,
+    IgnoreMissingFlatpak,
+    SnapFetchPolicy,
+    CacheTtlHours,
+    UpdateSchedule,
+    UpdateGuidedChecklist,
+    UpdateBackgroundWarmup,
     TerminalProgress,
     TerminalOsc52,
     ScrollbackRows,
@@ -499,21 +517,56 @@ pub enum SettingId {
 
 impl SettingId {
     pub const SCROLLBACK_PRESETS: [usize; 6] = [1_000, 2_000, 5_000, 10_000, 20_000, 50_000];
+    pub const CACHE_TTL_PRESETS: [u32; 4] = [12, 24, 48, 168];
 
     #[must_use]
     pub fn visible_for(is_arch: bool) -> Vec<Self> {
+        let status = SourceStatus {
+            is_arch,
+            ..SourceStatus::default()
+        };
+        Self::visible_for_status(&status)
+    }
+
+    #[must_use]
+    pub fn visible_for_status(status: &SourceStatus) -> Vec<Self> {
         let mut items = vec![
             Self::Theme,
+            Self::Color,
             Self::Icons,
             Self::ReducedMotion,
             Self::ShowTerminalPane,
             Self::DefaultExecMode,
+            Self::PrivilegeEscalator,
+            Self::SudoAskpassMode,
+            Self::SudoLoop,
         ];
-        if is_arch {
+        if status.is_arch {
             items.push(Self::AurHelper);
+            items.push(Self::AurFetchPolicy);
+            items.push(Self::AurEagerPreload);
             items.push(Self::PkgbuildReview);
+            if status.aur_missing() || status.ignore_missing_aur_helper {
+                items.push(Self::IgnoreMissingAurHelper);
+            }
+        }
+        if status.has_flatpak {
+            items.push(Self::FlatpakFetchPolicy);
+            items.push(Self::FlatpakDefaultScope);
+        }
+        if status.flatpak_missing() || status.ignore_missing_flatpak {
+            items.push(Self::IgnoreMissingFlatpak);
+        }
+        if status.has_snap {
+            items.push(Self::SnapFetchPolicy);
+        }
+        if status.is_arch || status.has_flatpak || status.has_snap {
+            items.push(Self::CacheTtlHours);
         }
         items.extend([
+            Self::UpdateSchedule,
+            Self::UpdateGuidedChecklist,
+            Self::UpdateBackgroundWarmup,
             Self::TerminalProgress,
             Self::TerminalOsc52,
             Self::ScrollbackRows,
@@ -527,12 +580,27 @@ impl SettingId {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Theme => "Theme",
+            Self::Color => "Color output",
             Self::Icons => "Icons",
             Self::ReducedMotion => "Reduced motion",
             Self::ShowTerminalPane => "Show terminal pane",
             Self::DefaultExecMode => "Default exec mode",
+            Self::PrivilegeEscalator => "Privilege escalator",
+            Self::SudoAskpassMode => "Sudo askpass mode",
+            Self::SudoLoop => "Sudo keepalive loop",
             Self::AurHelper => "AUR helper",
+            Self::AurFetchPolicy => "AUR fetch policy",
+            Self::AurEagerPreload => "AUR eager preload",
             Self::PkgbuildReview => "PKGBUILD review",
+            Self::IgnoreMissingAurHelper => "Ignore missing AUR",
+            Self::FlatpakFetchPolicy => "Flatpak fetch policy",
+            Self::FlatpakDefaultScope => "Flatpak default scope",
+            Self::IgnoreMissingFlatpak => "Ignore missing Flatpak",
+            Self::SnapFetchPolicy => "Snap fetch policy",
+            Self::CacheTtlHours => "Catalog cache TTL",
+            Self::UpdateSchedule => "Update check schedule",
+            Self::UpdateGuidedChecklist => "Update checklist",
+            Self::UpdateBackgroundWarmup => "Startup cache warm-up",
             Self::TerminalProgress => "Terminal progress",
             Self::TerminalOsc52 => "Clipboard copy (OSC 52)",
             Self::ScrollbackRows => "PTY scrollback rows",
@@ -545,12 +613,27 @@ impl SettingId {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Theme => "Color palette (cycles built-in themes; saved to config.toml)",
+            Self::Color => "Color output policy: auto, always, or never",
             Self::Icons => "Icon set: auto, unicode, ascii, or nerd (opt-in)",
             Self::ReducedMotion => "Disable spinner and animation motion",
             Self::ShowTerminalPane => "Expand live PTY terminal by default while running",
             Self::DefaultExecMode => "Start transactions non-interactive or interactive",
+            Self::PrivilegeEscalator => "Privilege tool preference: auto, sudo, or doas",
+            Self::SudoAskpassMode => "Password prompt mode: pty (native) or socket (askpass)",
+            Self::SudoLoop => "Refresh sudo ticket during long mixed builds (no secrets stored)",
             Self::AurHelper => "Preferred AUR helper (Arch): auto, paru, yay, or none",
+            Self::AurFetchPolicy => "AUR catalog lookup mode: cached or live",
+            Self::AurEagerPreload => "Preload AUR catalog automatically after TUI startup",
             Self::PkgbuildReview => "Gate AUR installs on PKGBUILD review/diff before executing",
+            Self::IgnoreMissingAurHelper => "Silence the startup prompt when paru/yay is missing",
+            Self::FlatpakFetchPolicy => "Flatpak catalog lookup mode: cached or live",
+            Self::FlatpakDefaultScope => "Default scope for Flatpak installs: user or system",
+            Self::IgnoreMissingFlatpak => "Silence the startup prompt when Flatpak is missing",
+            Self::SnapFetchPolicy => "Snap catalog lookup mode: cached or live",
+            Self::CacheTtlHours => "Freshness window for AUR/Flatpak catalog caches (12h-7d)",
+            Self::UpdateSchedule => "Update check cadence: off, weekly, twice-weekly, or daily",
+            Self::UpdateGuidedChecklist => "Show news/config/orphan/reboot checks around updates",
+            Self::UpdateBackgroundWarmup => "Warm stale user-owned caches after TUI startup",
             Self::TerminalProgress => "Emit OSC 9;4 progress bar in supporting terminals",
             Self::TerminalOsc52 => "Copy package/command with y/Y via OSC 52",
             Self::ScrollbackRows => "Bounded finalized rows retained per transaction",
@@ -795,11 +878,25 @@ pub struct AppState {
     pub terminal_osc52: bool,
     pub pkgbuild_review: bool,
     pub default_exec_mode: ExecMode,
+    pub privilege_escalator: EscalatorMode,
+    pub sudo_askpass_mode: AskpassMode,
+    pub sudo_loop: bool,
+    pub aur_fetch_policy: FetchPolicy,
+    pub aur_eager_preload: bool,
+    pub flatpak_fetch_policy: FetchPolicy,
+    pub flatpak_default_scope: FlatpakDefaultScope,
+    pub snap_fetch_policy: FetchPolicy,
+    pub cache_ttl_hours: u32,
+    pub update_schedule: UpdateSchedule,
+    pub update_guided_checklist: bool,
+    pub update_background_warmup: bool,
     pub scrollback_rows: usize,
     pub remove_flags: Vec<String>,
     pub theme: ResolvedTheme,
     pub theme_index: usize,
+    pub color_mode: ColorMode,
     pub color_depth: ColorDepth,
+    pub detected_color_depth: ColorDepth,
     pub icon_mode: IconMode,
     pub icons: IconSet,
     pub reduced_motion: bool,
@@ -869,11 +966,25 @@ impl AppState {
             terminal_osc52: true,
             pkgbuild_review: false,
             default_exec_mode: ExecMode::NonInteractive,
+            privilege_escalator: EscalatorMode::Auto,
+            sudo_askpass_mode: AskpassMode::Pty,
+            sudo_loop: false,
+            aur_fetch_policy: FetchPolicy::Cached,
+            aur_eager_preload: false,
+            flatpak_fetch_policy: FetchPolicy::Cached,
+            flatpak_default_scope: FlatpakDefaultScope::User,
+            snap_fetch_policy: FetchPolicy::Cached,
+            cache_ttl_hours: 24,
+            update_schedule: UpdateSchedule::Off,
+            update_guided_checklist: true,
+            update_background_warmup: false,
             scrollback_rows: 5_000,
             remove_flags: Vec::new(),
             theme,
             theme_index,
+            color_mode: ColorMode::Auto,
             color_depth,
+            detected_color_depth: color_depth,
             icon_mode: icons.kind,
             icons,
             reduced_motion,
@@ -891,11 +1002,24 @@ impl AppState {
     /// Returns any human-readable warnings produced while parsing `[keys]` overrides.
     pub fn apply_config(&mut self, cfg: &Config) -> Vec<String> {
         self.reduced_motion = cfg.general.reduced_motion;
+        self.color_mode = cfg.general.color;
         self.show_terminal_pane = cfg.general.show_terminal_pane;
         self.terminal_progress = cfg.general.terminal_progress;
         self.terminal_osc52 = cfg.general.terminal_osc52;
         self.pkgbuild_review = cfg.general.pkgbuild_review;
         self.default_exec_mode = cfg.general.default_exec_mode;
+        self.privilege_escalator = cfg.general.privilege_escalator;
+        self.sudo_askpass_mode = cfg.general.sudo_askpass_mode;
+        self.sudo_loop = cfg.general.sudo_loop;
+        self.aur_fetch_policy = cfg.general.aur_fetch_policy;
+        self.aur_eager_preload = cfg.general.aur_eager_preload;
+        self.flatpak_fetch_policy = cfg.general.flatpak_fetch_policy;
+        self.flatpak_default_scope = cfg.general.flatpak_default_scope;
+        self.snap_fetch_policy = cfg.general.snap_fetch_policy;
+        self.cache_ttl_hours = cfg.general.cache_ttl_hours;
+        self.update_schedule = cfg.updates.schedule.clone();
+        self.update_guided_checklist = cfg.updates.guided_checklist;
+        self.update_background_warmup = cfg.updates.background_warmup;
         self.scrollback_rows = cfg.general.scrollback_rows;
         self.icon_mode = cfg.general.icons;
         self.remove_flags = cfg.general.remove_flags.clone();

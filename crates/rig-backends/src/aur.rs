@@ -362,6 +362,28 @@ pub async fn load_aur_catalog_cached<F>(
     cache_dir: &Path,
     force_refresh: bool,
     cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<AurCatalogLoadResult, String>
+where
+    F: FnMut(AurCatalogProgress) + Send,
+{
+    load_aur_catalog_cached_with_ttl(
+        cache_dir,
+        force_refresh,
+        AUR_CACHE_FRESH_SECS,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`load_aur_catalog_cached`] but with a caller-configured cache freshness window in
+/// seconds (`max_age_secs`).
+pub async fn load_aur_catalog_cached_with_ttl<F>(
+    cache_dir: &Path,
+    force_refresh: bool,
+    max_age_secs: i64,
+    cancel: &CancellationToken,
     mut on_progress: F,
 ) -> Result<AurCatalogLoadResult, String>
 where
@@ -388,7 +410,7 @@ where
     if !force_refresh
         && let Some((pkgs, saved_at, _gz_size)) = &cached
         && saved_at > &0
-        && now.saturating_sub(*saved_at) < AUR_CACHE_FRESH_SECS
+        && now.saturating_sub(*saved_at) < max_age_secs.max(0)
     {
         return Ok(AurCatalogLoadResult {
             packages: pkgs.clone(),

@@ -533,6 +533,8 @@ async fn async_main(
                     helper,
                     app_paths.cache_file.as_deref(),
                     cfg.search.clone(),
+                    cfg.general.aur_fetch_policy,
+                    cfg.general.cache_ttl_hours,
                     &joined,
                 )
                 .await?;

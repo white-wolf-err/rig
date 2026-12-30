@@ -14,8 +14,14 @@ Learn concept: [Configuration types](../learn/02-domain-and-identity.md#configur
 | `reduced_motion` | bool | `false` | Disables spinners and animations. Also set by `NO_MOTION` or `REDUCED_MOTION`. |
 | `privilege_escalator` | `auto` \| `sudo` \| `doas` | `"auto"` | Escalator selection policy. See [Privilege isolation and askpass](../learn/03-execution-engine.md#privilege-isolation-and-askpass). |
 | `sudo_askpass_mode` | `pty` \| `socket` | `"pty"` | Password prompt path (`pty` interactive or `socket` Unix-socket `SUDO_ASKPASS`). |
+| `sudo_loop` | bool | `false` | Opt-in non-interactive `sudo -n -v` keepalive during long mixed builds (never stores passwords or leaks askpass vars). |
 | `aur_helper` | `auto` \| `paru` \| `yay` \| `none` | `"auto"` | Preferred AUR helper on Arch. |
-| `aur_eager_preload` | bool | `false` | Reserved option controlling eager AUR preloading. |
+| `aur_fetch_policy` | `cached` \| `live` | `"cached"` | AUR catalog lookup policy (`cached` uses `aur-catalog.rkyv`, `live` bypasses cache). |
+| `aur_eager_preload` | bool | `false` | Preload the AUR catalog automatically after TUI startup on Arch hosts. |
+| `flatpak_fetch_policy` | `cached` \| `live` | `"cached"` | Flatpak catalog lookup policy (`cached` uses `flatpak-catalog.rkyv`, `live` queries remotes directly). |
+| `flatpak_default_scope` | `user` \| `system` | `"user"` | Default scope for `flatpak/<id>` CLI installs when no remote scope is explicit. |
+| `snap_fetch_policy` | `cached` \| `live` | `"cached"` | Snap featured listing lookup policy (`cached` reuses in-memory session list, `live` re-queries `snap find`). |
+| `cache_ttl_hours` | integer (`1..=720`) | `24` | Freshness window in hours for AUR and Flatpak catalog caches. |
 | `pkgbuild_review` | bool | `false` | Opt-in gate requiring `PKGBUILD` review/diff before AUR installs/upgrades. |
 | `ignore_missing_aur_helper` | bool | `false` | Suppress the missing AUR helper prompt on Arch. |
 | `ignore_missing_flatpak` | bool | `false` | Suppress the missing Flatpak prompt. |
@@ -33,6 +39,16 @@ Learn concept: [Configuration types](../learn/02-domain-and-identity.md#configur
 | --- | --- | --- | --- |
 | `smart_case` | bool | `true` | Case-insensitive matching unless query contains uppercase letters. |
 | `normalize_latin` | bool | `true` | Fold Latin diacritics during fuzzy matching. |
+
+## `[updates]`
+
+| Key | Type / Values | Default | Notes |
+| --- | --- | --- | --- |
+| `schedule` | `off` \| `weekly` \| `twice-weekly` \| `daily` \| `"<OnCalendar>"` | `"off"` | Update-check cadence used by scheduled checks. |
+| `notify` | bool | `true` | Send desktop notification (`notify-send`) when updates are found. |
+| `refresh_cache` | bool | `true` | Refresh user-owned `.rkyv` caches during scheduled update checks. |
+| `guided_checklist` | bool | `true` | Run optional pre-/post-update checklist (news, `.pacnew`/`.rpmnew`, orphans, reboot status). |
+| `background_warmup` | bool | `false` | Warm stale user-owned caches asynchronously after TUI startup. |
 
 ## `[keys]`
 

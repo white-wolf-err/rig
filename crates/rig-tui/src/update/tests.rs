@@ -1662,6 +1662,14 @@ fn settings_modal_opens_steps_both_ways_and_emits_save_effects() {
     assert!(matches!(eff.as_slice(), [Effect::SaveTheme(_)]));
     assert_eq!(state.theme_index, crate::theme::BUILTIN_THEMES.len() - 1);
 
+    // Move down to Color -> step forward -> emits SaveSetting(Color(..)).
+    update(&mut state, Msg::Key(KeyEvent::ch('j')));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::SaveSetting(SettingChange::Color(_))]
+    ));
+
     // Move down to Icons -> step forward -> emits SaveSetting(Icons(..)).
     update(&mut state, Msg::Key(KeyEvent::ch('j')));
     let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
@@ -1684,6 +1692,82 @@ fn settings_modal_opens_steps_both_ways_and_emits_save_effects() {
     let arch_items = SettingId::visible_for(true);
     assert!(arch_items.contains(&SettingId::AurHelper));
     assert!(arch_items.contains(&SettingId::PkgbuildReview));
+    assert!(arch_items.contains(&SettingId::AurFetchPolicy));
+    assert!(arch_items.contains(&SettingId::AurEagerPreload));
+    assert!(arch_items.contains(&SettingId::CacheTtlHours));
+    assert!(!arch_items.contains(&SettingId::FlatpakFetchPolicy));
+    assert!(!arch_items.contains(&SettingId::SnapFetchPolicy));
+
+    // Full populated status exposes Flatpak, Snap, and missing-source un-ignore toggles.
+    let full = SourceStatus {
+        populated: true,
+        is_arch: true,
+        has_paru: false,
+        has_yay: false,
+        aur_mode: AurHelperMode::Auto,
+        active_aur_helper: None,
+        has_flatpak: true,
+        has_snap: true,
+        ignore_missing_aur_helper: true,
+        ignore_missing_flatpak: true,
+    };
+    let full_items = SettingId::visible_for_status(&full);
+    assert!(full_items.contains(&SettingId::FlatpakFetchPolicy));
+    assert!(full_items.contains(&SettingId::FlatpakDefaultScope));
+    assert!(full_items.contains(&SettingId::SnapFetchPolicy));
+    assert!(full_items.contains(&SettingId::IgnoreMissingAurHelper));
+    assert!(full_items.contains(&SettingId::IgnoreMissingFlatpak));
+
+    // Toggle Color -> Always -> Never updates color_depth live and emits SettingChange::Color.
+    state.color_mode = rig_core::ColorMode::Auto;
+    state.detected_color_depth = crate::theme::ColorDepth::Truecolor;
+    state.modal = Some(ModalState::Settings(SettingsModalState { selected: 1 }));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    assert_eq!(
+        eff,
+        vec![Effect::SaveSetting(SettingChange::Color(
+            rig_core::ColorMode::Always
+        ))]
+    );
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    assert_eq!(
+        eff,
+        vec![Effect::SaveSetting(SettingChange::Color(
+            rig_core::ColorMode::Never
+        ))]
+    );
+    assert_eq!(state.color_depth, crate::theme::ColorDepth::Monochrome);
+
+    // Move to SudoLoop and toggle it.
+    let sudo_loop_idx = non_arch_items
+        .iter()
+        .position(|&i| i == SettingId::SudoLoop)
+        .expect("sudo loop visible");
+    state.modal = Some(ModalState::Settings(SettingsModalState {
+        selected: sudo_loop_idx,
+    }));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch(' ')));
+    assert_eq!(
+        eff,
+        vec![Effect::SaveSetting(SettingChange::SudoLoop(true))]
+    );
+
+    // Move to UpdateSchedule and cycle Off -> Weekly.
+    let sched_idx = non_arch_items
+        .iter()
+        .position(|&i| i == SettingId::UpdateSchedule)
+        .expect("update schedule visible");
+    state.modal = Some(ModalState::Settings(SettingsModalState {
+        selected: sched_idx,
+    }));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('l')));
+    assert_eq!(
+        eff,
+        vec![Effect::SaveSetting(SettingChange::UpdateSchedule(
+            rig_core::UpdateSchedule::Weekly
+        ))]
+    );
+
     update(&mut state, Msg::Key(KeyEvent::ch(',')));
     assert!(state.modal.is_none());
 }

@@ -943,9 +943,23 @@ pub(super) fn render_add_repo_modal(
     Paragraph::new(lines).render(inner, buf);
 }
 
+fn format_cache_ttl_hours(hours: u32) -> String {
+    if hours > 0 && hours.is_multiple_of(24) {
+        format!("{}d", hours / 24)
+    } else {
+        format!("{hours}h")
+    }
+}
+
 fn format_setting_value(state: &AppState, id: SettingId) -> String {
     match id {
         SettingId::Theme => state.theme.display_name.clone(),
+        SettingId::Color => match state.color_mode {
+            rig_core::ColorMode::Auto => "auto",
+            rig_core::ColorMode::Always => "always",
+            rig_core::ColorMode::Never => "never",
+        }
+        .to_owned(),
         SettingId::Icons => match state.icon_mode {
             IconMode::Auto => "auto",
             IconMode::Unicode => "unicode",
@@ -960,8 +974,35 @@ fn format_setting_value(state: &AppState, id: SettingId) -> String {
             ExecMode::Interactive => "interactive",
         }
         .to_owned(),
+        SettingId::PrivilegeEscalator => match state.privilege_escalator {
+            rig_core::EscalatorMode::Auto => "auto",
+            rig_core::EscalatorMode::Sudo => "sudo",
+            rig_core::EscalatorMode::Doas => "doas",
+        }
+        .to_owned(),
+        SettingId::SudoAskpassMode => match state.sudo_askpass_mode {
+            rig_core::AskpassMode::Pty => "pty",
+            rig_core::AskpassMode::Socket => "socket",
+        }
+        .to_owned(),
+        SettingId::SudoLoop => on_off(state.sudo_loop).to_owned(),
         SettingId::AurHelper => state.source_status.aur_mode.as_str().to_owned(),
+        SettingId::AurFetchPolicy => state.aur_fetch_policy.as_str().to_owned(),
+        SettingId::AurEagerPreload => on_off(state.aur_eager_preload).to_owned(),
         SettingId::PkgbuildReview => on_off(state.pkgbuild_review).to_owned(),
+        SettingId::IgnoreMissingAurHelper => {
+            on_off(state.source_status.ignore_missing_aur_helper).to_owned()
+        }
+        SettingId::FlatpakFetchPolicy => state.flatpak_fetch_policy.as_str().to_owned(),
+        SettingId::FlatpakDefaultScope => state.flatpak_default_scope.as_str().to_owned(),
+        SettingId::IgnoreMissingFlatpak => {
+            on_off(state.source_status.ignore_missing_flatpak).to_owned()
+        }
+        SettingId::SnapFetchPolicy => state.snap_fetch_policy.as_str().to_owned(),
+        SettingId::CacheTtlHours => format_cache_ttl_hours(state.cache_ttl_hours),
+        SettingId::UpdateSchedule => state.update_schedule.as_str().to_owned(),
+        SettingId::UpdateGuidedChecklist => on_off(state.update_guided_checklist).to_owned(),
+        SettingId::UpdateBackgroundWarmup => on_off(state.update_background_warmup).to_owned(),
         SettingId::TerminalProgress => on_off(state.terminal_progress).to_owned(),
         SettingId::TerminalOsc52 => on_off(state.terminal_osc52).to_owned(),
         SettingId::ScrollbackRows => format_count_plain(state.scrollback_rows),
@@ -985,13 +1026,23 @@ pub(super) fn render_settings_modal(
     buf: &mut Buffer,
 ) {
     let t = &state.theme;
-    let items = SettingId::visible_for(state.source_status.is_arch);
-    let height = (items.len() as u16).saturating_add(6).min(area.height);
-    let width = 72u16.min(area.width);
+    let items = SettingId::visible_for_status(&state.source_status);
+    let height = (items.len() as u16).saturating_add(5).min(area.height);
+    let width = 76u16.min(area.width);
     let popup = centered_rect(width, height, area);
     Clear.render(popup, buf);
 
-    let block = Block::default()
+    let sel_idx = settings.selected.min(items.len().saturating_sub(1));
+    let est_inner_h = popup.height.saturating_sub(2) as usize;
+    let body_h = est_inner_h.saturating_sub(3).max(1);
+    let scroll_start = if items.len() <= body_h {
+        0
+    } else {
+        sel_idx.saturating_sub(body_h / 2).min(items.len() - body_h)
+    };
+    let scroll_end = (scroll_start + body_h).min(items.len());
+
+    let mut block = Block::default()
         .title(Span::styled(
             " Settings (saved to config.toml) ",
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
@@ -1001,20 +1052,29 @@ pub(super) fn render_settings_modal(
         .border_style(t.border_style(true))
         .style(t.surface_style())
         .padding(Padding::horizontal(1));
+    if items.len() > body_h {
+        let badge = format!(" {}/{} ", sel_idx + 1, items.len());
+        block = block
+            .title(Line::from(Span::styled(badge, Style::default().fg(t.info))).right_aligned());
+    }
     let inner = block.inner(popup);
     block.render(popup, buf);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
-    let sel_idx = settings.selected.min(items.len().saturating_sub(1));
     let inner_w = usize::from(inner.width);
     let label_w = 26usize.min(inner_w.saturating_sub(14)).max(12);
     let value_w = inner_w.saturating_sub(label_w + 4);
     let ascii = is_ascii(state);
 
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(items.len() + 4);
-    for (idx, &item) in items.iter().enumerate() {
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_h + 3);
+    for (idx, &item) in items
+        .iter()
+        .enumerate()
+        .skip(scroll_start)
+        .take(scroll_end - scroll_start)
+    {
         let selected = idx == sel_idx;
         let marker = if selected {
             state.icons.selected_marker

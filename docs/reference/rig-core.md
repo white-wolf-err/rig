@@ -39,12 +39,20 @@ Hand-written entry for every public export in `crates/rig-core/src/lib.rs` (zero
 - Learn: [Configuration types](../learn/02-domain-and-identity.md#configuration-types), [Themes, color depth, and icons](../learn/06-tui-and-theming.md#themes-color-depth-and-icons).
 
 ### `Config`
-- Root persisted schema for `$XDG_CONFIG_HOME/rig/config.toml` (`general`, `search`, `keys`).
+- Root persisted schema for `$XDG_CONFIG_HOME/rig/config.toml` (`general`, `search`, `updates`, `keys`).
 - Learn: [Configuration types](../learn/02-domain-and-identity.md#configuration-types).
 
 ### `EscalatorMode`
 - Enum selecting privilege escalator policy (`Auto`, `Sudo`, `Doas`).
 - Learn: [Configuration types](../learn/02-domain-and-identity.md#configuration-types), [Privilege isolation and askpass](../learn/03-execution-engine.md#privilege-isolation-and-askpass).
+
+### `FetchPolicy`
+- Enum selecting per-source catalog lookup policy (`Cached`, `Live`).
+- Learn: [Configuration types](../learn/02-domain-and-identity.md#configuration-types).
+
+### `FlatpakDefaultScope`
+- Enum selecting default Flatpak install scope (`User`, `System`) convertible via `to_pkg_scope`.
+- Learn: [Configuration types](../learn/02-domain-and-identity.md#configuration-types).
 
 ### `IconMode`
 - Enum selecting icon glyphs (`Auto`, `Ascii`, `Unicode`, `Nerd`).
@@ -65,6 +73,14 @@ Hand-written entry for every public export in `crates/rig-core/src/lib.rs` (zero
 ### `ThemeId`
 - Built-in palette identifier or `Custom(String)` theme file stem.
 - Learn: [Configuration types](../learn/02-domain-and-identity.md#configuration-types), [Themes, color depth, and icons](../learn/06-tui-and-theming.md#themes-color-depth-and-icons).
+
+### `UpdateSchedule`
+- Enum specifying update-check schedule cadence (`Off`, `Daily`, `TwiceWeekly`, `Weekly`, `Custom(String)`).
+- Learn: [Configuration types](../learn/02-domain-and-identity.md#configuration-types).
+
+### `UpdatesConfig`
+- Persisted `[updates]` section (`schedule`, `notify`, `refresh_cache`, `guided_checklist`, `background_warmup`).
+- Learn: [Configuration types](../learn/02-domain-and-identity.md#configuration-types).
 
 ## Identity & transactions
 

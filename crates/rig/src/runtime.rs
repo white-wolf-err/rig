@@ -21,10 +21,10 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use rig_backends::{
     AptBackend, AurBackend, AurHelperAvailability, Backend, CommandSpec, ExecOpts,
-    ProgressExtractor, QueryContext, derive_applied_changes, load_aur_catalog_cached,
-    load_flatpak_catalog_cached,
+    ProgressExtractor, QueryContext, derive_applied_changes, load_aur_catalog_cached_with_ttl,
+    load_flatpak_catalog_cached_with_ttl,
 };
-use rig_core::config::ExecMode;
+use rig_core::config::{ExecMode, FetchPolicy};
 use rig_core::{
     AppliedChange, AskpassMode, AurHelperMode, BackendId, Catalog, Config, HostRepoCaps, KeyCode,
     KeyEvent, KeyModifiers, MissingSourceKind, MouseButton, MouseEvent, MouseEventKind, Package,
@@ -53,7 +53,7 @@ use crate::catalog_service::{
 };
 use crate::config_io::{
     load_config, save_aur_helper_preference, save_general_setting, save_ignore_missing_source,
-    save_search_setting, save_theme_preference,
+    save_search_setting, save_theme_preference, save_updates_setting,
 };
 use crate::multi_source::{is_pkg_in_pacman_repo, validate_aur_helper_git_prereqs};
 
@@ -445,6 +445,13 @@ pub async fn run_event_loop(
         );
     } else {
         spawn_startup_load(&mut services);
+        if services.cfg.general.aur_eager_preload
+            && services.backends.aur.is_some()
+            && services.tui_mode != TuiSourceMode::Official
+        {
+            let aur_live = services.cfg.general.aur_fetch_policy == FetchPolicy::Live;
+            spawn_aur_catalog_load(&mut services, aur_live);
+        }
     }
 
     let mut events = event::EventStream::new();
@@ -1372,6 +1379,18 @@ fn apply_and_save_setting(
     change: SettingChange,
 ) {
     let save_res: Result<(), String> = match change {
+        SettingChange::Color(mode) => {
+            services.cfg.general.color = mode;
+            let val = match mode {
+                rig_core::ColorMode::Auto => "\"auto\"",
+                rig_core::ColorMode::Always => "\"always\"",
+                rig_core::ColorMode::Never => "\"never\"",
+            };
+            services
+                .config_file
+                .as_deref()
+                .map_or(Ok(()), |p| save_general_setting(p, "color", val))
+        }
         SettingChange::Icons(mode) => {
             services.cfg.general.icons = mode;
             let resolved = resolve_icons_from_env(mode);
@@ -1409,10 +1428,119 @@ fn apply_and_save_setting(
                 save_general_setting(p, "default_exec_mode", val)
             })
         }
+        SettingChange::PrivilegeEscalator(mode) => {
+            services.cfg.general.privilege_escalator = mode;
+            let val = match mode {
+                rig_core::EscalatorMode::Auto => "\"auto\"",
+                rig_core::EscalatorMode::Sudo => "\"sudo\"",
+                rig_core::EscalatorMode::Doas => "\"doas\"",
+            };
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "privilege_escalator", val)
+            })
+        }
+        SettingChange::SudoAskpassMode(mode) => {
+            services.cfg.general.sudo_askpass_mode = mode;
+            let val = match mode {
+                AskpassMode::Pty => "\"pty\"",
+                AskpassMode::Socket => "\"socket\"",
+            };
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "sudo_askpass_mode", val)
+            })
+        }
+        SettingChange::SudoLoop(val) => {
+            services.cfg.general.sudo_loop = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "sudo_loop", if val { "true" } else { "false" })
+            })
+        }
+        SettingChange::AurFetchPolicy(policy) => {
+            services.cfg.general.aur_fetch_policy = policy;
+            let val = format!("\"{}\"", policy.as_str());
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "aur_fetch_policy", &val)
+            })
+        }
+        SettingChange::AurEagerPreload(val) => {
+            services.cfg.general.aur_eager_preload = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "aur_eager_preload", if val { "true" } else { "false" })
+            })
+        }
         SettingChange::PkgbuildReview(val) => {
             services.cfg.general.pkgbuild_review = val;
             services.config_file.as_deref().map_or(Ok(()), |p| {
                 save_general_setting(p, "pkgbuild_review", if val { "true" } else { "false" })
+            })
+        }
+        SettingChange::IgnoreMissingAurHelper(val) => {
+            services.cfg.general.ignore_missing_aur_helper = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(
+                    p,
+                    "ignore_missing_aur_helper",
+                    if val { "true" } else { "false" },
+                )
+            })
+        }
+        SettingChange::FlatpakFetchPolicy(policy) => {
+            services.cfg.general.flatpak_fetch_policy = policy;
+            let val = format!("\"{}\"", policy.as_str());
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "flatpak_fetch_policy", &val)
+            })
+        }
+        SettingChange::FlatpakDefaultScope(scope) => {
+            services.cfg.general.flatpak_default_scope = scope;
+            let val = format!("\"{}\"", scope.as_str());
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "flatpak_default_scope", &val)
+            })
+        }
+        SettingChange::IgnoreMissingFlatpak(val) => {
+            services.cfg.general.ignore_missing_flatpak = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(
+                    p,
+                    "ignore_missing_flatpak",
+                    if val { "true" } else { "false" },
+                )
+            })
+        }
+        SettingChange::SnapFetchPolicy(policy) => {
+            services.cfg.general.snap_fetch_policy = policy;
+            let val = format!("\"{}\"", policy.as_str());
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "snap_fetch_policy", &val)
+            })
+        }
+        SettingChange::CacheTtlHours(hours) => {
+            let clamped = hours.clamp(1, 720);
+            services.cfg.general.cache_ttl_hours = clamped;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_general_setting(p, "cache_ttl_hours", &clamped.to_string())
+            })
+        }
+        SettingChange::UpdateSchedule(schedule) => {
+            services.cfg.updates.schedule = schedule.clone();
+            let escaped = schedule.as_str().replace('\\', "\\\\").replace('"', "\\\"");
+            let val = format!("\"{escaped}\"");
+            services
+                .config_file
+                .as_deref()
+                .map_or(Ok(()), |p| save_updates_setting(p, "schedule", &val))
+        }
+        SettingChange::UpdateGuidedChecklist(val) => {
+            services.cfg.updates.guided_checklist = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_updates_setting(p, "guided_checklist", if val { "true" } else { "false" })
+            })
+        }
+        SettingChange::UpdateBackgroundWarmup(val) => {
+            services.cfg.updates.background_warmup = val;
+            services.config_file.as_deref().map_or(Ok(()), |p| {
+                save_updates_setting(p, "background_warmup", if val { "true" } else { "false" })
             })
         }
         SettingChange::TerminalProgress(val) => {

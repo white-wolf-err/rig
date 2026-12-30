@@ -12,8 +12,8 @@ pub mod term;
 
 pub use bytes::{ByteSize, ParseBytesError, format_bytes_compact, format_bytes_iec, parse_bytes};
 pub use config::{
-    AskpassMode, AurHelperMode, ColorMode, Config, EscalatorMode, IconMode, MissingSourceKind,
-    SearchConfig, Tab, ThemeId,
+    AskpassMode, AurHelperMode, ColorMode, Config, EscalatorMode, FetchPolicy, FlatpakDefaultScope,
+    IconMode, MissingSourceKind, SearchConfig, Tab, ThemeId, UpdateSchedule, UpdatesConfig,
 };
 pub use identity::{
     AppliedChange, BackendId, Catalog, InstalledEntry, LockStatus, Package, PkgDetail, PkgId,
