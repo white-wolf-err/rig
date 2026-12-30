@@ -1138,7 +1138,8 @@ pub async fn run_cli_install_aur(
                 if msg.to_ascii_lowercase().contains("not found") {
                     eprintln_error(&format!("'{name}' was not found in the AUR."));
                 } else {
-                    eprintln_error(&format!("could not find '{name}' in the AUR: {msg}"));
+                    let clean = msg.strip_prefix("backend command failed: ").unwrap_or(&msg);
+                    eprintln_error(&format!("could not find '{name}' in the AUR: {clean}"));
                 }
                 if let Ok(hits) = aur.search_aur(name, &cancel).await
                     && !hits.is_empty()
@@ -1381,7 +1382,12 @@ pub async fn run_cli_install_all(
                 if matches!(err, BackendError::Cancelled) {
                     return Err(color_eyre::eyre::eyre!("cancelled"));
                 }
-                eprintln_error(&format!("could not verify AUR package '{}': {err}", k.name));
+                let msg = err.to_string();
+                let clean = msg.strip_prefix("backend command failed: ").unwrap_or(&msg);
+                eprintln_error(&format!(
+                    "could not verify AUR package '{}': {clean}",
+                    k.name
+                ));
                 return Ok(CliTxOutcome::skipped(1));
             }
         }

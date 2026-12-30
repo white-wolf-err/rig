@@ -451,9 +451,6 @@ pub(super) fn format_plan_summary_text(plan: &TxPlan, dry_run: bool, styled: boo
         }
     };
 
-    if !styled {
-        // Keep `Transaction Plan` exact for plain tests and piped logs.
-    }
     let up_glyph = if styled { "↑" } else { "^" };
     push_group(&mut out, green, "+", "Install", &plan.to_install);
     push_group(&mut out, yellow, up_glyph, "Upgrade", &plan.to_upgrade);

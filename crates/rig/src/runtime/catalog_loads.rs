@@ -989,7 +989,7 @@ pub(super) fn spawn_remote_search(services: &mut LoopServices, query: String) {
 }
 
 /// Merges on-demand remote search results into `base` without trusting AUR `-Ssa` `[installed]`
-/// annotations, which fire for same-named native repo packages (e.g. `cachyos/antigravity-cli`).
+/// annotations, which fire for same-named native repo packages (e.g. `extra/example-pkg`).
 pub(super) fn merge_remote_search_hits(
     base: &Catalog,
     aur_hits: Vec<Package>,

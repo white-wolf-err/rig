@@ -62,7 +62,7 @@ Show full metadata for `name`, `repo/name`, `aur/name`, or a Flatpak app ID.
 rig install [--aur | --flatpak | --all] [--dry-run] [--yes] <packages...>
 ```
 
-Compute and print a [Transaction Plan](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation), prompt `[Y/n]` (unless `--yes`), and execute through the [PTY Engine](../learn/03-execution-engine.md#pty-engine). Pass `-` to read package names from stdin.
+Compute and print a [Transaction Plan](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation) (showing `(system)`/`(user)` scope for Flatpak targets), prompt `[Y/n]` (unless `--yes`), and execute through the [PTY Engine](../learn/03-execution-engine.md#pty-engine). Explicit `aur/`, `flatpak/`, `snap/`, and reverse-DNS Flatpak IDs auto-route without `--all`, and Arch official + AUR targets chain in one PTY to reuse `sudo`'s per-TTY ticket. Bare empty prefixes (`aur/`, `flatpak/`, `snap/`) exit `2`. Pass `-` to read package names from stdin.
 
 ### `remove`
 
@@ -86,7 +86,7 @@ Preview and run a full system upgrade (on Arch, always full `pacman -Syu`, never
 rig setup [--dry-run] [--yes]
 ```
 
-Detect the host OS and primary package manager, report present vs. missing optional helpers (`expac`, `pacman-contrib`, `curl`, `gzip`, `flatpak`, and `paru`/`yay` on Arch when available in official repos), offer to add the `flathub` `--user` remote, initialize default `config.toml` if missing, and install shell completions (`zsh`, `bash`, `fish`). `--dry-run` prints the plan without making changes; `--yes` applies default actions without interactive prompts (still never piping remote URLs to a shell or running partial upgrades).
+Detect the host OS and primary package manager, report present vs. missing optional helpers (`expac`, `pacman-contrib`, `curl`, `gzip`, `flatpak`, and `paru`/`yay` on Arch when available in official repos), offer to add the `flathub` `--user` remote, initialize default `config.toml` if missing, and install or update shell completions (`zsh`, `bash`, `fish`) while skipping up-to-date scripts. Also detects and prompts interactively to remove user-owned duplicate completion files, legacy `rig completions` / `source` rc lines (atomic rewrite; skipped under `--yes`), and stale zsh `zcompdump*` caches. `--dry-run` prints the plan without making changes; `--yes` applies safe defaults without interactive prompts (never piping remote URLs to a shell, running partial upgrades, or editing shell rc files).
 
 ### `completions`
 
@@ -102,7 +102,7 @@ Print a distro-aware shell completion script (hides AUR off Arch). Skips Tokio, 
 rig doctor [--json]
 ```
 
-Diagnose detected backends, locks, privilege escalators, `RIGCAT02` caches (including `aur-catalog.rkyv` and `flatpak-catalog.rkyv`), and terminal settings.
+Diagnose detected backends, local routing-table network state (`route_up`/`offline`/`unknown`, zero DNS/HTTP traffic), locks, privilege escalators and `sudo` timestamp caveats, `RIGCAT02` caches with ages (including `aur-catalog.rkyv`, `flatpak-catalog.rkyv`, and `installed-extras.rkyv`), shell completion drift/shadowing and stale zsh `zcompdump*`, terminal settings, and stale `active_run.json` recovery status.
 
 ### `config`
 

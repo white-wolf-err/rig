@@ -423,7 +423,7 @@ fn install_hl_chips_sort_alphabetically_and_show_honest_aur_note() {
     assert_eq!(state.catalog.packages[state.filtered[1]].key.name, "zlib");
 
     // Exact chip order when updates == 0: All, AUR, Installed, Not Installed, then repos.
-    // (Updates is auto-hidden when 0 updates exist; Flatpak omitted since unimplemented.)
+    // (Updates is auto-hidden when 0 updates exist; Flatpak is disabled on `state` in this test.)
     let labels: Vec<String> = state
         .available_chips
         .iter()
@@ -548,7 +548,7 @@ fn flatpak_chip_lazy_loads_and_dedups_backend_repo_chips() {
                 key: PkgKey::new(BackendId::Flatpak, "flatpak", PkgScope::System, "dup"),
                 version: "1.0".into(),
                 installed_version: None,
-                desc: "Dummy".into(),
+                desc: "Sample Flatpak app".into(),
                 installed_size: None,
                 download_size: None,
                 installed: false,

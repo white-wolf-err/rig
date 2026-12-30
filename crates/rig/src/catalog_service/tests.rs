@@ -48,9 +48,9 @@ fn active_prompt_flusher_prints_sudo_prompt_immediately_without_duplicate() {
     let mut flusher = ActivePromptFlusher::default();
 
     // First live snapshot has ONLY the sudo prompt (no trailing newline yet).
-    let first = vec!["[sudo] password for atomic:".to_owned()];
+    let first = vec!["[sudo] password for user:".to_owned()];
     let out1 = String::from_utf8(flusher.update(&mut emitter, &first, true)).unwrap();
-    assert_eq!(out1, "[sudo] password for atomic: ");
+    assert_eq!(out1, "[sudo] password for user: ");
 
     // Repeated snapshot while waiting must not emit duplicate bytes.
     let out1_repeat = flusher.update(&mut emitter, &first, true);
@@ -58,7 +58,7 @@ fn active_prompt_flusher_prints_sudo_prompt_immediately_without_duplicate() {
 
     // When user hits Enter and output continues, newline separates and prompt isn't repeated.
     let second = vec![
-        "[sudo] password for atomic:".to_owned(),
+        "[sudo] password for user:".to_owned(),
         "resolving dependencies...".to_owned(),
         "done".to_owned(),
     ];

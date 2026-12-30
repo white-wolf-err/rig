@@ -191,6 +191,37 @@ else
     log "Building rig ($profile, host target)..."
 fi
 
+# Strip builder home/workspace paths from panic locations and embedded symbol paths in release builds.
+if [ "$profile" = "release" ]; then
+    cargo_home="${CARGO_HOME:-${HOME:-}/.cargo}"
+    remap_flags=""
+    if [ -n "${HOME:-}" ] && [ -d "$cargo_home/registry/src" ]; then
+        case "$cargo_home" in
+            *' '*) ;;
+            *) remap_flags="$remap_flags --remap-path-prefix=$cargo_home/registry/src=/cargo-registry" ;;
+        esac
+    fi
+    case "$SCRIPT_DIR" in
+        *' '*) ;;
+        *) remap_flags="$remap_flags --remap-path-prefix=$SCRIPT_DIR=/rig-src" ;;
+    esac
+    if [ -n "${RUSTUP_HOME:-}" ]; then
+        case "$RUSTUP_HOME" in
+            *' '*) ;;
+            *) remap_flags="$remap_flags --remap-path-prefix=$RUSTUP_HOME=/rustup" ;;
+        esac
+    elif [ -n "${HOME:-}" ] && [ -d "$HOME/.rustup" ]; then
+        case "$HOME" in
+            *' '*) ;;
+            *) remap_flags="$remap_flags --remap-path-prefix=$HOME/.rustup=/rustup" ;;
+        esac
+    fi
+    if [ -n "$remap_flags" ]; then
+        RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$remap_flags"
+        export RUSTFLAGS
+    fi
+fi
+
 # Redirect cargo stdout to stderr so --print-path keeps stdout machine-clean.
 cargo "$@" >&2
 
