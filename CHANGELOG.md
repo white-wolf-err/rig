@@ -2,6 +2,40 @@
 
 All notable changes to `rig` are documented in this file.
 
+## 1.0.0 — 2026-12-30
+
+### Added
+- **Guided updates, scheduled notifier & cache warm-up:**
+  - `rig check-updates [--notify] [--refresh-cache] [--force] [--json]` checks native (`checkupdates` on Arch, never `pacman -Sy`), AUR (`-Qua`), Flatpak (`remote-ls --updates`), and Snap (`refresh --list`) without root, warms user-owned `.rkyv` caches only, and sends one `notify-send` alert per schedule cooldown window.
+  - `rig schedule [status | enable | disable | set <off|weekly|twice-weekly|daily|OnCalendar>]` manages opt-in zero-daemon `systemd --user` timers (`OnStartupSec=5m`, `Persistent=true`) and prints ready-to-use `cron` entries on non-systemd hosts.
+  - Optional pre-/post-update checklist around `rig update` (Arch News RSS headlines on Arch/CachyOS, `.pacnew`/`.pacsave`/`.rpmnew`/`.dpkg-new`/`.apk-new`, orphan count, pacman cache size, and reboot/kernel status).
+  - Optional `updates.background_warmup` setting warming stale user-owned `.rkyv` caches asynchronously after TUI startup.
+- **Complete Settings menu (`,`) & frozen `v1.0.0` config schema:**
+  - Exposes `color`, `privilege_escalator`, `sudo_askpass_mode`, opt-in `sudo_loop` (`sudo -n -v` keepalive in mixed PTY scripts, zero stored passwords/askpass leaks), `aur_fetch_policy`, `aur_eager_preload`, `flatpak_fetch_policy`, `flatpak_default_scope` (`user`/`system`), `snap_fetch_policy`, `cache_ttl_hours` (`1..=720`, presets `12h`/`24h`/`48h`/`7d`), un-ignore toggles for missing sources, and `[updates]` controls (`schedule`, `guided_checklist`, `background_warmup`), with viewport scrolling on `80×24` terminals.
+- **Cross-distro routing, CLI polish & diagnostics:**
+  - Shared auto-routing for `flatpak/`, `snap/`, `aur/`, and reverse-DNS Flatpak IDs across `info`, `install`, `remove`, and `files`; `zypper`, `apk`, and `snap/` wired into mixed install/upgrade/remove flows; CLI Flatpak/Snap mutations refresh `installed-extras.rkyv`.
+  - Semantic 16-color terminal-native ANSI styling (`cli_style.rs`), grouped root `--help` flags, distro-tailored examples, and backtick-free prose.
+  - Per-distro recovery hints (`rig_core::recovery_hint`) across Arch, AUR, APT, DNF, Zypper, APK, Flatpak, and Snap.
+  - Enhanced `rig doctor` (completion drift/shadowing, stale zsh `zcompdump*`, local routing-table `network` state, `sudo` timestamp caveats, cache ages, `active_run.json` recovery) and `rig setup` (skips up-to-date completions, prompts to overwrite drifted files, cleans user-owned duplicates, legacy rc lines, and stale `zcompdump*`).
+  - `installed_size_delta` (`Net size`) populated in `ArchBackend::plan_tx`.
+  - Native `build-arm64` job (`ubuntu-24.04-arm`, `aarch64-unknown-linux-musl`) added to `.github/workflows/ci.yml` producing `rig-arm64` artifact + checksum.
+- **Release hardening & expanded tests:**
+  - `--remap-path-prefix` in `build.sh` strips local source/registry/home paths from release binaries.
+  - Added `proptest` fuzzing and malformed-input tests for `RIGCAT02` caches, `apk`, `zypper`, `flatpak`, and `aur`, config migration tests, and tiny-viewport wide-Unicode Settings render tests.
+
+### Fixed
+- Eliminated parallel `ETXTBSY` test flake in `rig-backends` (`run_capture_inner` retries `ExecutableFileBusy` briefly).
+- Cold offline `dnf5`/`dnf4` (`--cacheonly`) and `apk` (`--no-network`) degrade gracefully to installed packages in milliseconds instead of hanging on DNS/mirrors.
+- Guarded CLI PTY pass-through and stdin forwarder with `tcgetpgrp == getpgrp` to prevent `SIGTTOU`/`SIGTTIN` hangs under `timeout` without `--foreground`.
+- Fixed APT removal FIFO sessions labeling `[status] Install:` instead of `[status] Remove:`.
+- Flatpak `Transaction Plan` rows display `(system)` or `(user)` scope; ambiguous same-backend exact matches under `--yes` select repo-order instead of hanging; cross-source ambiguity fails fast.
+- Preserved `installed-extras.rkyv` across transient single-backend refresh failures and kept `fzf-tab` completion readable with Flatpak display names and side preview.
+
+### Notes on verification & deferred items
+- Verified live across host CachyOS (`pacman`, `flatpak` system install/remove, `check-updates`, `schedule`, `notify-send` cooldown stub) and a 7-distro rootless Podman matrix (online + `--network=none` offline).
+- Still unverified / experimental: live AUR build/install PTY capture (`paru`/`yay` requires interactive `sudo`), live `snapd` PTY capture (Snap is marked experimental/best-effort), and the `ubuntu-24.04-arm` `rig-arm64` CI build (runs on GitHub push).
+- Deferred past `v1.0.0`: `.deb`/`.rpm` packaging, `rig self-update`, and AUR submission (new registrations closed).
+
 ## 0.1.1 — 2026-12-26
 
 ### Added
