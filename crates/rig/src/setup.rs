@@ -71,6 +71,12 @@ pub struct HostProbe {
     pub data_home: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcCompletionMatch {
+    pub path: PathBuf,
+    pub lines: Vec<(usize, String)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SetupPlan {
     pub package_cmd: Option<CommandSpec>,
@@ -78,8 +84,17 @@ pub struct SetupPlan {
     pub manual_aur_note: Option<String>,
     pub add_flathub_user: bool,
     pub init_config: bool,
-    pub completions: Vec<(CompletionShell, PathBuf)>,
+    /// `(shell, destination, overwrites_existing)`.
+    pub completions: Vec<(CompletionShell, PathBuf, bool)>,
     pub completions_up_to_date: Vec<CompletionShell>,
+    /// User-owned duplicate/older rig completion files that can be safely removed after prompting.
+    pub duplicate_completions: Vec<(CompletionShell, PathBuf)>,
+    /// System-owned duplicate completion files (reported as manual notes only).
+    pub system_duplicate_completions: Vec<(CompletionShell, PathBuf)>,
+    /// Legacy `rig completions` / `source .../_rig` lines found in shell rc files.
+    pub legacy_rc_lines: Vec<RcCompletionMatch>,
+    /// Stale zsh `zcompdump*` file older than `_rig` (regenerable cache).
+    pub stale_zsh_compdump: Option<PathBuf>,
 }
 
 #[must_use]
@@ -216,6 +231,144 @@ pub fn probe_host(app_paths: &AppPaths) -> HostProbe {
         shells,
         data_home: resolve_data_home(),
     }
+}
+
+fn is_rig_completion_file(shell: CompletionShell, path: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    match shell {
+        CompletionShell::Zsh => {
+            content
+                .lines()
+                .next()
+                .is_some_and(|l| l.trim() == "#compdef rig")
+                || content.contains("rig __complete")
+        }
+        CompletionShell::Bash => {
+            content.contains("_rig_completions") || content.contains("rig __complete")
+        }
+        CompletionShell::Fish => {
+            content.contains("__rig_complete_args") || content.contains("rig __complete")
+        }
+    }
+}
+
+/// Strictly matches non-comment shell rc lines that load old `rig` completions dynamically
+/// or source a completion script directly (never matching comments, aliases, or unrelated lines).
+#[must_use]
+pub fn is_legacy_rig_completion_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    if (trimmed.contains("eval ") || trimmed.contains("source ") || trimmed.contains("| source"))
+        && (trimmed.contains("rig completions zsh")
+            || trimmed.contains("rig completions bash")
+            || trimmed.contains("rig completions fish"))
+    {
+        return true;
+    }
+    if (trimmed.starts_with("source ") || trimmed.starts_with(". "))
+        && (trimmed.contains("site-functions/_rig")
+            || trimmed.contains("completions/_rig")
+            || trimmed.contains(".zfunc/_rig")
+            || trimmed.contains("vendor_completions.d/rig.fish")
+            || trimmed.contains("fish/completions/rig.fish")
+            || trimmed.contains("bash-completion/completions/rig"))
+    {
+        return true;
+    }
+    false
+}
+
+fn scan_rc_file_for_legacy_lines(path: &Path) -> Option<RcCompletionMatch> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    let lines: Vec<(usize, String)> = content
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| is_legacy_rig_completion_line(line))
+        .map(|(idx, line)| (idx + 1, line.to_owned()))
+        .collect();
+    (!lines.is_empty()).then(|| RcCompletionMatch {
+        path: path.to_path_buf(),
+        lines,
+    })
+}
+
+fn scan_legacy_rc_lines(
+    home: Option<&Path>,
+    config_home: Option<&Path>,
+    zdotdir: Option<&Path>,
+) -> Vec<RcCompletionMatch> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = zdotdir.or(home) {
+        candidates.push(dir.join(".zshrc"));
+    }
+    if let Some(h) = home {
+        candidates.push(h.join(".bashrc"));
+        candidates.push(h.join(".bash_profile"));
+    }
+    if let Some(c) = config_home {
+        candidates.push(c.join("fish/config.fish"));
+    }
+    let mut out = Vec::new();
+    for path in candidates {
+        if let Some(m) = scan_rc_file_for_legacy_lines(&path) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// Atomically rewrites `path` omitting the exact 1-based line numbers in `remove_lines`,
+/// preserving file permissions.
+fn remove_lines_from_file_atomic(path: &Path, remove_lines: &[usize]) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to rewrite non-regular file or symlink",
+        ));
+    }
+    let perms = meta.permissions();
+    let content = fs::read_to_string(path)?;
+    let had_trailing_nl = content.ends_with('\n');
+    let kept: Vec<&str> = content
+        .lines()
+        .enumerate()
+        .filter(|(idx, _)| !remove_lines.contains(&(idx + 1)))
+        .map(|(_, line)| line)
+        .collect();
+    let mut updated = kept.join("\n");
+    if had_trailing_nl && !updated.is_empty() {
+        updated.push('\n');
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".rig-rc.")
+        .tempfile_in(parent)?;
+    tmp.as_file().set_permissions(perms)?;
+    tmp.write_all(updated.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn is_under_user_roots(
+    path: &Path,
+    home: Option<&Path>,
+    data_home: Option<&Path>,
+    config_home: Option<&Path>,
+) -> bool {
+    [home, data_home, config_home]
+        .into_iter()
+        .flatten()
+        .any(|root| path.starts_with(root))
 }
 
 #[must_use]
@@ -378,17 +531,65 @@ pub fn build_setup_plan(probe: &HostProbe) -> SetupPlan {
     let init_config = probe.config_path.is_some() && !probe.config_exists;
     let mut completions = Vec::new();
     let mut completions_up_to_date = Vec::new();
+    let mut duplicate_completions = Vec::new();
+    let mut system_duplicate_completions = Vec::new();
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let zdotdir = std::env::var_os("ZDOTDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
     if let Some(data_home) = &probe.data_home {
         for sh in probe.shells.iter().copied() {
             let dest = completion_dest(data_home, sh);
             let expected = completion_script(sh, is_arch, will_have_flatpak);
-            if fs::read_to_string(&dest).ok().as_deref() == Some(expected.as_str()) {
+            let exists = dest.is_file();
+            if exists && fs::read_to_string(&dest).ok().as_deref() == Some(expected.as_str()) {
                 completions_up_to_date.push(sh);
             } else {
-                completions.push((sh, dest));
+                completions.push((sh, dest.clone(), exists));
+            }
+            for cand in crate::doctor::completion_candidate_paths(
+                sh,
+                home.as_deref(),
+                Some(data_home.as_path()),
+                config_home.as_deref(),
+            ) {
+                if cand == dest || !cand.is_file() || !is_rig_completion_file(sh, &cand) {
+                    continue;
+                }
+                let is_symlink = fs::symlink_metadata(&cand)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_symlink
+                    && is_under_user_roots(
+                        &cand,
+                        home.as_deref(),
+                        Some(data_home.as_path()),
+                        config_home.as_deref(),
+                    )
+                {
+                    duplicate_completions.push((sh, cand));
+                } else {
+                    system_duplicate_completions.push((sh, cand));
+                }
             }
         }
     }
+
+    let legacy_rc_lines =
+        scan_legacy_rc_lines(home.as_deref(), config_home.as_deref(), zdotdir.as_deref());
+    let stale_zsh_compdump = probe
+        .data_home
+        .as_deref()
+        .filter(|_| probe.shells.contains(&CompletionShell::Zsh))
+        .map(|d| completion_dest(d, CompletionShell::Zsh))
+        .and_then(|zp| crate::doctor::find_stale_zsh_compdump_for_file(&zp));
 
     SetupPlan {
         package_cmd,
@@ -398,6 +599,10 @@ pub fn build_setup_plan(probe: &HostProbe) -> SetupPlan {
         init_config,
         completions,
         completions_up_to_date,
+        duplicate_completions,
+        system_duplicate_completions,
+        legacy_rc_lines,
+        stale_zsh_compdump,
     }
 }
 
@@ -574,9 +779,14 @@ fn print_plan_summary(plan: &SetupPlan, no_color: bool) {
             paint("config.toml", CYAN, styled)
         );
     }
-    for (sh, path) in &plan.completions {
+    for (sh, path, overwrites) in &plan.completions {
+        let verb = if *overwrites {
+            "Update (overwrite outdated)"
+        } else {
+            "Install"
+        };
         println!(
-            "  {bullet} Install {} completion {} {}",
+            "  {bullet} {verb} {} completion {} {}",
             paint(shell_name(*sh), BOLD_GREEN, styled),
             paint("->", DIM, styled),
             paint(&path.display().to_string(), CYAN, styled)
@@ -593,6 +803,43 @@ fn print_plan_summary(plan: &SetupPlan, no_color: bool) {
         println!(
             "  {bullet} Completions: {}",
             fmt_status(&format!("already up to date ({names})"), Tone::Ok, styled)
+        );
+    }
+    for (sh, path) in &plan.duplicate_completions {
+        println!(
+            "  {bullet} Remove older duplicate {} completion {} {}",
+            paint(shell_name(*sh), BOLD_GREEN, styled),
+            paint("->", DIM, styled),
+            paint(&path.display().to_string(), CYAN, styled)
+        );
+    }
+    for (sh, path) in &plan.system_duplicate_completions {
+        println!(
+            "  {bullet} {}: older {} completion at {} (remove manually if shadowing)",
+            fmt_status("Manual note", Tone::Warn, styled),
+            shell_name(*sh),
+            paint(&path.display().to_string(), CYAN, styled)
+        );
+    }
+    for m in &plan.legacy_rc_lines {
+        println!(
+            "  {bullet} Remove {} legacy completion line(s) from {}",
+            m.lines.len(),
+            paint(&m.path.display().to_string(), CYAN, styled)
+        );
+        for (line_no, text) in &m.lines {
+            println!(
+                "      {} {}",
+                paint(&format!("{line_no}:"), DIM, styled),
+                text.trim()
+            );
+        }
+    }
+    if let Some(dump) = &plan.stale_zsh_compdump {
+        println!(
+            "  {bullet} Remove stale zsh compdump {} {}",
+            paint("->", DIM, styled),
+            paint(&dump.display().to_string(), CYAN, styled)
         );
     }
 }
@@ -661,24 +908,84 @@ pub async fn run_cli_setup(
     };
 
     let mut chosen_completions = Vec::new();
-    for (sh, path) in &plan.completions {
+    for (sh, path, overwrites) in &plan.completions {
         let take = if yes {
             true
         } else {
-            prompt_yes_no(
-                &format!(
+            let q = if *overwrites {
+                format!(
+                    "Overwrite outdated {} completion at {}?",
+                    shell_name(*sh),
+                    path.display()
+                )
+            } else {
+                format!(
                     "Install {} completion to {}?",
                     shell_name(*sh),
                     path.display()
-                ),
-                true,
-                no_color,
-            )?
+                )
+            };
+            prompt_yes_no(&q, true, no_color)?
         };
         if take {
             chosen_completions.push((*sh, path.clone()));
         }
     }
+
+    let mut chosen_duplicates = Vec::new();
+    for (sh, path) in &plan.duplicate_completions {
+        if yes {
+            eprintln_note(&format!(
+                "skipped removing duplicate {} completion '{}' under --yes; re-run interactively to remove it.",
+                shell_name(*sh),
+                path.display()
+            ));
+        } else if prompt_yes_no(
+            &format!(
+                "Remove older duplicate {} completion at {}?",
+                shell_name(*sh),
+                path.display()
+            ),
+            false,
+            no_color,
+        )? {
+            chosen_duplicates.push((*sh, path.clone()));
+        }
+    }
+
+    let mut chosen_rc_cleanups = Vec::new();
+    for m in &plan.legacy_rc_lines {
+        if yes {
+            eprintln_note(&format!(
+                "skipped editing '{}' under --yes; re-run interactively to remove legacy rig completion line(s).",
+                m.path.display()
+            ));
+        } else if prompt_yes_no(
+            &format!(
+                "Remove {} legacy rig completion line(s) from {}?",
+                m.lines.len(),
+                m.path.display()
+            ),
+            false,
+            no_color,
+        )? {
+            chosen_rc_cleanups.push(m.clone());
+        }
+    }
+
+    let remove_stale_compdump = match &plan.stale_zsh_compdump {
+        Some(dump) if yes => Some(dump.clone()),
+        Some(dump) => prompt_yes_no(
+            &format!(
+                "Remove stale zsh compdump {} (rebuilt on next zsh start)?",
+                dump.display()
+            ),
+            true,
+            no_color,
+        )?
+        .then(|| dump.clone()),
+        None => None,
+    };
 
     if do_packages && let Some(cmd) = &plan.package_cmd {
         let escalator = detect_escalator(cfg.general.privilege_escalator)
@@ -789,29 +1096,96 @@ pub async fn run_cli_setup(
             wrote_zsh = true;
         }
     }
-    let zsh_path = probe
-        .data_home
-        .as_deref()
-        .filter(|_| probe.shells.contains(&CompletionShell::Zsh))
-        .map(|d| completion_dest(d, CompletionShell::Zsh));
-    if let Some(ref zp) = zsh_path
-        && let Some(dump) = crate::doctor::find_stale_zsh_compdump_for_file(zp)
-    {
-        println!(
-            "{}",
-            fmt_tip_line(
-                &format!(
-                    "run 'rm -f \"{}\" && exec zsh' to rebuild your zsh completion cache.",
-                    dump.display()
-                ),
-                styled
-            )
-        );
-    } else if wrote_zsh {
-        println!(
-            "{}",
-            fmt_tip_line("restart your shell to pick up updated completions.", styled)
-        );
+    for (sh, dup_path) in chosen_duplicates {
+        match fs::remove_file(&dup_path) {
+            Ok(()) => println!(
+                "{}",
+                fmt_ok_line(
+                    &format!(
+                        "Removed older {} completion {} {}",
+                        paint(shell_name(sh), BOLD_GREEN, styled),
+                        paint("->", DIM, styled),
+                        paint(&dup_path.display().to_string(), CYAN, styled)
+                    ),
+                    styled
+                )
+            ),
+            Err(err) => eprintln_warning(&format!(
+                "could not remove duplicate completion '{}': {err}",
+                dup_path.display()
+            )),
+        }
+    }
+
+    for m in chosen_rc_cleanups {
+        let nums: Vec<usize> = m.lines.iter().map(|(n, _)| *n).collect();
+        match remove_lines_from_file_atomic(&m.path, &nums) {
+            Ok(()) => println!(
+                "{}",
+                fmt_ok_line(
+                    &format!(
+                        "Removed {} legacy completion line(s) from {}",
+                        nums.len(),
+                        paint(&m.path.display().to_string(), CYAN, styled)
+                    ),
+                    styled
+                )
+            ),
+            Err(err) => {
+                eprintln_warning(&format!("could not update '{}': {err}", m.path.display()))
+            }
+        }
+    }
+
+    if let Some(dump) = remove_stale_compdump {
+        match fs::remove_file(&dump) {
+            Ok(()) => {
+                println!(
+                    "{}",
+                    fmt_ok_line(
+                        &format!(
+                            "Removed stale zsh compdump {} {}",
+                            paint("->", DIM, styled),
+                            paint(&dump.display().to_string(), CYAN, styled)
+                        ),
+                        styled
+                    )
+                );
+                println!(
+                    "{}",
+                    fmt_tip_line("run 'exec zsh' to rebuild completions.", styled)
+                );
+            }
+            Err(err) => eprintln_warning(&format!(
+                "could not remove zsh compdump '{}': {err}",
+                dump.display()
+            )),
+        }
+    } else {
+        let zsh_path = probe
+            .data_home
+            .as_deref()
+            .filter(|_| probe.shells.contains(&CompletionShell::Zsh))
+            .map(|d| completion_dest(d, CompletionShell::Zsh));
+        if let Some(ref zp) = zsh_path
+            && let Some(dump) = crate::doctor::find_stale_zsh_compdump_for_file(zp)
+        {
+            println!(
+                "{}",
+                fmt_tip_line(
+                    &format!(
+                        "run 'rm -f \"{}\" && exec zsh' to rebuild your zsh completion cache.",
+                        dump.display()
+                    ),
+                    styled
+                )
+            );
+        } else if wrote_zsh {
+            println!(
+                "{}",
+                fmt_tip_line("restart your shell to pick up updated completions.", styled)
+            );
+        }
     }
 
     println!("\n{}", fmt_ok_line("Setup complete.", styled));
@@ -943,5 +1317,68 @@ mod tests {
         assert_eq!(plan.completions_up_to_date, vec![CompletionShell::Zsh]);
         assert_eq!(plan.completions.len(), 1);
         assert_eq!(plan.completions[0].0, CompletionShell::Bash);
+        assert!(!plan.completions[0].2);
+    }
+
+    #[test]
+    fn legacy_rc_line_matcher_and_atomic_removal_are_strict() {
+        assert!(is_legacy_rig_completion_line(
+            "eval \"$(rig completions zsh)\""
+        ));
+        assert!(is_legacy_rig_completion_line(
+            "source <(rig completions bash)"
+        ));
+        assert!(is_legacy_rig_completion_line(
+            "rig completions fish | source"
+        ));
+        assert!(is_legacy_rig_completion_line(
+            "source ~/.local/share/zsh/site-functions/_rig"
+        ));
+        assert!(!is_legacy_rig_completion_line(
+            "# eval \"$(rig completions zsh)\""
+        ));
+        assert!(!is_legacy_rig_completion_line("alias r='rig'"));
+        assert!(!is_legacy_rig_completion_line("echo rig completions zsh"));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let rc = dir.path().join(".zshrc");
+        fs::write(
+            &rc,
+            "# keep comment\nalias r='rig'\neval \"$(rig completions zsh)\"\nexport FOO=1\n",
+        )
+        .unwrap();
+        let found = scan_rc_file_for_legacy_lines(&rc).expect("legacy line");
+        assert_eq!(found.lines.len(), 1);
+        assert_eq!(found.lines[0].0, 3);
+        remove_lines_from_file_atomic(&rc, &[3]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&rc).unwrap(),
+            "# keep comment\nalias r='rig'\nexport FOO=1\n"
+        );
+    }
+
+    #[test]
+    fn setup_plan_marks_drifted_completion_as_overwrite() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut p = base_probe(DistroFamily::Arch);
+        p.has_expac = true;
+        p.has_checkupdates = true;
+        p.has_curl = true;
+        p.has_gzip = true;
+        p.has_paru = true;
+        p.has_flatpak = true;
+        p.has_flathub_user = true;
+        p.config_exists = true;
+        p.data_home = Some(dir.path().to_path_buf());
+        p.shells = vec![CompletionShell::Zsh];
+
+        let zsh_dest = completion_dest(dir.path(), CompletionShell::Zsh);
+        fs::create_dir_all(zsh_dest.parent().unwrap()).unwrap();
+        fs::write(&zsh_dest, "#compdef rig\nold v1\n").unwrap();
+
+        let plan = build_setup_plan(&p);
+        assert_eq!(plan.completions.len(), 1);
+        assert_eq!(plan.completions[0].0, CompletionShell::Zsh);
+        assert!(plan.completions[0].2, "should flag overwrite=true");
     }
 }
