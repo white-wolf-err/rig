@@ -142,8 +142,8 @@ Press `t` inside the TUI to cycle through all 7 built-in palettes (saved automat
 | `dnf` (`dnf5`/`dnf4`) | Fedora, Rocky, RHEL | Verified live (`fedora:latest` `dnf5`, `rockylinux:9` `dnf4`) |
 | `apk` | Alpine Linux | Verified live (`alpine:latest` `apk-tools 3.x`) |
 | `zypper` | openSUSE Tumbleweed | Verified live (`opensuse/tumbleweed:latest` `--xmlout`) |
-| `flatpak` | Linux (`system` & `user`) | Listing, 6.9k lazy catalog, and completions verified live; live install unverified |
-| `snap` | Linux (`snapd`) | Unit-tested against documented CLI output; live `snapd` capture unverified |
+| `flatpak` | Linux (`system` & `user`) | Listing, 6.9k lazy catalog, completions, and live `system` install/remove verified |
+| `snap` | Linux (`snapd`) | **Experimental / best-effort** — unit-tested against documented CLI output; live `snapd` PTY capture unverified |
 
 If an optional source like `paru`/`yay` or `flatpak` isn't installed, `rig` shows a clean status badge and prompts once (`Install`, `Not now`, or `Ignore`). It never installs tools silently.
 
@@ -191,15 +191,26 @@ theme = "tokyo-night"          # terminal, tokyo-night, catppuccin-mocha, gruvbo
 icons = "auto"                 # auto, ascii, unicode, nerd
 reduced_motion = false
 aur_helper = "auto"            # auto, paru, yay, none
+aur_fetch_policy = "cached"    # cached, live (also flatpak_fetch_policy, snap_fetch_policy)
+flatpak_default_scope = "user" # user, system
+cache_ttl_hours = 24           # 1..=720 hours for AUR/Flatpak catalog caches
 pkgbuild_review = false        # opt-in AUR PKGBUILD review & diff gate
 privilege_escalator = "auto"   # auto, sudo, doas
 sudo_askpass_mode = "pty"      # pty, socket
+sudo_loop = false              # opt-in sudo -n -v keepalive for long mixed builds
 terminal_progress = true       # OSC 9;4 terminal progress bar
 terminal_osc52 = true          # OSC 52 clipboard copy
 
 [search]
 smart_case = true
 normalize_latin = true
+
+[updates]
+schedule = "off"               # off, weekly, twice-weekly, daily, or systemd OnCalendar
+notify = true
+refresh_cache = true
+guided_checklist = true
+background_warmup = false
 
 [keys]
 # Optional keybind overrides (see `rig --help` or `?` in-app for defaults)
