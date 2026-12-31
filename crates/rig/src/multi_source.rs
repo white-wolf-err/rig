@@ -389,6 +389,7 @@ __SCOPE_CASE__      -*) ;;
       'owns:Show which package owns a file path'
       'export:Export installed package names'
       'history:Show recent rig transactions'
+      'status:Show package counts, sizes, updates, and system metrics'
       'doctor:Diagnose backends, locks, cache, and tools'
       'config:__CONFIG_DESC__'
       'setup:Detect OS, install optional helpers/backends, init config, and install completions'

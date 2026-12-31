@@ -518,12 +518,18 @@ fn write_notify_state(state_dir: Option<&Path>, state: &NotifyState) {
     }
 }
 
-fn run_read_cmd(program: &Path, args: &[&str], allowed: &[i32]) -> Option<(i32, String)> {
+pub(crate) fn run_read_cmd(
+    program: &Path,
+    args: &[&str],
+    allowed: &[i32],
+) -> Option<(i32, String)> {
     let out = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .env("NO_COLOR", "1")
+        .env_remove("SUDO_ASKPASS")
+        .env_remove("RIG_SUDO_PASS")
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -540,67 +546,142 @@ pub fn parse_nonempty_line_count(stdout: &str) -> usize {
     stdout.lines().filter(|l| !l.trim().is_empty()).count()
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn parse_apt_upgradable_count(stdout: &str) -> usize {
+    extract_apt_upgradable_lines(stdout).len()
+}
+
+#[cfg(test)]
+#[must_use]
+pub fn parse_snap_refresh_list_count(stdout: &str) -> usize {
+    extract_snap_refresh_lines(stdout).len()
+}
+
+#[must_use]
+pub fn extract_nonempty_lines(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[must_use]
+pub fn extract_apt_upgradable_lines(stdout: &str) -> Vec<String> {
     stdout
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("Listing"))
-        .count()
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 #[must_use]
-pub fn parse_snap_refresh_list_count(stdout: &str) -> usize {
+pub fn extract_snap_refresh_lines(stdout: &str) -> Vec<String> {
     let lines: Vec<&str> = stdout
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
     if lines.is_empty() || lines[0].starts_with("All snaps up to date") {
-        return 0;
+        return Vec::new();
     }
+    let skip_header = usize::from(lines[0].starts_with("Name "));
     lines
-        .iter()
-        .skip(usize::from(lines[0].starts_with("Name ")))
-        .count()
+        .into_iter()
+        .skip(skip_header)
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
-fn check_native_updates(
+/// Real read-only update check snapshot across all enabled sources (executed concurrently).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveUpdateDetails {
+    pub native_backend: Option<String>,
+    pub native_updates: Option<usize>,
+    pub native_lines: Vec<String>,
+    pub aur_updates: Option<usize>,
+    pub aur_lines: Vec<String>,
+    pub flatpak_updates: Option<usize>,
+    pub flatpak_lines: Vec<String>,
+    pub snap_updates: Option<usize>,
+    pub snap_lines: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl LiveUpdateDetails {
+    #[must_use]
+    pub(crate) fn total_known(&self) -> usize {
+        self.native_updates.unwrap_or(0)
+            + self.aur_updates.unwrap_or(0)
+            + self.flatpak_updates.unwrap_or(0)
+            + self.snap_updates.unwrap_or(0)
+    }
+
+    #[must_use]
+    pub(crate) fn any_checked(&self) -> bool {
+        self.native_updates.is_some()
+            || self.aur_updates.is_some()
+            || self.flatpak_updates.is_some()
+            || self.snap_updates.is_some()
+    }
+}
+
+fn check_native_updates_detail(
     backends: &HostBackends,
-    notes: &mut Vec<String>,
-) -> (Option<String>, Option<usize>) {
+) -> (Option<String>, Option<usize>, Vec<String>, Option<String>) {
     if backends.arch.is_some() {
         let Some(checkupdates) = find_in_path("checkupdates") else {
-            notes.push("checkupdates missing (install pacman-contrib via 'rig setup')".to_owned());
-            return (Some("pacman".to_owned()), None);
+            return (
+                Some("pacman".to_owned()),
+                None,
+                Vec::new(),
+                Some("checkupdates missing (install pacman-contrib via 'rig setup')".to_owned()),
+            );
         };
         // `checkupdates` uses a private temp DB copy — never runs `pacman -Sy`.
-        let count = run_read_cmd(&checkupdates, &[], &[0, 2]).map(|(code, out)| {
+        let res = run_read_cmd(&checkupdates, &[], &[0, 2]).map(|(code, out)| {
             if code == 2 {
-                0
+                Vec::new()
             } else {
-                parse_nonempty_line_count(&out)
+                extract_nonempty_lines(&out)
             }
         });
-        (Some("pacman".to_owned()), count)
+        let (count, lines) = match res {
+            Some(lines) => (Some(lines.len()), lines),
+            None => (None, Vec::new()),
+        };
+        (Some("pacman".to_owned()), count, lines, None)
     } else if backends.apt.is_some() {
-        let apt = find_in_path("apt");
-        let count = apt.and_then(|bin| {
+        let res = find_in_path("apt").and_then(|bin| {
             run_read_cmd(&bin, &["list", "--upgradable"], &[0])
-                .map(|(_, out)| parse_apt_upgradable_count(&out))
+                .map(|(_, out)| extract_apt_upgradable_lines(&out))
         });
-        (Some("apt".to_owned()), count)
+        let (count, lines) = match res {
+            Some(lines) => (Some(lines.len()), lines),
+            None => (None, Vec::new()),
+        };
+        (Some("apt".to_owned()), count, lines, None)
     } else if let Some(dnf) = &backends.dnf {
-        let count = match dnf.flavor() {
+        let res = match dnf.flavor() {
             DnfFlavor::Dnf5 => find_in_path("dnf5").and_then(|bin| {
                 run_read_cmd(&bin, &["--cacheonly", "check-upgrade", "--json"], &[0, 100]).map(
                     |(code, out)| {
                         if code == 0 {
-                            0
+                            Vec::new()
                         } else {
                             parse_dnf_check_update_json(&out)
-                                .map(|m| m.len())
-                                .unwrap_or_else(|_| parse_dnf_check_update(&out).len())
+                                .map(|m| {
+                                    m.into_iter().map(|(k, v)| format!("{k} -> {v}")).collect()
+                                })
+                                .unwrap_or_else(|_| {
+                                    parse_dnf_check_update(&out)
+                                        .into_iter()
+                                        .map(|(k, v)| format!("{k} -> {v}"))
+                                        .collect()
+                                })
                         }
                     },
                 )
@@ -613,32 +694,136 @@ fn check_native_updates(
                 )
                 .map(|(code, out)| {
                     if code == 0 {
-                        0
+                        Vec::new()
                     } else {
-                        parse_dnf_check_update(&out).len()
+                        parse_dnf_check_update(&out)
+                            .into_iter()
+                            .map(|(k, v)| format!("{k} -> {v}"))
+                            .collect()
                     }
                 })
             }),
         };
-        (Some("dnf".to_owned()), count)
+        let (count, lines) = match res {
+            Some(lines) => (Some(lines.len()), lines),
+            None => (None, Vec::new()),
+        };
+        (Some("dnf".to_owned()), count, lines, None)
     } else if backends.zypper.is_some() {
-        let count = find_in_path("zypper").and_then(|bin| {
+        let res = find_in_path("zypper").and_then(|bin| {
             run_read_cmd(
                 &bin,
                 &["--xmlout", "--non-interactive", "--no-refresh", "lu"],
                 &[0, 100, 106],
             )
-            .map(|(_, out)| parse_zypper_updates_xml(&out).len())
+            .map(|(_, out)| {
+                parse_zypper_updates_xml(&out)
+                    .into_iter()
+                    .map(|(k, v)| format!("{k} -> {v}"))
+                    .collect::<Vec<_>>()
+            })
         });
-        (Some("zypper".to_owned()), count)
+        let (count, lines) = match res {
+            Some(lines) => (Some(lines.len()), lines),
+            None => (None, Vec::new()),
+        };
+        (Some("zypper".to_owned()), count, lines, None)
     } else if backends.apk.is_some() {
-        let count = find_in_path("apk").and_then(|bin| {
-            run_read_cmd(&bin, &["list", "--no-network", "--upgradable"], &[0])
-                .map(|(_, out)| parse_apk_upgradable_output(&out).len())
+        let res = find_in_path("apk").and_then(|bin| {
+            run_read_cmd(&bin, &["list", "--no-network", "--upgradable"], &[0]).map(|(_, out)| {
+                parse_apk_upgradable_output(&out)
+                    .into_iter()
+                    .map(|(k, v)| format!("{k} -> {v}"))
+                    .collect::<Vec<_>>()
+            })
         });
-        (Some("apk".to_owned()), count)
+        let (count, lines) = match res {
+            Some(lines) => (Some(lines.len()), lines),
+            None => (None, Vec::new()),
+        };
+        (Some("apk".to_owned()), count, lines, None)
     } else {
-        (None, None)
+        (None, None, Vec::new(), None)
+    }
+}
+
+/// Runs read-only update checks concurrently across native, AUR, Flatpak, and Snap sources.
+pub(crate) fn check_updates_concurrent(
+    backends: &HostBackends,
+    offline: bool,
+) -> LiveUpdateDetails {
+    let (native_res, aur_res, flatpak_res, snap_res) = std::thread::scope(|scope| {
+        let native_h = scope.spawn(|| check_native_updates_detail(backends));
+        let aur_h = scope.spawn(|| {
+            backends.aur.as_ref().and_then(|aur| {
+                let bin = find_in_path(aur.helper_kind().as_str())?;
+                run_read_cmd(&bin, &["-Qua"], &[0, 1]).map(|(code, out)| {
+                    if code == 1 {
+                        Vec::new()
+                    } else {
+                        extract_nonempty_lines(&out)
+                    }
+                })
+            })
+        });
+        let flatpak_h = scope.spawn(|| {
+            if offline {
+                return None;
+            }
+            backends.flatpak.as_ref().and_then(|fp| {
+                run_read_cmd(
+                    fp.binary_path(),
+                    &["remote-ls", "--updates", "--columns=application"],
+                    &[0],
+                )
+                .map(|(_, out)| extract_nonempty_lines(&out))
+            })
+        });
+        let snap_h = scope.spawn(|| {
+            if offline {
+                return None;
+            }
+            backends.snap.as_ref().and_then(|s| {
+                run_read_cmd(s.binary_path(), &["refresh", "--list"], &[0])
+                    .map(|(_, out)| extract_snap_refresh_lines(&out))
+            })
+        });
+        (
+            native_h.join().unwrap_or((None, None, Vec::new(), None)),
+            aur_h.join().unwrap_or(None),
+            flatpak_h.join().unwrap_or(None),
+            snap_h.join().unwrap_or(None),
+        )
+    });
+
+    let mut notes = Vec::new();
+    if let Some(note) = native_res.3 {
+        notes.push(note);
+    }
+    let (aur_updates, aur_lines) = match aur_res {
+        Some(lines) => (Some(lines.len()), lines),
+        None => (None, Vec::new()),
+    };
+    let (flatpak_updates, flatpak_lines) = match flatpak_res {
+        Some(lines) => (Some(lines.len()), lines),
+        None => (None, Vec::new()),
+    };
+    let (snap_updates, snap_lines) = match snap_res {
+        Some(lines) => (Some(lines.len()), lines),
+        None => (None, Vec::new()),
+    };
+
+    LiveUpdateDetails {
+        native_backend: native_res.0,
+        native_updates: native_res.1,
+        native_lines: native_res.2,
+        aur_updates,
+        aur_lines,
+        flatpak_updates,
+        flatpak_lines,
+        snap_updates,
+        snap_lines,
+        notes,
     }
 }
 
@@ -773,35 +958,13 @@ pub async fn run_cli_check_updates(
         notes.push("host appears offline (checked local metadata only)".to_owned());
     }
 
-    let (native_backend, native_updates) = check_native_updates(backends, &mut notes);
-    let aur_updates = backends.aur.as_ref().and_then(|aur| {
-        let bin = find_in_path(aur.helper_kind().as_str())?;
-        run_read_cmd(&bin, &["-Qua"], &[0, 1]).map(|(code, out)| {
-            if code == 1 {
-                0
-            } else {
-                parse_nonempty_line_count(&out)
-            }
-        })
-    });
-    let flatpak_updates = backends.flatpak.as_ref().and_then(|fp| {
-        if offline {
-            return None;
-        }
-        run_read_cmd(
-            fp.binary_path(),
-            &["remote-ls", "--updates", "--columns=application"],
-            &[0],
-        )
-        .map(|(_, out)| parse_nonempty_line_count(&out))
-    });
-    let snap_updates = backends.snap.as_ref().and_then(|s| {
-        if offline {
-            return None;
-        }
-        run_read_cmd(s.binary_path(), &["refresh", "--list"], &[0])
-            .map(|(_, out)| parse_snap_refresh_list_count(&out))
-    });
+    let details = check_updates_concurrent(backends, offline);
+    notes.extend(details.notes);
+    let native_backend = details.native_backend;
+    let native_updates = details.native_updates;
+    let aur_updates = details.aur_updates;
+    let flatpak_updates = details.flatpak_updates;
+    let snap_updates = details.snap_updates;
 
     let total_updates = native_updates.unwrap_or(0)
         + aur_updates.unwrap_or(0)

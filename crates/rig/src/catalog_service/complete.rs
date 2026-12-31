@@ -50,6 +50,7 @@ pub(super) fn write_cli_complete<W: Write>(
         "owns",
         "export",
         "history",
+        "status",
         "doctor",
         "config",
         "completions",
@@ -100,7 +101,7 @@ pub(super) fn write_cli_complete<W: Write>(
 
     if matches!(
         scope.to_ascii_lowercase().as_str(),
-        "doctor" | "clean" | "export" | "history" | "owns"
+        "status" | "doctor" | "clean" | "export" | "history" | "owns"
     ) {
         return;
     }
@@ -845,10 +846,14 @@ fn emit_matching_flags<W: Write>(
                 "--orphans",
                 "--explicit",
                 "--foreign",
+                "--info",
+                "-i",
+                "--json",
                 "--help",
             ]);
             f
         }
+        "status" => vec!["--offline", "--no-updates", "--updates", "--json", "--help"],
         "setup" => vec!["--dry-run", "--yes", "--help"],
         "exec" => vec!["--interactive", "--help"],
         "doctor" => vec!["--json", "--help"],

@@ -116,6 +116,12 @@ impl HostCliProfile {
             styled,
         ));
         lines.push(fmt_help_example(
+            "rig status",
+            "Show package counts, sizes, updates, and health",
+            28,
+            styled,
+        ));
+        lines.push(fmt_help_example(
             "rig doctor",
             "Diagnose backends, locks, caches, and terminal",
             28,
@@ -425,7 +431,7 @@ pub enum Commands {
         #[arg(required = true)]
         query: Vec<String>,
     },
-    /// List packages with optional filters
+    /// List packages with optional filters (`--installed` like `pacman -Q`, `-i` like `-Qi`)
     List {
         /// Show installed AUR/foreign packages
         #[arg(long, conflicts_with_all = ["all", "flatpak"])]
@@ -436,7 +442,7 @@ pub enum Commands {
         /// Include official repos, installed AUR packages, and installed Flatpaks
         #[arg(long, conflicts_with_all = ["aur", "flatpak"])]
         all: bool,
-        /// Only installed packages
+        /// Only installed packages (like `pacman -Q`)
         #[arg(long)]
         installed: bool,
         /// Only upgradable packages
@@ -451,6 +457,12 @@ pub enum Commands {
         /// Only foreign / local packages
         #[arg(long)]
         foreign: bool,
+        /// Print full package metadata blocks (like `pacman -Qi`)
+        #[arg(short = 'i', long)]
+        info: bool,
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
     },
     /// Show details for a package (`pkg`, `repo/pkg`, `aur/pkg`, or Flatpak ID)
     Info {
@@ -563,6 +575,18 @@ pub enum Commands {
         /// Target shell
         #[arg(value_enum)]
         shell: CompletionShell,
+    },
+    /// Show package counts, sizes, available updates, locks, cache size, and system metrics
+    Status {
+        /// Skip network update checks (fast local-only metrics)
+        #[arg(long, alias = "no-updates")]
+        offline: bool,
+        /// List pending update package names under each source
+        #[arg(long)]
+        updates: bool,
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
     },
     /// Diagnose backends, locks, privilege tools, cache, and terminal settings
     Doctor {
@@ -808,6 +832,8 @@ mod tests {
             vec!["rig", "install", "-h"],
             vec!["rig", "config", "--help"],
             vec!["rig", "config", "aur-helper", "--help"],
+            vec!["rig", "status", "--help"],
+            vec!["rig", "list", "--help"],
             vec!["rig", "--version"],
         ] {
             let err = build_cli_command(arch_fp, ColorChoice::Never, false)

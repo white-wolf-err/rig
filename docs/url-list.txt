@@ -132,6 +132,7 @@ reference/cli.md#remove
 reference/cli.md#schedule
 reference/cli.md#search
 reference/cli.md#setup
+reference/cli.md#status
 reference/cli.md#subcommands
 reference/cli.md#update
 reference/config.md

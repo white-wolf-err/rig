@@ -51,6 +51,7 @@ cargo install --git https://github.com/white-wolf-err/rig rig
 
 ```bash
 rig                              # Open the TUI
+rig status                       # Show package counts, sizes, updates, and system metrics
 rig doctor                       # Check detected backends, caches, locks, and privileges
 rig --backends                   # List available package managers
 ```
@@ -65,6 +66,7 @@ rig info firefox                 # Show full package details
 rig install ripgrep fd           # Preview plan, then prompt [Y/n]
 rig remove ripgrep               # Remove with dry-run plan and protected-package guard
 rig update                       # Full system upgrade
+rig list --installed -i          # Installed packages with pacman -Qi style metadata (--json supported)
 rig list --updates               # List pending updates (--installed, --orphans, --explicit, --foreign)
 rig files ripgrep                # List files owned by an installed package
 rig owns /usr/bin/rg             # Find which package owns a path

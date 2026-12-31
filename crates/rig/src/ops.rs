@@ -255,13 +255,13 @@ pub fn save_pkgbuild_baseline(
     Ok(())
 }
 
-/// Reads recent transaction history from `history.jsonl`.
-pub fn run_cli_history(
-    state_dir: Option<&Path>,
-    limit: usize,
-    json_out: bool,
-) -> color_eyre::Result<()> {
-    let entries: Vec<HistoryEntry> = state_dir
+/// Reads the most recent `limit` transaction records from `history.jsonl` (newest first).
+#[must_use]
+pub(crate) fn read_recent_history(state_dir: Option<&Path>, limit: usize) -> Vec<HistoryEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    state_dir
         .map(|d| d.join("history.jsonl"))
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|raw| {
@@ -275,7 +275,16 @@ pub fn run_cli_history(
             all.reverse();
             all
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Reads recent transaction history from `history.jsonl`.
+pub fn run_cli_history(
+    state_dir: Option<&Path>,
+    limit: usize,
+    json_out: bool,
+) -> color_eyre::Result<()> {
+    let entries = read_recent_history(state_dir, limit);
 
     if json_out {
         let formatted: Vec<_> = entries
@@ -350,7 +359,7 @@ pub fn expand_stdin_targets(targets: &[String]) -> color_eyre::Result<Vec<String
     Ok(out)
 }
 
-fn dir_regular_file_bytes(dir: &Path, suffix: Option<&str>) -> u64 {
+pub(crate) fn dir_regular_file_bytes(dir: &Path, suffix: Option<&str>) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };

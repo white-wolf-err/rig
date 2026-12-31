@@ -27,7 +27,7 @@ rig [--aur | --all | --official] [--color <auto|always|never>]
 | `--aur-helper <mode>` | config | Override AUR helper (`auto`, `paru`, `yay`, `none`) for this run (Arch only). |
 | `--config <path>` | XDG path | Load an explicit `config.toml` file. |
 | `--backends` | `false` | Print detected backend availability and exit (`--json` emits structured JSON). |
-| `--json` | `false` | Emit structured JSON where supported (`--backends`, `doctor`, `history`). |
+| `--json` | `false` | Emit structured JSON where supported (`--backends`, `status`, `list`, `doctor`, `history`). |
 | `--askpass-client <path>` | hidden | Internal `SUDO_ASKPASS` socket client invoked by `sudo -A`. |
 
 ## Subcommands
@@ -43,10 +43,10 @@ Search packages with free text and [Query AST](../learn/02-domain-and-identity.m
 ### `list`
 
 ```text
-rig list [--aur | --flatpak | --all] [--installed] [--updates] [--orphans] [--explicit] [--foreign]
+rig list [--aur | --flatpak | --all] [--installed] [--updates] [--orphans] [--explicit] [--foreign] [-i | --info] [--json]
 ```
 
-List packages matching the given state flags across the active [Catalog](../learn/02-domain-and-identity.md#catalogs).
+List packages matching the given state flags across the active [Catalog](../learn/02-domain-and-identity.md#catalogs). `--installed` behaves like `pacman -Q`; `-i` / `--info` prints full native package metadata blocks (like `pacman -Qi`, defaulting to installed packages when no state filter is set); `--json` emits structured JSON (`schema: 1`).
 
 ### `info`
 
@@ -111,6 +111,14 @@ rig completions <zsh|bash|fish>
 ```
 
 Print a distro-aware shell completion script (hides AUR off Arch). Skips Tokio, tracing, locks, and network access.
+
+### `status`
+
+```text
+rig status [--offline | --no-updates] [--updates] [--json]
+```
+
+Show real package and system metrics: distro, kernel, primary backend version, local routing-table network state, installed package counts broken down by source (official vs. AUR/foreign on Arch, Flatpak `system`/`user` apps and runtimes, Snap), explicit/dependency/orphan counts, total installed disk size and top 5 largest packages, concurrent read-only update counts (`--updates` prints the pending package list; `--offline` skips network checks honestly without reporting `0`), locks, package cache size, `.pacnew`/`.rpmnew`/`.dpkg-new`/`.apk-new` drift count, reboot hint, active recovery marker, and last recorded transaction.
 
 ### `doctor`
 

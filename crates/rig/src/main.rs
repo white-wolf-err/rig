@@ -10,6 +10,7 @@ mod ops;
 mod paths;
 mod runtime;
 mod setup;
+mod status;
 mod terminal_guard;
 mod updates;
 
@@ -558,13 +559,15 @@ async fn async_main(
         }
         Some(Commands::List {
             aur: aur_only,
+            flatpak: flatpak_only,
             all,
             installed,
             updates,
             orphans,
             explicit,
             foreign,
-            ..
+            info,
+            json,
         }) => {
             let list_opts = CliListOpts {
                 installed,
@@ -573,7 +576,22 @@ async fn async_main(
                 explicit,
                 foreign,
             };
-            if all {
+            if info || json {
+                let stamps = host_backends.primary_source_stamps();
+                status::run_cli_list_extended(
+                    &host_backends,
+                    aur_only,
+                    flatpak_only,
+                    all,
+                    stamps,
+                    app_paths.cache_file.as_deref(),
+                    &distro,
+                    list_opts,
+                    info,
+                    json,
+                )
+                .await?;
+            } else if all {
                 let primary = host_backends.primary_backend();
                 let stamps = host_backends.primary_source_stamps();
                 run_cli_all_list(
@@ -1207,6 +1225,26 @@ async fn async_main(
         }
         Some(Commands::Schedule { command }) => {
             let code = updates::run_cli_schedule(command, &cfg, &app_paths)?;
+            drop(_log_guard);
+            std::process::exit(code);
+        }
+        Some(Commands::Status {
+            offline,
+            updates,
+            json,
+        }) => {
+            let code = status::run_cli_status(
+                &host_backends,
+                &app_paths,
+                &distro,
+                is_arch,
+                status::StatusOpts {
+                    offline,
+                    show_updates: updates,
+                    json,
+                },
+            )
+            .await?;
             drop(_log_guard);
             std::process::exit(code);
         }

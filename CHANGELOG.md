@@ -2,6 +2,23 @@
 
 All notable changes to `rig` are documented in this file.
 
+## 1.1.0 — 2026-12-31
+
+### Added
+- **`rig status [--offline | --no-updates] [--updates] [--json]`:** Reports real system and package metrics across enabled sources: distro, running kernel, primary backend version, local routing-table network state (zero DNS/HTTP probes), installed counts broken down into official vs. `aur/foreign` on Arch, explicit/dependency/orphan counts, Flatpak apps split `system`/`user` plus runtime count, Snap count when installed, total installed disk size (noting partial measurement if any entries omit sizes), top 5 largest installed packages, concurrent read-only update counts (`--updates` lists pending packages per source; `--offline` skips network checks honestly without reporting `0`), locks, package cache size, config drift counts (`.pacnew`/`.rpmnew`/`.dpkg-new`/`.apk-new`), reboot hint, stale recovery marker, and last recorded transaction.
+- **`rig list -i`/`--info` and `--json`:** Prints full native package metadata blocks (like `pacman -Qi`, defaulting to installed packages when no state filter is given) using batched reads (`pacman -Qi`, `/var/lib/dpkg/status`, `rpm -qai`, `apk info -a`, plus dedicated `flatpak info` parsing for right-aligned keys and title lines) and emits structured `schema: 1` JSON in both plain and `-i`/`--info` modes.
+- **Completions & docs:** Added `status` and `list -i`/`--info`/`--json` to `rig __complete`, generated zsh completion script, `docs/reference/cli.md`, `docs/url-list.txt`, and `README.md`.
+
+### Changed
+- Parallelized read-only update checks (`check_updates_concurrent`) across native, AUR, Flatpak, and Snap sources and reused the helper in both `rig status` and `rig check-updates` (live `rig check-updates --json` dropped from `13.584s` to `1.402s` on host CachyOS).
+- Reused `read_recent_history` and `dir_regular_file_bytes` helpers in `ops.rs` across `history`, `clean`, and `status`.
+- Scrubbed `SUDO_ASKPASS` and `RIG_SUDO_PASS` inside read-only `run_read_cmd` invocations.
+
+### Notes on verification
+- Passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`305` passed), `cargo test --doc --workspace`, `python3 scripts/check-docs.py`, and static `x86_64-unknown-linux-musl` build verification.
+- Verified live on host CachyOS: `rig status`, `rig status --offline`, `rig status --updates`, `rig status --offline --json`, `rig list --foreign -i`, `rig list --installed -i`, `rig list --flatpak -i`, `rig list --orphans --json`, `rig check-updates --json`, and `rig __complete`.
+- Non-Arch batch info paths (`/var/lib/dpkg/status`, `rpm -qai`, `apk info -a`, and `snap`) were compiled and linted only (not exercised in containers for this release).
+
 ## 1.0.0 — 2026-12-30
 
 ### Added
