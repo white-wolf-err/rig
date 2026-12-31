@@ -22,7 +22,8 @@ use crate::state::{
     AddRepoModalState, AppState, AurCatalogState, AurHelperPickerState, ChipFilter,
     ConfirmModalState, ExecCompletion, ExecModalState, FlatpakCatalogState, FocusPane,
     MissingSourceModalState, ModalState, PasswordBuffer, PasswordModalState, PkgbuildModalState,
-    RemoveFilter, SettingId, SettingsModalState, SnapCatalogState, SourceStatus,
+    RemoveFilter, SettingId, SettingsModalState, SnapCatalogState, SourceStatus, StatusModalState,
+    SystemStatusSnapshot,
 };
 use crate::theme::IconSet;
 use crate::view::{
@@ -42,7 +43,7 @@ use modals::{
     handle_add_repo_modal_key, handle_aur_helper_picker_key, handle_confirm_modal_key,
     handle_detail_overlay_key, handle_exec_modal_key, handle_missing_source_modal_key,
     handle_password_modal_key, handle_pkgbuild_modal_key, handle_settings_modal_key,
-    scroll_detail_by,
+    handle_status_modal_key, scroll_detail_by,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +127,8 @@ pub enum Msg {
         name: String,
         reason: String,
     },
+    StatusLoaded(Box<SystemStatusSnapshot>),
+    StatusFailed(String),
     SourceStatusUpdated(SourceStatus),
     RepoCapsUpdated(HostRepoCaps),
     OpenMissingSourcePrompt {
@@ -218,6 +221,7 @@ pub enum Effect {
         name: String,
         force_refresh: bool,
     },
+    LoadSystemStatus,
     SavePkgbuildBaseline {
         name: String,
         content: String,
@@ -259,6 +263,7 @@ impl fmt::Debug for Effect {
                 f.debug_tuple("IgnoreMissingSource").field(kind).finish()
             }
             Self::ReloadConfig => f.write_str("ReloadConfig"),
+            Self::LoadSystemStatus => f.write_str("LoadSystemStatus"),
             Self::CopyToClipboard { label, .. } => f
                 .debug_struct("CopyToClipboard")
                 .field("label", label)
@@ -697,6 +702,21 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             state.icons = icons;
             state.dirty = true;
         }
+        Msg::StatusLoaded(snapshot) => {
+            if let Some(ModalState::Status(st)) = &mut state.modal {
+                st.loading = false;
+                st.error = None;
+                st.snapshot = Some(snapshot);
+                state.dirty = true;
+            }
+        }
+        Msg::StatusFailed(reason) => {
+            if let Some(ModalState::Status(st)) = &mut state.modal {
+                st.loading = false;
+                st.error = Some(reason);
+                state.dirty = true;
+            }
+        }
         Msg::PkgbuildLoaded {
             name,
             content,
@@ -907,6 +927,10 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                 handle_pkgbuild_modal_key(state, key, &mut effects);
                 return effects;
             }
+            if matches!(state.modal, Some(ModalState::Status(_))) {
+                handle_status_modal_key(state, key, &mut effects);
+                return effects;
+            }
 
             let in_search = state.focus == FocusPane::Search;
             let has_modal = state.modal.is_some();
@@ -1060,7 +1084,8 @@ fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent, effects: &mut Vec
                     | ModalState::MissingSource(_)
                     | ModalState::AurHelperPicker(_)
                     | ModalState::Settings(_)
-                    | ModalState::AddRepo(_),
+                    | ModalState::AddRepo(_)
+                    | ModalState::Status(_),
                 ) => {
                     // Never leak wheel events into the background list.
                 }

@@ -152,6 +152,15 @@ pub(super) fn apply_action(state: &mut AppState, action: Action, effects: &mut V
             state.modal = Some(ModalState::Settings(SettingsModalState { selected: 0 }));
             state.dirty = true;
         }
+        Action::OpenStatus => {
+            state.modal = Some(ModalState::Status(StatusModalState {
+                loading: true,
+                snapshot: None,
+                error: None,
+            }));
+            state.dirty = true;
+            effects.push(Effect::LoadSystemStatus);
+        }
         Action::OpenAddRepo => {
             let input = tui_input::Input::default();
             let preview = plan_add_repo(input.value(), &state.repo_caps);

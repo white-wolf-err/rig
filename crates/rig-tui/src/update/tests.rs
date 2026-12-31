@@ -1812,3 +1812,47 @@ fn add_repo_modal_pastes_safely_previews_and_dispatches_effect() {
     update(&mut state, Msg::Key(KeyEvent::key(KeyCode::Esc)));
     assert!(state.modal.is_none());
 }
+
+#[test]
+fn status_modal_opens_loads_refreshes_and_closes() {
+    let mut state = test_state();
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('S')));
+    assert_eq!(eff, vec![Effect::LoadSystemStatus]);
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Status(s)) if s.loading && s.snapshot.is_none()
+    ));
+
+    let snap = SystemStatusSnapshot {
+        distro: "cachyos".to_owned(),
+        kernel: Some("7.4.0".to_owned()),
+        backend_label: "pacman".to_owned(),
+        network_summary: "online".to_owned(),
+        native_total: 100,
+        official: 95,
+        foreign: 5,
+        is_arch: true,
+        explicit: 20,
+        deps: 80,
+        orphans: 1,
+        updates_checked: true,
+        updates_native: Some(2),
+        locks_summary: "all unlocked (pacman)".to_owned(),
+        ..SystemStatusSnapshot::default()
+    };
+    update(&mut state, Msg::StatusLoaded(Box::new(snap.clone())));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Status(s)) if !s.loading && s.snapshot.as_deref() == Some(&snap)
+    ));
+
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('r')));
+    assert_eq!(eff, vec![Effect::LoadSystemStatus]);
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Status(s)) if s.loading && s.snapshot.is_some()
+    ));
+
+    update(&mut state, Msg::Key(KeyEvent::ch('S')));
+    assert!(state.modal.is_none());
+}

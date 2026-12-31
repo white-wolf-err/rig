@@ -524,7 +524,7 @@ pub async fn run_cli_status(
                 )
             );
         }
-        let native_val = if is_arch || m.foreign > 0 {
+        let native_val = if is_arch || (m.official > 0 && m.foreign > 0) {
             let foreign_label = if is_arch { "aur/foreign" } else { "foreign" };
             format!(
                 "{} installed {}",
@@ -552,16 +552,15 @@ pub async fn run_cli_status(
         } else {
             "0 orphans".to_owned()
         };
+        let breakdown_val = if !is_arch && m.explicit == 0 && m.deps == m.native_total {
+            orphan_str
+        } else {
+            format!("{} explicit, {} deps, {orphan_str}", m.explicit, m.deps)
+        };
         let _ = writeln!(
             out,
             "{}",
-            fmt_kv(
-                "  ",
-                "breakdown",
-                13,
-                &format!("{} explicit, {} deps, {orphan_str}", m.explicit, m.deps),
-                styled
-            )
+            fmt_kv("  ", "breakdown", 13, &breakdown_val, styled)
         );
     } else {
         let _ = writeln!(
@@ -937,6 +936,247 @@ fn kv_block_to_json(block: &[(String, String)]) -> BTreeMap<String, String> {
     map
 }
 
+/// Parses `rpm -qai` output into package blocks without breaking on wrapped `Signature:` or
+/// `Distribution:` lines inside `Description:`.
+#[must_use]
+pub(crate) fn parse_rpm_qai_blocks(stdout: &str) -> Vec<Vec<(String, String)>> {
+    let mut blocks = Vec::new();
+    let mut current: Vec<(String, String)> = Vec::new();
+    let mut in_description = false;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let valid_header_key = !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && !key.is_empty()
+                && k.chars().all(|c| c.is_ascii_alphabetic() || c == ' ');
+            let is_name_header = valid_header_key && key == "Name";
+            if is_name_header && !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+                in_description = false;
+            }
+            if valid_header_key && (!in_description || is_name_header) {
+                in_description = key == "Description";
+                current.push((key.to_owned(), v.trim().to_owned()));
+                continue;
+            }
+        }
+        if !line.trim().is_empty()
+            && let Some((_, last_val)) = current.last_mut()
+        {
+            if !last_val.is_empty() {
+                last_val.push('\n');
+            }
+            last_val.push_str(line.trim());
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    blocks
+}
+
+/// Parses `apk info --no-network -d -w -s -R -r -P` sections (`<pkg-ver> <field>:\n<values>`).
+#[must_use]
+pub(crate) fn parse_apk_info_blocks(stdout: &str) -> Vec<Vec<(String, String)>> {
+    let mut by_pkg: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut current_pkg: Option<String> = None;
+    let mut current_field: Option<String> = None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            current_pkg = None;
+            current_field = None;
+            continue;
+        }
+        if let Some(header) = line.strip_suffix(':')
+            && let Some((pkg_ver, field_raw)) = header.split_once(' ')
+            && !pkg_ver.is_empty()
+            && !field_raw.is_empty()
+            && !pkg_ver.contains('/')
+        {
+            let label = match field_raw.trim() {
+                "description" => "Description",
+                "webpage" => "URL",
+                "installed size" => "Installed Size",
+                "depends on" => "Depends On",
+                "provides" => "Provides",
+                "is required by" => "Required By",
+                other => other,
+            };
+            if !by_pkg.contains_key(pkg_ver) {
+                order.push(pkg_ver.to_owned());
+                by_pkg.insert(
+                    pkg_ver.to_owned(),
+                    vec![("Package".to_owned(), pkg_ver.to_owned())],
+                );
+            }
+            if let Some(fields) = by_pkg.get_mut(pkg_ver) {
+                fields.push((label.to_owned(), String::new()));
+            }
+            current_pkg = Some(pkg_ver.to_owned());
+            current_field = Some(label.to_owned());
+            continue;
+        }
+        if let (Some(pkg_ver), Some(label)) = (&current_pkg, &current_field)
+            && let Some(fields) = by_pkg.get_mut(pkg_ver)
+            && let Some((_, val)) = fields.iter_mut().rev().find(|(k, _)| k == label)
+        {
+            if !val.is_empty() {
+                val.push_str(", ");
+            }
+            val.push_str(line);
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|k| by_pkg.remove(&k))
+        .map(|fields| {
+            fields
+                .into_iter()
+                .filter(|(k, v)| k == "Package" || !v.is_empty())
+                .collect()
+        })
+        .collect()
+}
+
+/// Collects a pure [`rig_tui::SystemStatusSnapshot`] for the TUI `S` status overlay.
+pub(crate) async fn collect_tui_status_snapshot(
+    backends: &HostBackends,
+    catalog: &Catalog,
+    app_paths: &AppPaths,
+    distro: &str,
+    is_arch: bool,
+) -> rig_tui::SystemStatusSnapshot {
+    let cancel = CancellationToken::new();
+    let network_diag = probe_network_status();
+    let skip_network = network_diag.state == NetworkState::Offline;
+    let kernel = running_kernel_release();
+    let primary = backends.primary_backend();
+    let primary_info = match &primary {
+        Some(b) => {
+            let det = b.detect(&cancel).await;
+            match det.version {
+                Some(v) => format!("{} ({v})", b.id()),
+                None => b.id().to_string(),
+            }
+        }
+        None => "none".to_owned(),
+    };
+
+    let backends_cloned = backends.clone();
+    let (flatpak_counts, snap_count, live_updates) = tokio::task::spawn_blocking(move || {
+        std::thread::scope(|s| {
+            let fp_h = s.spawn(|| {
+                backends_cloned
+                    .flatpak
+                    .as_deref()
+                    .and_then(probe_flatpak_counts)
+            });
+            let sn_h = s.spawn(|| backends_cloned.snap.as_deref().and_then(probe_snap_count));
+            let upd_h = s.spawn(|| {
+                if skip_network {
+                    None
+                } else {
+                    Some(check_updates_concurrent(&backends_cloned, false))
+                }
+            });
+            (
+                fp_h.join().ok().flatten(),
+                sn_h.join().ok().flatten(),
+                upd_h.join().ok().flatten(),
+            )
+        })
+    })
+    .await
+    .unwrap_or((None, None, None));
+
+    let m = compute_package_metrics(catalog);
+    let registry = backends.to_registry();
+    let mut unlocked = Vec::new();
+    let mut issues = Vec::new();
+    for b in registry.list() {
+        let id = b.id().to_string();
+        match b.check_locks() {
+            LockStatus::Unlocked => unlocked.push(id),
+            LockStatus::Locked {
+                holder_pid,
+                holder_cmd,
+                ..
+            } => issues.push(format!(
+                "{id}: locked (pid={holder_pid:?}, cmd={holder_cmd:?})"
+            )),
+            LockStatus::Unknown { reason, .. } => issues.push(format!("{id}: unknown ({reason})")),
+        }
+    }
+    let locks_summary = if issues.is_empty() {
+        format!("all unlocked ({})", unlocked.join(", "))
+    } else {
+        issues.join("; ")
+    };
+
+    let cache_label = probe_pkg_cache(backends)
+        .map(|(dir, bytes)| format!("{} ({})", format_bytes_iec(ByteSize(bytes)), dir.display()));
+    let config_drift = probe_config_drift(backends).map(|(k, c)| (k.to_owned(), c));
+    let reboot_note = probe_reboot_note(backends, kernel.as_deref()).map(|(_, detail)| detail);
+    let last_tx = read_recent_history(app_paths.state_dir.as_deref(), 1)
+        .into_iter()
+        .next()
+        .map(|e| {
+            let status = if e.success { "ok" } else { "failed" };
+            let pkgs = if e.packages.is_empty() {
+                "-".to_owned()
+            } else {
+                e.packages.join(", ")
+            };
+            format!(
+                "{} [{status}] {} {pkgs}",
+                format_unix_utc(e.timestamp_secs),
+                e.action
+            )
+        });
+    let net_label = match network_diag.state {
+        NetworkState::RouteUp => "online",
+        NetworkState::Offline => "offline",
+        NetworkState::Unknown => "unknown",
+    };
+
+    rig_tui::SystemStatusSnapshot {
+        distro: distro.to_owned(),
+        kernel,
+        backend_label: primary_info,
+        network_summary: format!("{net_label} ({})", network_diag.detail),
+        native_total: m.native_total,
+        official: m.official,
+        foreign: m.foreign,
+        is_arch,
+        explicit: m.explicit,
+        deps: m.deps,
+        orphans: m.orphans,
+        flatpak_apps_system: flatpak_counts.as_ref().map(|f| f.apps_system),
+        flatpak_apps_user: flatpak_counts.as_ref().map(|f| f.apps_user),
+        flatpak_runtimes: flatpak_counts.as_ref().map(|f| f.runtimes),
+        snap_installed: snap_count,
+        installed_bytes: (m.measured_size_count > 0).then_some(m.total_installed_bytes),
+        measured_size_count: m.measured_size_count,
+        top_largest: m.top_largest,
+        updates_checked: live_updates.as_ref().is_some_and(|u| u.any_checked()),
+        updates_native: live_updates.as_ref().and_then(|u| u.native_updates),
+        updates_aur: live_updates.as_ref().and_then(|u| u.aur_updates),
+        updates_flatpak: live_updates.as_ref().and_then(|u| u.flatpak_updates),
+        updates_snap: live_updates.as_ref().and_then(|u| u.snap_updates),
+        locks_summary,
+        cache_label,
+        config_drift,
+        reboot_note,
+        last_tx,
+    }
+}
+
 fn run_batch_info_blocks(
     backends: &HostBackends,
     native_filter: Option<&BTreeSet<String>>,
@@ -993,40 +1233,7 @@ fn run_batch_info_blocks(
         let out = run_read_cmd(&rpm, &["-qai"], &[0])
             .map(|(_, o)| o)
             .unwrap_or_default();
-        // `rpm -qai` separates entries with `Name        :` headers; Description lines wrap at col 0.
-        let mut blocks = Vec::new();
-        let mut current: Vec<(String, String)> = Vec::new();
-        let mut in_description = false;
-        for raw_line in out.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim();
-                let is_name_header = key == "Name"
-                    && !line.starts_with(' ')
-                    && !line.starts_with('\t')
-                    && k.chars().all(|c| c.is_ascii_alphabetic() || c == ' ');
-                if is_name_header && !current.is_empty() {
-                    blocks.push(std::mem::take(&mut current));
-                    in_description = false;
-                }
-                if !in_description || is_name_header {
-                    in_description = key == "Description";
-                    current.push((key.to_owned(), v.trim().to_owned()));
-                    continue;
-                }
-            }
-            if !line.trim().is_empty()
-                && let Some((_, last_val)) = current.last_mut()
-            {
-                if !last_val.is_empty() {
-                    last_val.push('\n');
-                }
-                last_val.push_str(line.trim());
-            }
-        }
-        if !current.is_empty() {
-            blocks.push(current);
-        }
+        let blocks = parse_rpm_qai_blocks(&out);
         return match native_filter {
             Some(set) => blocks
                 .into_iter()
@@ -1038,35 +1245,42 @@ fn run_batch_info_blocks(
     if backends.apk.is_some()
         && let Some(apk) = find_in_path("apk")
     {
-        let out = run_read_cmd(&apk, &["info", "-a"], &[0])
-            .map(|(_, o)| o)
-            .unwrap_or_default();
-        let mut blocks = Vec::new();
-        for chunk in out.split("\n\n") {
-            let mut lines = chunk.lines().map(str::trim).filter(|l| !l.is_empty());
-            let Some(header) = lines.next() else {
-                continue;
-            };
-            let name_ver = header.split_once(' ').map_or(header, |(nv, _)| nv);
-            let mut fields = vec![("Package".to_owned(), name_ver.to_owned())];
-            let desc = lines.collect::<Vec<_>>().join(" ");
-            if !desc.is_empty() {
-                fields.push(("Description".to_owned(), desc));
-            }
-            blocks.push(fields);
-        }
-        return match native_filter {
-            Some(set) => blocks
-                .into_iter()
-                .filter(|b| {
-                    block_field(b, &["Package"]).is_some_and(|nv| {
-                        set.iter()
-                            .any(|n| nv == n.as_str() || nv.starts_with(&format!("{n}-")))
-                    })
+        let names: Vec<String> = match native_filter {
+            Some(set) => set.iter().cloned().collect(),
+            None => run_read_cmd(&apk, &["info", "--no-network"], &[0])
+                .map(|(_, o)| {
+                    o.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
                 })
-                .collect(),
-            None => blocks,
+                .unwrap_or_default(),
         };
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mut blocks = Vec::new();
+        for chunk in names.chunks(128) {
+            let mut args = vec![
+                "info",
+                "--no-network",
+                "-d",
+                "-w",
+                "-s",
+                "-R",
+                "-r",
+                "-P",
+                "--",
+            ];
+            for name in chunk {
+                args.push(name.as_str());
+            }
+            if let Some((_, out)) = run_read_cmd(&apk, &args, &[0]) {
+                blocks.extend(parse_apk_info_blocks(&out));
+            }
+        }
+        return blocks;
     }
     Vec::new()
 }
@@ -1114,29 +1328,82 @@ fn collect_flatpak_info_blocks(
     fp: &FlatpakBackend,
     pkgs: &[Package],
 ) -> Vec<Vec<(String, String)>> {
+    // Query installed `(scope, app_id) -> [branch...]` once so multi-branch runtimes
+    // (e.g. `org.gnome.Platform` 50 and 51) aren't silently dropped by `flatpak info`.
+    let mut branches_by_scope_id: BTreeMap<(PkgScope, String), Vec<String>> = BTreeMap::new();
+    if let Some((_, list_out)) = run_read_cmd(
+        fp.binary_path(),
+        &["list", "--columns=application,installation,branch"],
+        &[0],
+    ) {
+        for raw in list_out.lines() {
+            let mut cols = raw.split('\t');
+            let (Some(id), Some(inst), Some(branch)) = (cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            let id = id.trim();
+            let branch = branch.trim();
+            if id.is_empty() || branch.is_empty() {
+                continue;
+            }
+            let scope = if inst.trim().eq_ignore_ascii_case("user") {
+                PkgScope::User
+            } else {
+                PkgScope::System
+            };
+            let entry = branches_by_scope_id
+                .entry((scope, id.to_owned()))
+                .or_default();
+            if !entry.iter().any(|b| b == branch) {
+                entry.push(branch.to_owned());
+            }
+        }
+    }
+
+    let mut seen_scope_id = BTreeSet::new();
     let mut blocks = Vec::new();
     for pkg in pkgs {
+        let key = (pkg.key.scope, pkg.key.name.to_string());
+        if !seen_scope_id.insert(key.clone()) {
+            continue;
+        }
         let scope_flag = if pkg.key.scope == PkgScope::User {
             "--user"
         } else {
             "--system"
         };
-        let mut cmd = Command::new(fp.binary_path());
-        cmd.args(["info", scope_flag, "--", pkg.key.name.as_str()])
-            .env("LC_ALL", "C")
-            .env("LANG", "C")
-            .env_remove("SUDO_ASKPASS")
-            .env_remove("RIG_SUDO_PASS")
-            .stdin(Stdio::null());
-        if let Ok(out) = cmd.output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            blocks.push(parse_flatpak_info_block(
-                &text,
-                pkg.key.name.as_str(),
-                pkg.key.scope,
-            ));
+        let branches: Vec<Option<&str>> = branches_by_scope_id
+            .get(&key)
+            .filter(|bs| !bs.is_empty())
+            .map(|bs| bs.iter().map(|b| Some(b.as_str())).collect())
+            .unwrap_or_else(|| vec![None]);
+        for branch in branches {
+            let mut cmd = Command::new(fp.binary_path());
+            cmd.arg("info").arg(scope_flag).arg("--");
+            match branch {
+                Some(b) => {
+                    cmd.arg(pkg.key.name.as_str()).arg(b);
+                }
+                None => {
+                    cmd.arg(pkg.key.name.as_str());
+                }
+            }
+            cmd.env("LC_ALL", "C")
+                .env("LANG", "C")
+                .env_remove("SUDO_ASKPASS")
+                .env_remove("RIG_SUDO_PASS")
+                .stdin(Stdio::null());
+            if let Ok(out) = cmd.output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                blocks.push(parse_flatpak_info_block(
+                    &text,
+                    pkg.key.name.as_str(),
+                    pkg.key.scope,
+                ));
+            }
         }
     }
     blocks
@@ -1461,6 +1728,77 @@ dev.edfloreshz.CosmicTweaks\tsystem
         );
         assert_eq!(block_field(&fields, &["Version"]), Some("0.21.3"));
         assert_eq!(block_field(&fields, &["Collection"]), None);
+    }
+
+    #[test]
+    fn parse_rpm_qai_blocks_keeps_wrapped_signature_and_distribution_lines() {
+        let raw = "\
+Name        : libgcc
+Signature   :
+RSA/SHA256, Fri Oct 30 23:27:58 2026, Key ID 655a4b02f577861e
+Summary     : GCC runtime
+Description : Shared support library.
+Distribution: Fedora Linux
+
+Name        : bash
+Version     : 5.3
+";
+        let blocks = parse_rpm_qai_blocks(raw);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(block_field(&blocks[0], &["Name"]), Some("libgcc"));
+        let sig = blocks[0]
+            .iter()
+            .find(|(k, _)| k == "Signature")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            sig,
+            Some("RSA/SHA256, Fri Oct 30 23:27:58 2026, Key ID 655a4b02f577861e")
+        );
+        let desc = blocks[0]
+            .iter()
+            .find(|(k, _)| k == "Description")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            desc,
+            Some("Shared support library.\nDistribution: Fedora Linux")
+        );
+        assert_eq!(block_field(&blocks[1], &["Name"]), Some("bash"));
+    }
+
+    #[test]
+    fn parse_apk_info_blocks_groups_sections_per_package() {
+        let raw = "\
+busybox-1.38.0-r9 description:
+Size optimized toolbox
+
+busybox-1.38.0-r9 installed size:
+802 KiB
+
+busybox-1.38.0-r9 depends on:
+so:libc.musl-x86_64.so.1
+
+musl-1.2.5-r0 description:
+the musl c library
+";
+        let blocks = parse_apk_info_blocks(raw);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            block_field(&blocks[0], &["Package"]),
+            Some("busybox-1.38.0-r9")
+        );
+        assert_eq!(
+            block_field(&blocks[0], &["Description"]),
+            Some("Size optimized toolbox")
+        );
+        assert_eq!(
+            block_field(&blocks[0], &["Installed Size"]),
+            Some("802 KiB")
+        );
+        assert_eq!(
+            block_field(&blocks[0], &["Depends On"]),
+            Some("so:libc.musl-x86_64.so.1")
+        );
+        assert_eq!(block_field(&blocks[1], &["Package"]), Some("musl-1.2.5-r0"));
     }
 
     #[test]

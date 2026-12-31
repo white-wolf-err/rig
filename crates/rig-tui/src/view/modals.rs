@@ -1642,3 +1642,232 @@ pub(super) fn render_pkgbuild_modal(
     ];
     Paragraph::new(footer_lines).render(sections[2], buf);
 }
+
+pub(super) fn render_status_modal(
+    state: &AppState,
+    status: &StatusModalState,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let popup = centered_rect(76, 22, area);
+    Clear.render(popup, buf);
+
+    let t = &state.theme;
+    let block = Block::default()
+        .title(Span::styled(
+            " System Status & Package Metrics ",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(border_type(state))
+        .border_style(t.border_style(true))
+        .style(t.surface_style())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(2)])
+        .split(inner);
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if status.loading && status.snapshot.is_none() {
+        let spinner = if state.reduced_motion {
+            state.icons.reduced_motion_busy
+        } else {
+            state.icons.spinner_frames[state.spinner_frame % state.icons.spinner_frames.len()]
+        };
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {spinner} "), Style::default().fg(t.info)),
+            Span::styled(
+                "Collecting package metrics, locks, cache size, and updates...",
+                Style::default().fg(t.text),
+            ),
+        ]));
+    } else if let Some(err) = &status.error {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!("{} {err}", state.icons.warning),
+            Style::default().fg(t.danger),
+        )));
+    } else if let Some(snap) = &status.snapshot {
+        let kv = |label: &'static str, value: String, color: Color| {
+            Line::from(vec![
+                Span::styled(format!("{label:<13}"), t.muted_style()),
+                Span::styled(value, Style::default().fg(color)),
+            ])
+        };
+
+        lines.push(kv("Distro", snap.distro.clone(), t.text));
+        if let Some(ref k) = snap.kernel {
+            lines.push(kv("Kernel", k.clone(), t.info));
+        }
+        lines.push(kv("Backend", snap.backend_label.clone(), t.text));
+        lines.push(kv("Network", snap.network_summary.clone(), t.text_muted));
+        lines.push(Line::raw(""));
+
+        let native_val = if snap.is_arch || (snap.official > 0 && snap.foreign > 0) {
+            let lbl = if snap.is_arch {
+                "aur/foreign"
+            } else {
+                "foreign"
+            };
+            format!(
+                "{} installed ({} official, {} {lbl})",
+                snap.native_total, snap.official, snap.foreign
+            )
+        } else {
+            format!("{} installed", snap.native_total)
+        };
+        lines.push(kv("Native", native_val, t.text));
+        let orphan_txt = if snap.orphans > 0 {
+            format!("{} orphan(s)", snap.orphans)
+        } else {
+            "0 orphans".to_owned()
+        };
+        let breakdown = if !snap.is_arch && snap.explicit == 0 && snap.deps == snap.native_total {
+            orphan_txt
+        } else {
+            format!(
+                "{} explicit, {} deps, {orphan_txt}",
+                snap.explicit, snap.deps
+            )
+        };
+        lines.push(kv(
+            "Breakdown",
+            breakdown,
+            if snap.orphans > 0 { t.warning } else { t.text },
+        ));
+        if let (Some(sys), Some(usr)) = (snap.flatpak_apps_system, snap.flatpak_apps_user) {
+            let mut fp = format!("{} apps ({sys} system, {usr} user)", sys + usr);
+            if let Some(rt) = snap.flatpak_runtimes
+                && rt > 0
+            {
+                fp.push_str(&format!(" · {rt} runtimes"));
+            }
+            lines.push(kv("Flatpak", fp, t.text));
+        }
+        if let Some(sn) = snap.snap_installed {
+            lines.push(kv("Snap", format!("{sn} installed"), t.text));
+        }
+        if let Some(bytes) = snap.installed_bytes {
+            let mut sz = format_bytes_iec(rig_core::ByteSize(bytes));
+            if snap.measured_size_count < snap.native_total {
+                sz.push_str(&format!(
+                    " ({}/{} measured)",
+                    snap.measured_size_count, snap.native_total
+                ));
+            }
+            lines.push(kv("Installed Sz", sz, t.info));
+        }
+        if !snap.top_largest.is_empty() {
+            let top: Vec<String> = snap
+                .top_largest
+                .iter()
+                .take(3)
+                .map(|(n, b)| format!("{n} ({})", format_bytes_iec(rig_core::ByteSize(*b))))
+                .collect();
+            lines.push(kv("Top Largest", top.join(", "), t.text_muted));
+        }
+        lines.push(Line::raw(""));
+
+        let upd_val = if status.loading {
+            "refreshing...".to_owned()
+        } else if snap.updates_checked {
+            let total = snap.updates_native.unwrap_or(0)
+                + snap.updates_aur.unwrap_or(0)
+                + snap.updates_flatpak.unwrap_or(0)
+                + snap.updates_snap.unwrap_or(0);
+            let mut parts = Vec::new();
+            if let Some(n) = snap.updates_native {
+                parts.push(format!("native {n}"));
+            }
+            if let Some(n) = snap.updates_aur {
+                parts.push(format!("aur {n}"));
+            }
+            if let Some(n) = snap.updates_flatpak {
+                parts.push(format!("flatpak {n}"));
+            }
+            if let Some(n) = snap.updates_snap {
+                parts.push(format!("snap {n}"));
+            }
+            format!("{total} ({})", parts.join(", "))
+        } else {
+            "not checked (offline or tool unavailable)".to_owned()
+        };
+        let upd_color = if !snap.updates_checked || status.loading {
+            t.text_muted
+        } else if snap.updates_native.unwrap_or(0)
+            + snap.updates_aur.unwrap_or(0)
+            + snap.updates_flatpak.unwrap_or(0)
+            + snap.updates_snap.unwrap_or(0)
+            > 0
+        {
+            t.warning
+        } else {
+            t.success
+        };
+        lines.push(kv("Updates", upd_val, upd_color));
+        lines.push(kv(
+            "Locks",
+            snap.locks_summary.clone(),
+            if snap.locks_summary.starts_with("all unlocked") {
+                t.success
+            } else {
+                t.danger
+            },
+        ));
+        if let Some(ref cache) = snap.cache_label {
+            lines.push(kv("Pkg Cache", cache.clone(), t.info));
+        }
+        if let Some((ref kind, count)) = snap.config_drift {
+            lines.push(kv(
+                "Config Drift",
+                if count > 0 {
+                    format!("{count} {kind} file(s) in /etc")
+                } else {
+                    format!("none ({kind})")
+                },
+                if count > 0 { t.warning } else { t.success },
+            ));
+        }
+        if let Some(ref reb) = snap.reboot_note {
+            lines.push(kv(
+                "Reboot",
+                reb.clone(),
+                if reb.starts_with("ok") || reb.starts_with("not required") {
+                    t.success
+                } else {
+                    t.warning
+                },
+            ));
+        }
+        if let Some(ref tx) = snap.last_tx {
+            lines.push(kv("Last Tx", tx.clone(), t.text_muted));
+        }
+    }
+
+    Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .render(sections[0], buf);
+
+    let rule_ch = hrule_char(state);
+    let footer_lines = vec![
+        Line::from(Span::styled(
+            rule_ch.repeat(usize::from(sections[1].width)),
+            Style::default().fg(t.border),
+        )),
+        Line::from(vec![
+            Span::styled("r", t.keycap_style(false)),
+            Span::styled(" Refresh  ", t.muted_style()),
+            Span::styled("S / Esc / q", t.keycap_style(false)),
+            Span::styled(" Close", t.muted_style()),
+        ]),
+    ];
+    Paragraph::new(footer_lines).render(sections[1], buf);
+}

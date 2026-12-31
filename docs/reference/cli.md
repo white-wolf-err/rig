@@ -27,7 +27,7 @@ rig [--aur | --all | --official] [--color <auto|always|never>]
 | `--aur-helper <mode>` | config | Override AUR helper (`auto`, `paru`, `yay`, `none`) for this run (Arch only). |
 | `--config <path>` | XDG path | Load an explicit `config.toml` file. |
 | `--backends` | `false` | Print detected backend availability and exit (`--json` emits structured JSON). |
-| `--json` | `false` | Emit structured JSON where supported (`--backends`, `status`, `list`, `doctor`, `history`). |
+| `--json` | `false` | Emit structured JSON where supported (`--backends`, `status`, `list`, `self-update`, `doctor`, `history`). |
 | `--askpass-client <path>` | hidden | Internal `SUDO_ASKPASS` socket client invoked by `sudo -A`. |
 
 ## Subcommands
@@ -119,6 +119,14 @@ rig status [--offline | --no-updates] [--updates] [--json]
 ```
 
 Show real package and system metrics: distro, kernel, primary backend version, local routing-table network state, installed package counts broken down by source (official vs. AUR/foreign on Arch, Flatpak `system`/`user` apps and runtimes, Snap), explicit/dependency/orphan counts, total installed disk size and top 5 largest packages, concurrent read-only update counts (`--updates` prints the pending package list; `--offline` skips network checks honestly without reporting `0`), locks, package cache size, `.pacnew`/`.rpmnew`/`.dpkg-new`/`.apk-new` drift count, reboot hint, active recovery marker, and last recorded transaction.
+
+### `self-update`
+
+```text
+rig self-update [--check] [--dry-run] [--yes] [--json]
+```
+
+Opt-in manual updater fetching the latest `rig` release metadata and `SHA256SUMS` from GitHub Releases over HTTPS (using `curl` with askpass env vars scrubbed). Verifies the exact 64-hex SHA-256 digest and downloaded binary's `--version` output before atomically replacing the current executable. Refuses non-writable directories without escalating privileges.
 
 ### `doctor`
 

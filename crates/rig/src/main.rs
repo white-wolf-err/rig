@@ -9,6 +9,7 @@ mod multi_source;
 mod ops;
 mod paths;
 mod runtime;
+mod self_update;
 mod setup;
 mod status;
 mod terminal_guard;
@@ -1245,6 +1246,21 @@ async fn async_main(
                 },
             )
             .await?;
+            drop(_log_guard);
+            std::process::exit(code);
+        }
+        Some(Commands::SelfUpdate {
+            check,
+            dry_run,
+            yes,
+            json,
+        }) => {
+            let code = self_update::run_cli_self_update(self_update::SelfUpdateOpts {
+                check_only: check,
+                dry_run,
+                yes,
+                json,
+            })?;
             drop(_log_guard);
             std::process::exit(code);
         }

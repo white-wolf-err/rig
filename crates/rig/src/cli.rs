@@ -588,6 +588,21 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manually check for or apply a SHA-256 verified update from GitHub Releases
+    SelfUpdate {
+        /// Only check whether a newer release is available
+        #[arg(long)]
+        check: bool,
+        /// Show the planned update without downloading or replacing the binary
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
+    },
     /// Diagnose backends, locks, privilege tools, cache, and terminal settings
     Doctor {
         /// Emit structured JSON output (`schema: 1`)

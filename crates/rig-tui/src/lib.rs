@@ -30,7 +30,7 @@ pub use state::{
     ConfirmModalState, ExecCompletion, ExecModalState, FlatpakCatalogState, FocusPane,
     MAX_DETAIL_CACHE_ENTRIES, MissingSourceModalState, ModalState, PasswordBuffer,
     PasswordModalState, PkgbuildModalState, RemoveFilter, SettingId, SettingsModalState,
-    SnapCatalogState, SourceStatus,
+    SnapCatalogState, SourceStatus, StatusModalState, SystemStatusSnapshot,
 };
 pub use term_pane::TermPaneWidget;
 pub use theme::{

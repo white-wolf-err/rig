@@ -31,7 +31,7 @@ rig            (composition root: clap CLI, tokio runtime, 60 fps loop, DEC ?202
    - Caches (`rig-backends`): 32-byte aligned `RIGCAT02` header + SIMD CRC32 + `rkyv::access` (`bytecheck` — never `access_unchecked`) + temp file + `sync_all()` + atomic `rename(2)`.
    - Locks (`rig-exec`): never unlink the instance `flock` lockfile; probe APT/RPM locks with `fcntl(F_GETLK)`; never auto-delete `/var/lib/pacman/db.lck`.
    - Panic safety: under release `panic = "abort"`, `Drop` does not run on panic; `terminal_guard` panic hook must emit `EndSynchronizedUpdate`, `OSC 9;4;0`, disable bracketed paste/mouse, leave alternate screen, and disable raw mode.
-6. **Honest verification reporting:** Mark unverified runtime paths explicitly with `// UNVERIFIED:` and list what was run vs. skipped. Current unverified items: live `snapd` PTY capture (Snap is documented as experimental/best-effort) and `aarch64-unknown-linux-musl` CI build/release binary.
+6. **Honest verification reporting:** Mark unverified runtime paths explicitly with `// UNVERIFIED:` and list what was run vs. skipped. Current unverified item: live `snapd` PTY capture (Snap is documented as experimental/best-effort). Static `aarch64-unknown-linux-musl` CI builds and release uploads are verified on `ubuntu-24.04-arm`.
 
 ## Context Pointers (Load on Demand)
 

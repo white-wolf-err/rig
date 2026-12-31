@@ -1118,3 +1118,74 @@ fn flatpak_no_remotes_hint_and_settings_and_snap_banners_render_honestly() {
     );
     assert!(ar_txt.contains("ppa:owner/name"), "got:\n{ar_txt}");
 }
+
+#[test]
+fn status_modal_renders_loading_and_populated_metrics_cleanly() {
+    use crate::state::SystemStatusSnapshot;
+    use crate::theme::{ColorDepth, detect_icon_mode, resolve_theme};
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
+
+    let mut st = AppState::new(
+        "cachyos",
+        "pacman",
+        resolve_theme(&rig_core::ThemeId::TokyoNight, ColorDepth::Truecolor),
+        ColorDepth::Truecolor,
+        detect_icon_mode(IconMode::Ascii, Some("xterm-256color"), None, None),
+        true,
+    );
+    st.modal = Some(ModalState::Status(StatusModalState {
+        loading: true,
+        snapshot: None,
+        error: None,
+    }));
+    let mut t1 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    t1.draw(|f| view(&st, f)).unwrap();
+    assert!(
+        t1.backend()
+            .to_string()
+            .contains("Collecting package metrics")
+    );
+
+    st.modal = Some(ModalState::Status(StatusModalState {
+        loading: false,
+        snapshot: Some(Box::new(SystemStatusSnapshot {
+            distro: "cachyos".to_owned(),
+            kernel: Some("7.4.0-6-cachyos".to_owned()),
+            backend_label: "pacman (Pacman v7.1.0)".to_owned(),
+            network_summary: "online (via wlan0)".to_owned(),
+            native_total: 1461,
+            official: 1449,
+            foreign: 12,
+            is_arch: true,
+            explicit: 282,
+            deps: 1179,
+            orphans: 1,
+            flatpak_apps_system: Some(4),
+            flatpak_apps_user: Some(2),
+            flatpak_runtimes: Some(24),
+            installed_bytes: Some(18_146_000_000),
+            measured_size_count: 1461,
+            top_largest: vec![("vscode".to_owned(), 999_000_000)],
+            updates_checked: true,
+            updates_native: Some(9),
+            updates_aur: Some(1),
+            updates_flatpak: Some(2),
+            locks_summary: "all unlocked (pacman, aur, flatpak)".to_owned(),
+            cache_label: Some("2.2 GiB (/var/cache/pacman/pkg)".to_owned()),
+            config_drift: Some((".pacnew".to_owned(), 2)),
+            reboot_note: Some("ok (running kernel modules present)".to_owned()),
+            last_tx: Some("2026-12-30 17:45:26Z [ok] remove figlet".to_owned()),
+            ..SystemStatusSnapshot::default()
+        })),
+        error: None,
+    }));
+    let mut t2 = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    t2.draw(|f| view(&st, f)).unwrap();
+    let txt = t2.backend().to_string();
+    assert!(txt.contains("System Status & Package Metrics"));
+    assert!(txt.contains("1449 official, 12 aur/foreign"));
+    assert!(txt.contains("6 apps (4 system, 2 user)"));
+    assert!(txt.contains("12 (native 9, aur 1, flatpak 2)"));
+    assert!(txt.contains("2 .pacnew file(s) in /etc"));
+}

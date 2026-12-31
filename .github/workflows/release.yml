@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check tag matches Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, tomllib
+          tag = os.environ["TAG"]
+          ver = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          expected = f"v{ver}"
+          if tag != expected and not tag.startswith(f"{expected}-"):
+              print(f"Tag '{tag}' does not match Cargo.toml version '{ver}'", file=sys.stderr)
+              sys.exit(1)
+          print(f"Tag '{tag}' matches Cargo.toml version '{ver}'.")
+          PY
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Doc tests
+        run: cargo test --doc --workspace
+
+      - name: Documentation integrity check
+        run: python3 scripts/check-docs.py
+
+  build-x86_64:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static x86_64 musl binary
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${{ env.HOME }}=/home"
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Verify static linkage and release purity
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/rig
+          file "$BIN"
+          ldd_out="$(ldd "$BIN" 2>&1 || true)"
+          echo "$ldd_out"
+          if ! printf '%s\n' "$ldd_out" | grep -qE "not a dynamic executable|statically linked"; then
+            echo "Expected static x86_64 binary" >&2
+            exit 1
+          fi
+          if strings "$BIN" | grep -Fq "DEMO DATA"; then
+            echo "FAIL: x86_64 release binary contains 'DEMO DATA' marker" >&2
+            exit 1
+          fi
+          mkdir -p dist-x86_64
+          cp "$BIN" dist-x86_64/rig
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rig-x86_64
+          path: dist-x86_64/
+
+  build-arm64:
+    needs: verify
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build static arm64 musl binary
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${{ env.HOME }}=/home"
+        run: cargo build --release --target aarch64-unknown-linux-musl
+
+      - name: Verify static linkage and release purity (arm64)
+        run: |
+          BIN=target/aarch64-unknown-linux-musl/release/rig
+          file "$BIN"
+          ldd_out="$(ldd "$BIN" 2>&1 || true)"
+          echo "$ldd_out"
+          if ! printf '%s\n' "$ldd_out" | grep -qE "not a dynamic executable|statically linked"; then
+            echo "Expected static arm64 binary" >&2
+            exit 1
+          fi
+          if strings "$BIN" | grep -Fq "DEMO DATA"; then
+            echo "FAIL: arm64 release binary contains 'DEMO DATA' marker" >&2
+            exit 1
+          fi
+          mkdir -p dist-arm64
+          cp "$BIN" dist-arm64/rig-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rig-arm64
+          path: dist-arm64/
+
+  publish:
+    needs: [build-x86_64, build-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rig-x86_64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rig-arm64
+          path: dist
+
+      - name: Generate SHA256SUMS and extract release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          chmod +x dist/rig dist/rig-arm64
+          (cd dist && sha256sum rig rig-arm64 > SHA256SUMS && cat SHA256SUMS)
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## {re.escape(ver)}\b[^\n]*\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+          if m:
+              body = m.group(1).strip()
+              open("dist/notes.md", "w", encoding="utf-8").write(body + "\n")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          extra_flags=()
+          if [[ "$TAG" == *-* ]]; then
+            extra_flags+=(--prerelease)
+          else
+            extra_flags+=(--latest)
+          fi
+          if [ -s dist/notes.md ]; then
+            notes_flags=(--notes-file dist/notes.md)
+          else
+            notes_flags=(--generate-notes)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/rig dist/rig-arm64 dist/SHA256SUMS --clobber
+            gh release edit "$TAG" --title "rig $TAG" "${extra_flags[@]}" "${notes_flags[@]}"
+          else
+            gh release create "$TAG" dist/rig dist/rig-arm64 dist/SHA256SUMS \
+              --title "rig $TAG" "${extra_flags[@]}" "${notes_flags[@]}"
+          fi

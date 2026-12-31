@@ -49,6 +49,7 @@ pub enum Action {
     RefreshCatalog,
     ReloadConfig,
     OpenSettings,
+    OpenStatus,
     OpenAddRepo,
     OpenAurHelperPicker,
     ViewPkgbuild,
@@ -92,6 +93,7 @@ impl Action {
             "refresh_catalog" => Some(Self::RefreshCatalog),
             "reload_config" => Some(Self::ReloadConfig),
             "settings" | "open_settings" => Some(Self::OpenSettings),
+            "status" | "open_status" => Some(Self::OpenStatus),
             "add_repo" | "open_add_repo" => Some(Self::OpenAddRepo),
             "aur_helper" | "open_aur_helper_picker" => Some(Self::OpenAurHelperPicker),
             "view_pkgbuild" | "pkgbuild" => Some(Self::ViewPkgbuild),
@@ -137,6 +139,7 @@ impl Action {
             | Self::ToggleReducedMotion
             | Self::ReloadConfig
             | Self::OpenSettings
+            | Self::OpenStatus
             | Self::OpenAddRepo
             | Self::OpenAurHelperPicker
             | Self::Quit => KeyContext::Global,
@@ -342,6 +345,14 @@ pub const KEYBINDINGS: &[KeyBinding] = &[
     },
     KeyBinding {
         context: KeyContext::Global,
+        keys_label: "S",
+        short_label: "Status",
+        description: "Show system package metrics",
+        show_in_footer: false,
+        action: Action::OpenStatus,
+    },
+    KeyBinding {
+        context: KeyContext::Global,
         keys_label: "A",
         short_label: "AUR",
         description: "Choose AUR helper (paru/yay, Arch)",
@@ -498,6 +509,7 @@ pub fn lookup_action(in_search: bool, has_modal: bool, key: &KeyEvent) -> Option
         (KeyCode::Char('R'), _) => Some(Action::ReloadConfig),
         (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Action::OpenAddRepo),
         (KeyCode::Char(','), KeyModifiers::NONE) => Some(Action::OpenSettings),
+        (KeyCode::Char('S'), _) => Some(Action::OpenStatus),
         (KeyCode::Char('A'), _) => Some(Action::OpenAurHelperPicker),
         (KeyCode::Char('v'), KeyModifiers::NONE) => Some(Action::ViewPkgbuild),
         (KeyCode::Char('y'), KeyModifiers::NONE) => Some(Action::CopyPackageName),

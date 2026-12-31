@@ -1149,6 +1149,32 @@ pub(super) fn handle_exec_modal_key(
     }
 }
 
+pub(super) fn handle_status_modal_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc | KeyCode::Char('q' | 'S'), _) => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        (KeyCode::Char('c'), m) if m.ctrl => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        (KeyCode::Char('r'), KeyModifiers::NONE) => {
+            if let Some(ModalState::Status(st)) = &mut state.modal {
+                st.loading = true;
+                st.error = None;
+                state.dirty = true;
+                effects.push(Effect::LoadSystemStatus);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn encode_key_for_pty(key: &KeyEvent) -> Option<Vec<u8>> {
     let mut bytes = if key.modifiers.ctrl
         && let KeyCode::Char(c) = key.code

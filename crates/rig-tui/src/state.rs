@@ -681,6 +681,47 @@ pub struct PkgbuildModalState {
     pub baseline_saved: bool,
 }
 
+/// Real OS & package metrics displayed in the TUI `S` Status modal (zero I/O in `rig-tui`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemStatusSnapshot {
+    pub distro: String,
+    pub kernel: Option<String>,
+    pub backend_label: String,
+    pub network_summary: String,
+    pub native_total: usize,
+    pub official: usize,
+    pub foreign: usize,
+    pub is_arch: bool,
+    pub explicit: usize,
+    pub deps: usize,
+    pub orphans: usize,
+    pub flatpak_apps_system: Option<usize>,
+    pub flatpak_apps_user: Option<usize>,
+    pub flatpak_runtimes: Option<usize>,
+    pub snap_installed: Option<usize>,
+    pub installed_bytes: Option<u64>,
+    pub measured_size_count: usize,
+    pub top_largest: Vec<(String, u64)>,
+    pub updates_checked: bool,
+    pub updates_native: Option<usize>,
+    pub updates_aur: Option<usize>,
+    pub updates_flatpak: Option<usize>,
+    pub updates_snap: Option<usize>,
+    pub locks_summary: String,
+    pub cache_label: Option<String>,
+    pub config_drift: Option<(String, usize)>,
+    pub reboot_note: Option<String>,
+    pub last_tx: Option<String>,
+}
+
+/// Interactive system Status / Metrics overlay state (`S`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusModalState {
+    pub loading: bool,
+    pub snapshot: Option<Box<SystemStatusSnapshot>>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
@@ -693,6 +734,7 @@ pub enum ModalState {
     Settings(SettingsModalState),
     AddRepo(AddRepoModalState),
     Pkgbuild(Box<PkgbuildModalState>),
+    Status(StatusModalState),
 }
 
 /// Precomputed real counts derived from the loaded `Catalog` (recomputed only on data change).

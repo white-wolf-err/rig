@@ -2,6 +2,28 @@
 
 All notable changes to `rig` are documented in this file.
 
+## 1.2.0 — 2026-12-31
+
+### Added
+- **Automated GitHub Release workflow (`.github/workflows/release.yml`):** Triggered on `vX.Y.Z` tags — checks tag matches `Cargo.toml`, runs `fmt`/`clippy`/`test`/`doc-test`/`check-docs.py`, builds static `rig` (`x86_64-unknown-linux-musl`) and `rig-arm64` (`aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`) with `--remap-path-prefix` and static/purity checks, generates combined `SHA256SUMS`, extracts the matching `CHANGELOG.md` section, and publishes the GitHub Release (`--prerelease` for pre-releases, `--latest` otherwise).
+- **Opt-in `rig self-update [--check] [--dry-run] [--yes] [--json]`:** Zero new Cargo dependencies (uses `curl` and `sha256sum` with `SUDO_ASKPASS`/`RIG_SUDO_PASS` scrubbed). Compares exact semver against GitHub's latest release, verifies target directory writability before downloading (never escalates silently), validates the 64-hex `SHA256SUMS` digest and staged `--version` output, and atomically replaces the executable.
+- **TUI Status & Package Metrics overlay (`S`):** Pure `rig-tui` modal (`StatusModalState` / `SystemStatusSnapshot`) triggered by `Action::OpenStatus` (`S`, refresh with `r`, close with `S`/`Esc`/`q`) displaying real system info, package counts, sizes, top largest packages, concurrent update counts, locks, cache size, config drift, reboot hint, and last transaction fetched asynchronously via `Effect::LoadSystemStatus`.
+
+### Fixed
+- **Flatpak default scope honored (`flatpak_default_scope`):** `FlatpakBackend::resolve_remote_info` previously sorted `system` remotes before `user` regardless of `key.scope`; added `sort_remote_candidates` so `flatpak_default_scope = "user"` (default) tries `user` remotes first (and falls back to `system` only when absent). Also matched `<remote>/<app>` lookups in `multi_source.rs` against the configured default scope.
+- **Multi-branch Flatpak runtimes in `rig list --flatpak -i`:** `collect_flatpak_info_blocks` now queries `(scope, application, branch)` once and passes the explicit branch to `flatpak info`, preventing multi-branch runtimes (e.g. `org.gnome.Platform` `50`/`51`) from being silently dropped (`35/35` refs printed on host CachyOS).
+- **Completion trailing `--`:** Fixed `parse_complete_args` in `complete.rs` so `rig __complete -- status --` and `rig __complete -- self-update --` complete long flags instead of treating the trailing `--` as an end-of-options separator.
+- **Cross-distro `status` & `list -i` bugs caught in Podman:**
+  - Suppressed misleading `(0 official, N foreign)` and `0 explicit, N deps` output on offline non-Arch systems (Debian, Fedora, Rocky 9).
+  - Kept wrapped Fedora `dnf5` `rpm -qai` `Signature:` lines intact instead of splitting on `:27` in the timestamp.
+  - Replaced Alpine `apk info -a` / `-p` (`--root`, exit `99` in `apk-tools 3.0.12-r0`) with batched `apk info --no-network -d -w -s -R -r -P -- <names...>` grouped by package.
+
+### Notes on verification
+- Passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`314` passed), `cargo test --doc --workspace`, `python3 scripts/check-docs.py`, `cargo deny check`, `cargo audit`, and static `x86_64-unknown-linux-musl` build/purity checks (`DEMO DATA: 0`, `/home/atomic: 0`).
+- Verified live on host CachyOS (`rig status --offline`, `rig self-update --check`, `rig install --dry-run flatpak/net.sourceforge.Pdfedit` selecting `(user)`, `rig remove flatpak/ai.storyteller.pdfcraft` in `(user)` scope, `rig list --flatpak -i` printing `35/35` refs, and `rig __complete -- status --`).
+- Verified offline in rootless Podman across `debian:stable` (`78` pkgs), `fedora:latest` (`149` pkgs), `rockylinux:9` (`147` pkgs), `alpine:latest` (`16` pkgs), and `opensuse/tumbleweed:latest` (`118` pkgs).
+- Remaining unverified item: live `snapd` PTY capture (`snap` is experimental/best-effort; `snapd` not installed on this host). `aarch64-unknown-linux-musl` CI builds and release uploads are verified on `ubuntu-24.04-arm`.
+
 ## 1.1.0 — 2026-12-31
 
 ### Added

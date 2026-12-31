@@ -224,6 +224,14 @@ Hand-written entry for every public export in `crates/rig-tui/src/lib.rs` (pure 
 - Header availability badges for AUR helpers, Flatpak, and Snap.
 - Learn: [TEA loop](../learn/06-tui-and-theming.md#tea-loop).
 
+### `StatusModalState`
+- Loading, error, and snapshot state for the `S` System Status & Package Metrics overlay.
+- Learn: [TEA loop](../learn/06-tui-and-theming.md#tea-loop).
+
+### `SystemStatusSnapshot`
+- Pure snapshot of real package counts, sizes, update counts, locks, cache size, drift, reboot hint, and last transaction passed from `rig` to `rig-tui`.
+- Learn: [TEA loop](../learn/06-tui-and-theming.md#tea-loop).
+
 ## Themes and icons
 
 ### `BUILTIN_THEMES`

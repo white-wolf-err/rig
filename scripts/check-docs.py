@@ -127,6 +127,8 @@ def check_coverage_and_ref_links(errors: list[str]) -> dict[str, str]:
                 if variant == "Complete"
                 else "check-updates"
                 if variant == "CheckUpdates"
+                else "self-update"
+                if variant == "SelfUpdate"
                 else variant.lower()
             )
             if f"### `{expected}`" not in cli_doc:

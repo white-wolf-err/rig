@@ -51,6 +51,7 @@ pub(super) fn write_cli_complete<W: Write>(
         "export",
         "history",
         "status",
+        "self-update",
         "doctor",
         "config",
         "completions",
@@ -101,7 +102,7 @@ pub(super) fn write_cli_complete<W: Write>(
 
     if matches!(
         scope.to_ascii_lowercase().as_str(),
-        "status" | "doctor" | "clean" | "export" | "history" | "owns"
+        "status" | "self-update" | "doctor" | "clean" | "export" | "history" | "owns"
     ) {
         return;
     }
@@ -707,6 +708,20 @@ pub(super) fn parse_complete_args<'a>(
         }
         let s = arg.as_str();
         if s == "--" && !after_double_dash {
+            // Trailing `--` is the user's current flag prefix (clap strips the outer `--`
+            // separator before passing `args` into `Commands::Complete`).
+            if idx == last_idx {
+                let scope = positionals.first().copied().unwrap_or("");
+                return ParsedCompleteArgs {
+                    aur_only,
+                    flatpak_only,
+                    include_all,
+                    describe,
+                    with_summary,
+                    positionals,
+                    active_flag: Some((scope, s)),
+                };
+            }
             after_double_dash = true;
             continue;
         }
@@ -854,6 +869,7 @@ fn emit_matching_flags<W: Write>(
             f
         }
         "status" => vec!["--offline", "--no-updates", "--updates", "--json", "--help"],
+        "self-update" => vec!["--check", "--dry-run", "--yes", "--json", "--help"],
         "setup" => vec!["--dry-run", "--yes", "--help"],
         "exec" => vec!["--interactive", "--help"],
         "doctor" => vec!["--json", "--help"],

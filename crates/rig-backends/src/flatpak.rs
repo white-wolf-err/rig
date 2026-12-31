@@ -131,21 +131,19 @@ impl FlatpakBackend {
         let mut candidates: Vec<(String, PkgScope)> = Vec::new();
         if let Some(pref) = preferred_remote {
             for (name, scope) in &remotes {
-                if name == pref
-                    && (key.scope == *scope || !candidates.iter().any(|(n, _)| n == name))
-                {
+                if name == pref {
                     candidates.push((name.clone(), *scope));
                 }
             }
+            sort_remote_candidates(&mut candidates, key.scope);
             if candidates.is_empty() {
                 candidates.push((pref.to_owned(), key.scope));
             }
         } else {
-            // Prefer system remotes first, matching `flatpak install` default on desktop,
-            // while preserving user-only remotes.
+            // Honor the requested/configured scope (`key.scope`, from `flatpak_default_scope`),
+            // falling back to the other scope when the app exists only there.
             candidates = remotes;
-            candidates
-                .sort_by_key(|(name, scope)| (usize::from(*scope == PkgScope::User), name.clone()));
+            sort_remote_candidates(&mut candidates, key.scope);
         }
 
         for (remote, scope) in candidates {
@@ -449,6 +447,10 @@ pub struct FlatpakProgressExtractor;
 
 impl ProgressExtractor for FlatpakProgressExtractor {
     fn observe_line(&mut self, _line: &str, _state: &mut ProgressState) {}
+}
+
+fn sort_remote_candidates(candidates: &mut [(String, PkgScope)], preferred_scope: PkgScope) {
+    candidates.sort_by_key(|(name, scope)| (usize::from(*scope != preferred_scope), name.clone()));
 }
 
 fn flatpak_scope_flag(scope: PkgScope) -> &'static str {
@@ -1048,6 +1050,23 @@ Installed Size: 352.2\u{a0}MB
             detail.depends,
             vec!["org.freedesktop.Platform/x86_64/25.08"]
         );
+    }
+
+    #[test]
+    fn sort_remote_candidates_honors_preferred_scope_first() {
+        let mut cands = vec![
+            ("flathub".to_owned(), PkgScope::System),
+            ("ladybird".to_owned(), PkgScope::System),
+            ("flathub".to_owned(), PkgScope::User),
+        ];
+        sort_remote_candidates(&mut cands, PkgScope::User);
+        assert_eq!(cands[0], ("flathub".to_owned(), PkgScope::User));
+        assert_eq!(cands[1], ("flathub".to_owned(), PkgScope::System));
+
+        sort_remote_candidates(&mut cands, PkgScope::System);
+        assert_eq!(cands[0], ("flathub".to_owned(), PkgScope::System));
+        assert_eq!(cands[1], ("ladybird".to_owned(), PkgScope::System));
+        assert_eq!(cands[2], ("flathub".to_owned(), PkgScope::User));
     }
 
     #[test]

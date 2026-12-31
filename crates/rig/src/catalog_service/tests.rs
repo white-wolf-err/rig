@@ -422,6 +422,17 @@ fn parse_complete_args_skips_flag_values() {
     let flag_args = vec!["install".to_owned(), "--d".to_owned()];
     let flag_parsed = parse_complete_args(&flag_args, true, false);
     assert_eq!(flag_parsed.active_flag, Some(("install", "--d")));
+
+    let trailing_dd = vec!["status".to_owned(), "--".to_owned()];
+    let dd_parsed = parse_complete_args(&trailing_dd, true, true);
+    assert_eq!(dd_parsed.active_flag, Some(("status", "--")));
+
+    let mut buf = Vec::new();
+    write_cli_complete(&[], None, &trailing_dd, true, true, &mut buf);
+    let out = String::from_utf8(buf).expect("utf8");
+    assert!(out.contains("--offline"), "got: {out}");
+    assert!(out.contains("--updates"), "got: {out}");
+    assert!(out.contains("--json"), "got: {out}");
 }
 
 #[test]

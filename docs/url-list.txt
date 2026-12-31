@@ -131,6 +131,7 @@ reference/cli.md#owns
 reference/cli.md#remove
 reference/cli.md#schedule
 reference/cli.md#search
+reference/cli.md#self-update
 reference/cli.md#setup
 reference/cli.md#status
 reference/cli.md#subcommands
@@ -483,6 +484,8 @@ reference/rig-tui.md#settingsmodalstate
 reference/rig-tui.md#snapcatalogstate
 reference/rig-tui.md#sourcestatus
 reference/rig-tui.md#state
+reference/rig-tui.md#statusmodalstate
+reference/rig-tui.md#systemstatussnapshot
 reference/rig-tui.md#tabhit
 reference/rig-tui.md#termpanewidget
 reference/rig-tui.md#theme_contrast_warnings

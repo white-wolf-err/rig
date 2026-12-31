@@ -390,6 +390,7 @@ __SCOPE_CASE__      -*) ;;
       'export:Export installed package names'
       'history:Show recent rig transactions'
       'status:Show package counts, sizes, updates, and system metrics'
+      'self-update:Manually check for or apply a SHA-256 verified update'
       'doctor:Diagnose backends, locks, cache, and tools'
       'config:__CONFIG_DESC__'
       'setup:Detect OS, install optional helpers/backends, init config, and install completions'
@@ -1284,7 +1285,13 @@ pub async fn run_cli_install_all(
             }
             if let Some(fp) = &backends.flatpak
                 && let Ok(remotes) = fp.list_remotes(&cancel).await
-                && let Some((_, scope)) = remotes.iter().find(|(r, _)| r.eq_ignore_ascii_case(repo))
+                && let Some((_, scope)) = remotes
+                    .iter()
+                    .find(|(r, s)| {
+                        r.eq_ignore_ascii_case(repo)
+                            && *s == cfg.general.flatpak_default_scope.to_pkg_scope()
+                    })
+                    .or_else(|| remotes.iter().find(|(r, _)| r.eq_ignore_ascii_case(repo)))
             {
                 flatpak_targets.push(PkgKey::new(BackendId::Flatpak, repo, *scope, name));
                 continue;

@@ -1182,6 +1182,27 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                 };
                 let _ = update(state, Msg::StatusNotice(notice));
             }
+            Effect::LoadSystemStatus => {
+                let backends = services.backends.clone();
+                let catalog = Arc::clone(&state.catalog);
+                let app_paths = crate::paths::AppPaths {
+                    config_file: services.config_file.clone(),
+                    cache_file: services.cache_file.clone(),
+                    state_dir: services.state_dir.clone(),
+                    themes_dir: None,
+                    lock_file: None,
+                };
+                let distro = services.distro_id.clone();
+                let is_arch = services.backends.arch.is_some();
+                let tx = services.msg_tx.clone();
+                tokio::spawn(async move {
+                    let snap = crate::status::collect_tui_status_snapshot(
+                        &backends, &catalog, &app_paths, &distro, is_arch,
+                    )
+                    .await;
+                    let _ = tx.send(Msg::StatusLoaded(Box::new(snap))).await;
+                });
+            }
             Effect::CopyToClipboard { label, text } => {
                 let mut out = io::stdout();
                 if let Err(err) = execute!(out, CopyToClipboard::to_clipboard_from(text)) {
