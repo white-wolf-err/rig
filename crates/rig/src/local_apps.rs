@@ -289,15 +289,11 @@ fn derive_name_from_filename(filename: &str) -> Result<(String, String), String>
 }
 
 fn scrub_askpass_env(cmd: &mut Command) {
-    for key in [
-        "SUDO_ASKPASS",
-        "SSH_ASKPASS",
-        "GIT_ASKPASS",
-        "ASKPASS",
-        "RIG_SUDO_PASS",
-    ] {
-        cmd.env_remove(key);
-    }
+    cmd.env_remove("SUDO_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("ASKPASS")
+        .env_remove("RIG_SUDO_PASS");
 }
 
 fn compute_sha256(path: &Path) -> Result<String, String> {

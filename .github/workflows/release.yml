@@ -51,6 +51,50 @@ jobs:
       - name: Documentation integrity check
         run: python3 scripts/check-docs.py
 
+      - name: Honesty & safety source gate
+        run: |
+          python3 - <<'PY'
+          import glob, re, sys, tomllib
+
+          files = sorted(
+              p for p in glob.glob("crates/**/*.rs", recursive=True)
+              if "/tests/" not in p and "/benches/" not in p and "/examples/" not in p
+              and not p.endswith(("_test.rs", "/tests.rs"))
+          )
+          assert files, "no source files found under crates/"
+
+          allowed_sudo = (
+              'env_remove("RIG_SUDO_PASS")',
+              '== "RIG_SUDO_PASS"',
+              '!= "RIG_SUDO_PASS"',
+              'matches!(k.as_str(), "RIG_SUDO_PASS"',
+          )
+          bad = []
+          for path in files:
+              with open(path, encoding="utf-8") as f:
+                  for lineno, line in enumerate(f, 1):
+                      if line.strip() == "#[cfg(test)]":
+                          break
+                      code = line.split("//", 1)[0]
+                      if re.search(r"todo!\(|unimplemented!\(", code):
+                          bad.append(f"todo/unimplemented: {path}:{lineno}:{line.rstrip()}")
+                      if re.search(r"\brand::|thread_rng|fastrand|\brandom\(", code):
+                          bad.append(f"randomness: {path}:{lineno}:{line.rstrip()}")
+                      if "access_unchecked" in code:
+                          bad.append(f"access_unchecked: {path}:{lineno}:{line.rstrip()}")
+                      if "RIG_SUDO_PASS" in code and not any(tok in code for tok in allowed_sudo):
+                          bad.append(f"RIG_SUDO_PASS: {path}:{lineno}:{line.rstrip()}")
+          for path in sorted(glob.glob("crates/*/Cargo.toml")):
+              with open(path, "rb") as f:
+                  default = tomllib.load(f).get("features", {}).get("default", [])
+              if "demo" in default:
+                  bad.append(f"default demo feature: {path}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("Honesty & safety source gate passed.")
+          PY
+
   build-x86_64:
     needs: verify
     runs-on: ubuntu-latest
