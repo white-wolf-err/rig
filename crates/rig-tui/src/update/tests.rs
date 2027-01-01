@@ -1856,3 +1856,73 @@ fn status_modal_opens_loads_refreshes_and_closes() {
     update(&mut state, Msg::Key(KeyEvent::ch('S')));
     assert!(state.modal.is_none());
 }
+
+#[test]
+fn clean_modal_opens_from_status_toggles_and_dispatches_selected_categories() {
+    let mut state = test_state();
+    update(&mut state, Msg::Key(KeyEvent::ch('S')));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('c')));
+    assert_eq!(eff, vec![Effect::LoadCleanReport]);
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Clean(c)) if c.loading && c.report.is_none()
+    ));
+
+    let rep = crate::state::CleanReportSnapshot {
+        keep: 3,
+        items: vec![
+            crate::state::CleanItemSummary {
+                id: crate::state::CleanCategoryId::NativeCache,
+                label: "Pacman cache".to_owned(),
+                available: false,
+                reclaimable_bytes: Some(0),
+                exact_reclaimable: true,
+                item_count: Some(0),
+                needs_root: true,
+                note: None,
+            },
+            crate::state::CleanItemSummary {
+                id: crate::state::CleanCategoryId::UninstalledCache,
+                label: "Uninstalled pacman cache".to_owned(),
+                available: true,
+                reclaimable_bytes: Some(4_162_846),
+                exact_reclaimable: true,
+                item_count: Some(6),
+                needs_root: true,
+                note: None,
+            },
+            crate::state::CleanItemSummary {
+                id: crate::state::CleanCategoryId::RigCache,
+                label: "rig cache".to_owned(),
+                available: true,
+                reclaimable_bytes: Some(2_048),
+                exact_reclaimable: true,
+                item_count: Some(2),
+                needs_root: false,
+                note: None,
+            },
+        ],
+        snap_note: None,
+    };
+    update(&mut state, Msg::CleanReportLoaded(Box::new(rep)));
+    // Unavailable row 0 cannot be toggled.
+    update(&mut state, Msg::Key(KeyEvent::ch(' ')));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Clean(c)) if c.checked.is_empty()
+    ));
+    // Toggle all checks only available categories.
+    update(&mut state, Msg::Key(KeyEvent::ch('a')));
+    let eff = update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    assert_eq!(
+        eff,
+        vec![Effect::RunCleanup(vec![
+            crate::state::CleanCategoryId::UninstalledCache,
+            crate::state::CleanCategoryId::RigCache,
+        ])]
+    );
+    assert!(state.modal.is_none());
+}

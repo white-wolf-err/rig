@@ -46,6 +46,7 @@ pub(super) fn write_cli_complete<W: Write>(
         "remove",
         "update",
         "clean",
+        "app",
         "files",
         "owns",
         "export",
@@ -93,6 +94,15 @@ pub(super) fn write_cli_complete<W: Write>(
             actions.push("aur-helper");
         }
         for act in actions {
+            if act.starts_with(prefix) {
+                let _ = writeln!(out, "{act}");
+            }
+        }
+        return;
+    }
+
+    if scope.eq_ignore_ascii_case("app") {
+        for act in ["install", "update", "list", "info", "verify", "remove"] {
             if act.starts_with(prefix) {
                 let _ = writeln!(out, "{act}");
             }
@@ -874,7 +884,25 @@ fn emit_matching_flags<W: Write>(
         "exec" => vec!["--interactive", "--help"],
         "doctor" => vec!["--json", "--help"],
         "history" => vec!["--limit", "--json", "--help"],
-        "clean" => vec!["--cache", "--orphans", "--dry-run", "--yes", "--help"],
+        "clean" => {
+            let mut f = vec!["--cache", "--orphans"];
+            if is_arch {
+                f.extend(["--uninstalled", "--aur-cache", "--keep"]);
+            }
+            if has_flatpak {
+                f.push("--flatpak");
+            }
+            f.extend([
+                "--rig-cache",
+                "--all",
+                "--dry-run",
+                "--yes",
+                "--json",
+                "--help",
+            ]);
+            f
+        }
+        "app" => vec!["--json", "--dry-run", "--yes", "--help"],
         "export" => vec!["--explicit", "--help"],
         "config" => vec!["--force", "--help"],
         _ => {

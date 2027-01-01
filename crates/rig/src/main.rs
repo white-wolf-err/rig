@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
 mod catalog_service;
+mod clean;
 mod cli;
 mod cli_style;
 mod config_io;
 mod doctor;
+mod local_apps;
+mod local_pkg;
 mod multi_source;
 mod ops;
 mod paths;
@@ -718,6 +721,47 @@ async fn async_main(
                     std::process::exit(2);
                 }
             }
+            let local_targets: Vec<(&str, local_pkg::LocalTargetKind)> = packages
+                .iter()
+                .filter_map(|p| local_pkg::classify_local_target(p).map(|kind| (p.as_str(), kind)))
+                .collect();
+            if !local_targets.is_empty() && local_targets.len() != packages.len() {
+                eprintln_error(
+                    "Do not mix local package/archive paths with repository package names in one 'rig install' command. Run them separately.",
+                );
+                std::process::exit(2);
+            }
+            if !local_targets.is_empty() {
+                let _lock = match (!dry_run)
+                    .then_some(app_paths.lock_file.as_deref())
+                    .flatten()
+                {
+                    Some(path) => Some(InstanceLock::try_acquire(path)?),
+                    None => None,
+                };
+                let mut final_code = 0i32;
+                for (raw_path, kind) in local_targets {
+                    let rc = local_pkg::install_local_target(
+                        raw_path,
+                        kind,
+                        &host_backends,
+                        &cfg,
+                        &app_paths,
+                        local_pkg::LocalInstallOpts {
+                            dry_run,
+                            yes,
+                            no_color: theme.monochrome,
+                        },
+                    )
+                    .await?;
+                    if rc != 0 {
+                        final_code = rc;
+                        break;
+                    }
+                }
+                drop(_log_guard);
+                std::process::exit(final_code);
+            }
             let _lock = match (!dry_run)
                 .then_some(app_paths.lock_file.as_deref())
                 .flatten()
@@ -1296,29 +1340,147 @@ async fn async_main(
         Some(Commands::Clean {
             cache,
             orphans,
+            uninstalled,
+            aur_cache,
+            flatpak,
+            rig_cache,
+            all,
+            keep,
             dry_run,
             yes,
+            json,
         }) => {
-            tracing::info!(cache, orphans, dry_run, "starting CLI clean");
-            let code = ops::run_cli_clean(
-                &host_backends,
-                &cfg,
-                app_paths.cache_file.as_deref(),
-                &distro,
+            let _lock = match (!dry_run)
+                .then_some(app_paths.lock_file.as_deref())
+                .flatten()
+            {
+                Some(path) => Some(InstanceLock::try_acquire(path)?),
+                None => None,
+            };
+            tracing::info!(
                 cache,
                 orphans,
+                uninstalled,
+                aur_cache,
+                flatpak,
+                rig_cache,
+                all,
+                keep,
                 dry_run,
-                yes,
-                theme.monochrome,
+                "starting CLI clean"
+            );
+            let code = clean::run_cli_clean(
+                &host_backends,
+                &cfg,
+                &app_paths,
+                &distro,
+                clean::CleanOpts {
+                    cache,
+                    orphans,
+                    uninstalled,
+                    aur_cache,
+                    flatpak,
+                    rig_cache,
+                    all,
+                    keep,
+                    dry_run,
+                    yes,
+                    json,
+                    no_color: theme.monochrome,
+                },
             )
             .await?;
             tracing::info!(
                 cache,
                 orphans,
+                all,
                 dry_run,
                 exit_code = code,
                 "finished CLI clean"
             );
+            drop(_log_guard);
+            std::process::exit(code);
+        }
+        Some(Commands::App { action }) => {
+            let code = match action {
+                cli::AppCommand::Install {
+                    file,
+                    name,
+                    bin_name,
+                    exec_rel,
+                    version_label,
+                    no_link,
+                    no_desktop,
+                    dry_run,
+                    yes,
+                } => {
+                    let _lock = match (!dry_run)
+                        .then_some(app_paths.lock_file.as_deref())
+                        .flatten()
+                    {
+                        Some(path) => Some(InstanceLock::try_acquire(path)?),
+                        None => None,
+                    };
+                    local_apps::install_local_app(
+                        &file,
+                        &app_paths,
+                        local_apps::AppInstallOpts {
+                            name,
+                            bin_name,
+                            exec_rel,
+                            version_label,
+                            no_link,
+                            no_desktop,
+                            dry_run,
+                            yes,
+                        },
+                    )?
+                }
+                cli::AppCommand::Update {
+                    name,
+                    file,
+                    exec_rel,
+                    version_label,
+                    dry_run,
+                    yes,
+                } => {
+                    let _lock = match (!dry_run)
+                        .then_some(app_paths.lock_file.as_deref())
+                        .flatten()
+                    {
+                        Some(path) => Some(InstanceLock::try_acquire(path)?),
+                        None => None,
+                    };
+                    local_apps::update_local_app(
+                        &name,
+                        &file,
+                        &app_paths,
+                        local_apps::AppUpdateOpts {
+                            exec_rel,
+                            version_label,
+                            dry_run,
+                            yes,
+                        },
+                    )?
+                }
+                cli::AppCommand::List { json } => local_apps::list_local_apps(&app_paths, json)?,
+                cli::AppCommand::Info { name, json } => {
+                    local_apps::info_local_app(&app_paths, &name, json)?
+                }
+                cli::AppCommand::Verify { name, json } => {
+                    local_apps::verify_local_apps(&app_paths, name.as_deref(), json)?
+                }
+                cli::AppCommand::Remove { name, dry_run, yes } => {
+                    let _lock = match (!dry_run)
+                        .then_some(app_paths.lock_file.as_deref())
+                        .flatten()
+                    {
+                        Some(path) => Some(InstanceLock::try_acquire(path)?),
+                        None => None,
+                    };
+                    local_apps::remove_local_app(&app_paths, &name, dry_run, yes)?
+                }
+            };
             drop(_log_guard);
             std::process::exit(code);
         }
@@ -1403,6 +1565,7 @@ async fn async_main(
                     cfg,
                     config_file: app_paths.config_file,
                     cache_file: app_paths.cache_file,
+                    data_dir: app_paths.data_dir,
                     state_dir: app_paths.state_dir,
                     distro_id: distro,
                     initial_exec: Some(InitialExec {
@@ -1539,6 +1702,7 @@ async fn async_main(
             cfg,
             config_file: app_paths.config_file,
             cache_file: app_paths.cache_file,
+            data_dir: app_paths.data_dir,
             state_dir: app_paths.state_dir,
             distro_id: distro,
             initial_exec: None,

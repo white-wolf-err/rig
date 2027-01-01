@@ -20,10 +20,10 @@ use crate::progress_view::{exec_header_height, exec_term_inner_size_for};
 use crate::search::filter_indices_with_chip;
 use crate::state::{
     AddRepoModalState, AppState, AurCatalogState, AurHelperPickerState, ChipFilter,
-    ConfirmModalState, ExecCompletion, ExecModalState, FlatpakCatalogState, FocusPane,
-    MissingSourceModalState, ModalState, PasswordBuffer, PasswordModalState, PkgbuildModalState,
-    RemoveFilter, SettingId, SettingsModalState, SnapCatalogState, SourceStatus, StatusModalState,
-    SystemStatusSnapshot,
+    CleanCategoryId, CleanModalState, CleanReportSnapshot, ConfirmModalState, ExecCompletion,
+    ExecModalState, FlatpakCatalogState, FocusPane, MissingSourceModalState, ModalState,
+    PasswordBuffer, PasswordModalState, PkgbuildModalState, RemoveFilter, SettingId,
+    SettingsModalState, SnapCatalogState, SourceStatus, StatusModalState, SystemStatusSnapshot,
 };
 use crate::theme::IconSet;
 use crate::view::{
@@ -40,10 +40,10 @@ use actions::{apply_action, handle_search_input, map_text_input_request, move_se
 #[cfg(test)]
 use modals::encode_key_for_pty;
 use modals::{
-    handle_add_repo_modal_key, handle_aur_helper_picker_key, handle_confirm_modal_key,
-    handle_detail_overlay_key, handle_exec_modal_key, handle_missing_source_modal_key,
-    handle_password_modal_key, handle_pkgbuild_modal_key, handle_settings_modal_key,
-    handle_status_modal_key, scroll_detail_by,
+    handle_add_repo_modal_key, handle_aur_helper_picker_key, handle_clean_modal_key,
+    handle_confirm_modal_key, handle_detail_overlay_key, handle_exec_modal_key,
+    handle_missing_source_modal_key, handle_password_modal_key, handle_pkgbuild_modal_key,
+    handle_settings_modal_key, handle_status_modal_key, scroll_detail_by,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +129,8 @@ pub enum Msg {
     },
     StatusLoaded(Box<SystemStatusSnapshot>),
     StatusFailed(String),
+    CleanReportLoaded(Box<CleanReportSnapshot>),
+    CleanReportFailed(String),
     SourceStatusUpdated(SourceStatus),
     RepoCapsUpdated(HostRepoCaps),
     OpenMissingSourcePrompt {
@@ -222,6 +224,8 @@ pub enum Effect {
         force_refresh: bool,
     },
     LoadSystemStatus,
+    LoadCleanReport,
+    RunCleanup(Vec<CleanCategoryId>),
     SavePkgbuildBaseline {
         name: String,
         content: String,
@@ -264,6 +268,8 @@ impl fmt::Debug for Effect {
             }
             Self::ReloadConfig => f.write_str("ReloadConfig"),
             Self::LoadSystemStatus => f.write_str("LoadSystemStatus"),
+            Self::LoadCleanReport => f.write_str("LoadCleanReport"),
+            Self::RunCleanup(cats) => f.debug_tuple("RunCleanup").field(cats).finish(),
             Self::CopyToClipboard { label, .. } => f
                 .debug_struct("CopyToClipboard")
                 .field("label", label)
@@ -717,6 +723,29 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                 state.dirty = true;
             }
         }
+        Msg::CleanReportLoaded(report) => {
+            if let Some(ModalState::Clean(cm)) = &mut state.modal {
+                cm.loading = false;
+                cm.error = None;
+                let max_sel = report.items.len().saturating_sub(1);
+                cm.selected = cm.selected.min(max_sel);
+                cm.checked.retain(|id| {
+                    report
+                        .items
+                        .iter()
+                        .any(|item| item.id == *id && item.available)
+                });
+                cm.report = Some(report);
+                state.dirty = true;
+            }
+        }
+        Msg::CleanReportFailed(reason) => {
+            if let Some(ModalState::Clean(cm)) = &mut state.modal {
+                cm.loading = false;
+                cm.error = Some(reason);
+                state.dirty = true;
+            }
+        }
         Msg::PkgbuildLoaded {
             name,
             content,
@@ -931,6 +960,10 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                 handle_status_modal_key(state, key, &mut effects);
                 return effects;
             }
+            if matches!(state.modal, Some(ModalState::Clean(_))) {
+                handle_clean_modal_key(state, key, &mut effects);
+                return effects;
+            }
 
             let in_search = state.focus == FocusPane::Search;
             let has_modal = state.modal.is_some();
@@ -1085,7 +1118,8 @@ fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent, effects: &mut Vec
                     | ModalState::AurHelperPicker(_)
                     | ModalState::Settings(_)
                     | ModalState::AddRepo(_)
-                    | ModalState::Status(_),
+                    | ModalState::Status(_)
+                    | ModalState::Clean(_),
                 ) => {
                     // Never leak wheel events into the background list.
                 }

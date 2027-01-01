@@ -18,9 +18,9 @@ use crate::keymap::Action;
 use crate::progress_view::{format_signed_bytes_iec, format_subcell_bar, render_exec_modal};
 use crate::state::{
     AddRepoModalState, AppState, AurCatalogState, AurHelperPickerState, ChipFilter,
-    ConfirmModalState, FlatpakCatalogState, FocusPane, MissingSourceModalState, ModalState,
-    PasswordModalState, PkgbuildModalState, SettingId, SettingsModalState, SnapCatalogState,
-    StatusModalState,
+    CleanModalState, ConfirmModalState, FlatpakCatalogState, FocusPane, MissingSourceModalState,
+    ModalState, PasswordModalState, PkgbuildModalState, SettingId, SettingsModalState,
+    SnapCatalogState, StatusModalState,
 };
 
 mod chrome;
@@ -42,9 +42,9 @@ use list::{
 #[cfg(test)]
 use list::{highlight_spans, test_column_widths};
 use modals::{
-    render_add_repo_modal, render_aur_helper_picker_modal, render_confirm_modal, render_help_modal,
-    render_missing_source_modal, render_password_modal, render_pkgbuild_modal,
-    render_settings_modal, render_status_modal,
+    render_add_repo_modal, render_aur_helper_picker_modal, render_clean_modal,
+    render_confirm_modal, render_help_modal, render_missing_source_modal, render_password_modal,
+    render_pkgbuild_modal, render_settings_modal, render_status_modal,
 };
 
 pub use detail::detail_max_scroll;
@@ -416,6 +416,9 @@ pub fn view(state: &AppState, frame: &mut Frame<'_>) {
             }
             ModalState::Status(st) => {
                 render_status_modal(state, st, area, frame.buffer_mut());
+            }
+            ModalState::Clean(cm) => {
+                render_clean_modal(state, cm, area, frame.buffer_mut());
             }
         }
     }

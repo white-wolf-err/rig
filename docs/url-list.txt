@@ -113,6 +113,7 @@ quick-starts/tui.md#4-next-steps
 quick-starts/tui.md#quick-start-tui-mode
 reference/cli.md
 reference/cli.md#__complete
+reference/cli.md#app
 reference/cli.md#check-updates
 reference/cli.md#clean
 reference/cli.md#cli-commands-and-flags-reference
@@ -410,6 +411,10 @@ reference/rig-tui.md#builtin_themes
 reference/rig-tui.md#catalogcounts
 reference/rig-tui.md#chipfilter
 reference/rig-tui.md#chiphit
+reference/rig-tui.md#cleancategoryid
+reference/rig-tui.md#cleanitemsummary
+reference/rig-tui.md#cleanmodalstate
+reference/rig-tui.md#cleanreportsnapshot
 reference/rig-tui.md#colordepth
 reference/rig-tui.md#colorenv
 reference/rig-tui.md#compute_unified_diff

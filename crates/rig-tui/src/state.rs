@@ -722,6 +722,48 @@ pub struct StatusModalState {
     pub error: Option<String>,
 }
 
+/// Cleanup categories selectable in the Maintenance / Clean overlay (opened via `c` in Status).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CleanCategoryId {
+    NativeCache,
+    UninstalledCache,
+    Orphans,
+    AurCache,
+    FlatpakUnused,
+    RigCache,
+}
+
+/// Real measured cleanup status for a single category (zero fake estimates).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanItemSummary {
+    pub id: CleanCategoryId,
+    pub label: String,
+    pub available: bool,
+    pub reclaimable_bytes: Option<u64>,
+    pub exact_reclaimable: bool,
+    pub item_count: Option<usize>,
+    pub needs_root: bool,
+    pub note: Option<String>,
+}
+
+/// Read-only cleanup inspection snapshot passed into the pure TUI modal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanReportSnapshot {
+    pub keep: usize,
+    pub items: Vec<CleanItemSummary>,
+    pub snap_note: Option<String>,
+}
+
+/// Interactive Maintenance / Clean overlay state (`S` -> `c`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanModalState {
+    pub loading: bool,
+    pub report: Option<Box<CleanReportSnapshot>>,
+    pub selected: usize,
+    pub checked: BTreeSet<CleanCategoryId>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
@@ -735,6 +777,7 @@ pub enum ModalState {
     AddRepo(AddRepoModalState),
     Pkgbuild(Box<PkgbuildModalState>),
     Status(StatusModalState),
+    Clean(CleanModalState),
 }
 
 /// Precomputed real counts derived from the loaded `Catalog` (recomputed only on data change).

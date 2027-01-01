@@ -17,7 +17,7 @@ Learn concepts: [Themes, color depth, and icons](../learn/06-tui-and-theming.md#
 | `VISUAL` / `EDITOR` | Editor launched by `rig config edit`. |
 | `PATH` | Searched by [`find_in_path`](rig-exec.md#find_in_path) (`EXEC_OK`, empty segments skipped) for package managers and escalators. |
 | `HOME` | Fallback root for user-local paths (including Flatpak user scope). |
-| `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | Resolved via `xdg::BaseDirectories::with_prefix("rig")`. |
+| `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | Resolved via `xdg::BaseDirectories::with_prefix("rig")`. |
 
 ## Environment variables scrubbed or rejected
 
@@ -34,6 +34,10 @@ Learn concepts: [Themes, color depth, and icons](../learn/06-tui-and-theming.md#
 | `$XDG_CACHE_HOME/rig/catalog-<distro>.rkyv` | Atomic `RIGCAT02` official catalog cache invalidated by [`SourceStamp`](rig-backends.md#sourcestamp). |
 | `$XDG_CACHE_HOME/rig/aur-catalog.rkyv` | Lazy full AUR catalog cache (`ETag`/`304`, offline fallback). |
 | `$XDG_CACHE_HOME/rig/flatpak-catalog.rkyv` | Lazy full Flatpak catalog cache (`system` + `user` scopes). |
+| `$XDG_DATA_HOME/rig/apps.json` | Atomic registry (`schema: 1`) of user-installed AppImages and tarballs managed by `rig app`. |
+| `$XDG_DATA_HOME/rig/apps/<id>/` | Managed AppImage files and safely extracted tarball directories (`0700` dir, zero root). |
+| `$XDG_DATA_HOME/applications/rig-app-<id>.desktop` | Optional desktop entry written by `rig app install` / `update`. |
+| `$XDG_BIN_HOME/<bin>` / `~/.local/bin/<bin>` | Managed symlink pointing inside `$XDG_DATA_HOME/rig/apps/<id>/`. |
 | `$XDG_STATE_HOME/rig/rig.log` | Tracing log file (`0600`, `O_NOFOLLOW`, rotates above 5 MiB). |
 | `$XDG_STATE_HOME/rig/history.jsonl` | UTC-timestamped transaction history log. |
 | `$XDG_STATE_HOME/rig/active_run.json` | In-flight transaction crash marker (cleared cleanly on exit). |

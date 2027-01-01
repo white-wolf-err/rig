@@ -8,6 +8,7 @@ pub struct AppPaths {
     pub config_file: Option<PathBuf>,
     pub themes_dir: Option<PathBuf>,
     pub cache_file: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub lock_file: Option<PathBuf>,
 }
@@ -20,6 +21,7 @@ pub fn resolve_app_paths(explicit_config: Option<PathBuf>, distro_id: &str) -> A
     let cache_file = xdg
         .get_cache_home()
         .map(|d| d.join(format!("catalog-{distro_id}.rkyv")));
+    let data_dir = xdg.get_data_home();
     let state_dir = xdg.get_state_home();
     let lock_file = xdg
         .get_runtime_file("rig.lock")
@@ -30,6 +32,7 @@ pub fn resolve_app_paths(explicit_config: Option<PathBuf>, distro_id: &str) -> A
         config_file,
         themes_dir,
         cache_file,
+        data_dir,
         state_dir,
         lock_file,
     }

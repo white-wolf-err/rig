@@ -314,6 +314,23 @@ pub fn build_cli_command(
         sc.about(config_about)
             .mut_subcommand("aur-helper", |sub| sub.hide(hide_aur))
     });
+    let clean_about = match (profile.is_arch, profile.has_flatpak) {
+        (true, true) => {
+            "Clean package cache, uninstalled archives, orphans, AUR build dirs, Flatpak unused, and rig caches"
+        }
+        (true, false) => {
+            "Clean package cache, uninstalled archives, orphans, AUR build dirs, and rig caches"
+        }
+        (false, true) => "Clean package cache, orphans, Flatpak unused, and rig caches",
+        (false, false) => "Clean package cache, orphans, and rig caches",
+    };
+    cmd = cmd.mut_subcommand("clean", |sc| {
+        sc.about(clean_about)
+            .mut_arg("uninstalled", |a| a.hide(hide_aur))
+            .mut_arg("aur_cache", |a| a.hide(hide_aur))
+            .mut_arg("flatpak", |a| a.hide(hide_flatpak))
+            .mut_arg("keep", |a| a.hide(hide_aur))
+    });
     restyle_command_tree(cmd, styled_help, true)
 }
 
@@ -386,6 +403,91 @@ pub enum ConfigCommand {
     AurHelper {
         /// Helper preference to save (omit to show current status)
         mode: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AppCommand {
+    /// Install a local AppImage or tarball into ~/.local/share/rig/apps (user-only, no root)
+    Install {
+        /// Path to a local .AppImage or .tar.{gz,xz,zst,bz2} archive
+        file: PathBuf,
+        /// Override tracked app name/ID
+        #[arg(long)]
+        name: Option<String>,
+        /// Override symlink name placed in ~/.local/bin/
+        #[arg(long = "bin")]
+        bin_name: Option<String>,
+        /// Relative executable path inside an extracted tarball
+        #[arg(long = "exec")]
+        exec_rel: Option<String>,
+        /// Explicit version label (recorded only when provided or present in filename)
+        #[arg(long)]
+        version_label: Option<String>,
+        /// Skip creating a symlink in ~/.local/bin/
+        #[arg(long)]
+        no_link: bool,
+        /// Skip writing a .desktop entry in ~/.local/share/applications/
+        #[arg(long)]
+        no_desktop: bool,
+        /// Show the plan without writing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Replace a tracked AppImage or tarball with a newer local file (atomic swap with rollback)
+    Update {
+        /// Tracked app ID
+        name: String,
+        /// Path to the replacement .AppImage or tarball
+        file: PathBuf,
+        /// Relative executable path inside an extracted tarball
+        #[arg(long = "exec")]
+        exec_rel: Option<String>,
+        /// Explicit version label
+        #[arg(long)]
+        version_label: Option<String>,
+        /// Show the update plan without replacing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List tracked AppImage and tarball apps
+    List {
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show metadata for one tracked local app
+    Info {
+        /// Tracked app ID
+        name: String,
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify checksums, executables, symlinks, and .desktop entries for tracked apps
+    Verify {
+        /// Optional single app ID (verifies all tracked apps when omitted)
+        name: Option<String>,
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a tracked AppImage or tarball and its rig-managed symlink / .desktop entry
+    Remove {
+        /// Tracked app ID
+        name: String,
+        /// Preview what would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -614,20 +716,46 @@ pub enum Commands {
         #[command(subcommand)]
         action: ConfigCommand,
     },
-    /// Clean package cache and/or orphan dependencies (shows sizes first)
+    /// Clean package cache and orphans (also supports rig caches, plus AUR/Flatpak where available)
     Clean {
-        /// Clean package cache only
-        #[arg(long, conflicts_with = "orphans")]
+        /// Clean native package cache
+        #[arg(long)]
         cache: bool,
-        /// Remove orphan dependencies only
-        #[arg(long, conflicts_with = "cache")]
+        /// Remove orphan dependencies
+        #[arg(long)]
         orphans: bool,
-        /// Preview without removing anything
+        /// Remove cached archives for uninstalled packages (Arch `paccache -ruk0`)
+        #[arg(long)]
+        uninstalled: bool,
+        /// Remove cloned AUR helper build directories (`~/.cache/paru/clone`, `~/.cache/yay`)
+        #[arg(long)]
+        aur_cache: bool,
+        /// Remove unused Flatpak runtimes (`flatpak uninstall --unused`)
+        #[arg(long)]
+        flatpak: bool,
+        /// Remove rig catalog caches (`*.rkyv`) and rotated `rig.log.1`
+        #[arg(long)]
+        rig_cache: bool,
+        /// Run all safe cleanup categories applicable to this host
+        #[arg(long)]
+        all: bool,
+        /// Number of recent versions per package to keep (Arch `paccache -k`)
+        #[arg(long, default_value_t = 3)]
+        keep: usize,
+        /// Preview sizes and candidates without removing anything
         #[arg(long)]
         dry_run: bool,
         /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
+        /// Emit structured JSON output (`schema: 1`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage user-installed AppImages and tarballs (`~/.local/share/rig/apps`)
+    App {
+        #[command(subcommand)]
+        action: AppCommand,
     },
     /// List files installed by a package
     Files {

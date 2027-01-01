@@ -27,10 +27,11 @@ pub use search::{
 };
 pub use state::{
     AddRepoModalState, AppState, AurCatalogState, AurHelperPickerState, CatalogCounts, ChipFilter,
-    ConfirmModalState, ExecCompletion, ExecModalState, FlatpakCatalogState, FocusPane,
-    MAX_DETAIL_CACHE_ENTRIES, MissingSourceModalState, ModalState, PasswordBuffer,
-    PasswordModalState, PkgbuildModalState, RemoveFilter, SettingId, SettingsModalState,
-    SnapCatalogState, SourceStatus, StatusModalState, SystemStatusSnapshot,
+    CleanCategoryId, CleanItemSummary, CleanModalState, CleanReportSnapshot, ConfirmModalState,
+    ExecCompletion, ExecModalState, FlatpakCatalogState, FocusPane, MAX_DETAIL_CACHE_ENTRIES,
+    MissingSourceModalState, ModalState, PasswordBuffer, PasswordModalState, PkgbuildModalState,
+    RemoveFilter, SettingId, SettingsModalState, SnapCatalogState, SourceStatus, StatusModalState,
+    SystemStatusSnapshot,
 };
 pub use term_pane::TermPaneWidget;
 pub use theme::{

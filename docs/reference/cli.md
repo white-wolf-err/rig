@@ -62,7 +62,7 @@ Show full metadata for `name`, `repo/name`, `aur/name`, or a Flatpak app ID.
 rig install [--aur | --flatpak | --all] [--dry-run] [--yes] <packages...>
 ```
 
-Compute and print a [Transaction Plan](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation) (showing `(system)`/`(user)` scope for Flatpak targets), prompt `[Y/n]` (unless `--yes`), and execute through the [PTY Engine](../learn/03-execution-engine.md#pty-engine). Explicit `aur/`, `flatpak/`, `snap/`, and reverse-DNS Flatpak IDs auto-route without `--all`, and Arch official + AUR targets chain in one PTY to reuse `sudo`'s per-TTY ticket. Bare empty prefixes (`aur/`, `flatpak/`, `snap/`) exit `2`. Pass `-` to read package names from stdin.
+Compute and print a [Transaction Plan](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation) (showing `(system)`/`(user)` scope for Flatpak targets), prompt `[Y/n]` (unless `--yes`), and execute through the [PTY Engine](../learn/03-execution-engine.md#pty-engine). Explicit `aur/`, `flatpak/`, `snap/`, and reverse-DNS Flatpak IDs auto-route without `--all`, and Arch official + AUR targets chain in one PTY to reuse `sudo`'s per-TTY ticket. Bare empty prefixes (`aur/`, `flatpak/`, `snap/`) exit `2`. Pass `-` to read package names from stdin. Local package and archive paths (`.deb`, `.rpm`, `.pkg.tar.{zst,xz,gz}`, `PKGBUILD` / `*.pkgbuild` / directory containing `PKGBUILD`, `.flatpak`, `.flatpakref`, `.AppImage`, `.tar.{gz,xz,zst,bz2}`) auto-route to their matching host backend (with PKGBUILD review and askpass-scrubbed `makepkg -si --needed` as unprivileged user) or to `rig app` for user-only AppImages and tarballs. Do not mix local paths and repo names in one invocation.
 
 ### `remove`
 
@@ -149,10 +149,25 @@ Manage `$XDG_CONFIG_HOME/rig/config.toml` ([Configuration Reference](config.md))
 ### `clean`
 
 ```text
-rig clean [--cache | --orphans] [--dry-run] [--yes]
+rig clean [--cache] [--orphans] [--uninstalled] [--aur-cache] [--flatpak] [--rig-cache] [--all] [--keep <N>] [--dry-run] [--yes] [--json]
 ```
 
-Preview sizes and clean package cache and/or orphan dependencies.
+Preview real reclaimable sizes and clean native package caches (Arch `paccache -k <N>`, APT `apt-get clean`, DNF `clean all`, Zypper `clean --all`, APK `cache clean`), uninstalled Arch cached archives (`--uninstalled`, `paccache -ruk0`), orphan dependencies (`--orphans`), cloned AUR helper build directories (`--aur-cache`, preserving `packages.aur`/`vcs.json`/`completion.cache`), unused Flatpak runtimes (`--flatpak`), and `rig`'s internal `*.rkyv` caches and `rig.log.1` (`--rig-cache`). With no category flag, defaults to `--cache` + `--orphans` and lists other available categories; `--all` selects every safe category for the host. Also accessible interactively inside the TUI Status modal via `c`.
+
+### `app`
+
+```text
+rig app <install | update | list | info | verify | remove> ...
+```
+
+Manage user-installed AppImages and tarballs without root under `$XDG_DATA_HOME/rig/apps/` with an atomic `apps.json` registry (`schema: 1`), SHA-256 checksums, managed symlinks in `~/.local/bin/`, and optional `.desktop` files in `~/.local/share/applications/rig-app-<id>.desktop`:
+
+- **`install <file>`** (`--name`, `--bin`, `--exec`, `--version-label`, `--no-link`, `--no-desktop`, `--dry-run`, `--yes`) — Validates tarballs against path traversal, device nodes, and escaping symlinks before extraction; never auto-executes AppImages.
+- **`update <name> <file>`** (`--exec`, `--version-label`, `--dry-run`, `--yes`) — Atomically swaps in a newer local AppImage or tarball with backup rollback on failure.
+- **`list`** (`--json`) — Lists tracked local apps with kind, version (or `unknown`), and disk size.
+- **`info <name>`** (`--json`) — Shows full metadata, SHA-256, paths, symlink, and `.desktop` entry.
+- **`verify [name]`** (`--json`) — Re-checks executables, symlinks, `.desktop` files, and AppImage SHA-256 checksums for drift.
+- **`remove <name>`** (`--dry-run`, `--yes`) — Deletes only `rig`-managed paths, owned symlinks, and `rig-app-<id>.desktop`.
 
 ### `files`
 

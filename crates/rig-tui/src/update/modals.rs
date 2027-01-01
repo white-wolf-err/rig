@@ -1171,6 +1171,99 @@ pub(super) fn handle_status_modal_key(
                 effects.push(Effect::LoadSystemStatus);
             }
         }
+        (KeyCode::Char('c'), KeyModifiers::NONE) => {
+            state.modal = Some(ModalState::Clean(CleanModalState {
+                loading: true,
+                report: None,
+                selected: 0,
+                checked: std::collections::BTreeSet::new(),
+                error: None,
+            }));
+            state.dirty = true;
+            effects.push(Effect::LoadCleanReport);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn handle_clean_modal_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(ModalState::Clean(cm)) = &mut state.modal else {
+        return;
+    };
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc | KeyCode::Char('q'), _) => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        (KeyCode::Char('c'), m) if m.ctrl => {
+            state.modal = None;
+            state.dirty = true;
+        }
+        (KeyCode::Char('r'), KeyModifiers::NONE) => {
+            cm.loading = true;
+            cm.error = None;
+            state.dirty = true;
+            effects.push(Effect::LoadCleanReport);
+        }
+        (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => {
+            if let Some(ref rep) = cm.report
+                && !rep.items.is_empty()
+            {
+                cm.selected = (cm.selected + 1) % rep.items.len();
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) => {
+            if let Some(ref rep) = cm.report
+                && !rep.items.is_empty()
+            {
+                cm.selected = (cm.selected + rep.items.len() - 1) % rep.items.len();
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Char(' '), KeyModifiers::NONE) => {
+            if let Some(ref rep) = cm.report
+                && let Some(item) = rep.items.get(cm.selected)
+                && item.available
+            {
+                if !cm.checked.insert(item.id) {
+                    cm.checked.remove(&item.id);
+                }
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Char('a'), KeyModifiers::NONE) => {
+            if let Some(ref rep) = cm.report {
+                let avail: Vec<_> = rep
+                    .items
+                    .iter()
+                    .filter(|i| i.available)
+                    .map(|i| i.id)
+                    .collect();
+                let all_checked =
+                    !avail.is_empty() && avail.iter().all(|id| cm.checked.contains(id));
+                cm.checked.clear();
+                if !all_checked {
+                    for id in avail {
+                        cm.checked.insert(id);
+                    }
+                }
+                state.dirty = true;
+            }
+        }
+        (KeyCode::Enter, KeyModifiers::NONE) => {
+            let selected: Vec<_> = cm.checked.iter().copied().collect();
+            if selected.is_empty() {
+                return;
+            }
+            state.modal = None;
+            state.dirty = true;
+            effects.push(Effect::RunCleanup(selected));
+        }
         _ => {}
     }
 }

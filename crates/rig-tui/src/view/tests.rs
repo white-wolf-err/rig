@@ -1189,3 +1189,76 @@ fn status_modal_renders_loading_and_populated_metrics_cleanly() {
     assert!(txt.contains("12 (native 9, aur 1, flatpak 2)"));
     assert!(txt.contains("2 .pacnew file(s) in /etc"));
 }
+
+#[test]
+fn clean_modal_renders_loading_and_populated_items_cleanly() {
+    use crate::theme::{ColorDepth, detect_icon_mode, resolve_theme};
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
+
+    let mut st = AppState::new(
+        "cachyos",
+        "pacman",
+        resolve_theme(&rig_core::ThemeId::TokyoNight, ColorDepth::Truecolor),
+        ColorDepth::Truecolor,
+        detect_icon_mode(IconMode::Ascii, Some("xterm-256color"), None, None),
+        true,
+    );
+    st.modal = Some(ModalState::Clean(crate::state::CleanModalState {
+        loading: true,
+        report: None,
+        selected: 0,
+        checked: std::collections::BTreeSet::new(),
+        error: None,
+    }));
+    let mut t1 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    t1.draw(|f| view(&st, f)).unwrap();
+    assert!(
+        t1.backend()
+            .to_string()
+            .contains("Measuring caches, orphans")
+    );
+
+    let mut checked = std::collections::BTreeSet::new();
+    checked.insert(crate::state::CleanCategoryId::AurCache);
+    st.modal = Some(ModalState::Clean(crate::state::CleanModalState {
+        loading: false,
+        report: Some(Box::new(crate::state::CleanReportSnapshot {
+            keep: 3,
+            items: vec![
+                crate::state::CleanItemSummary {
+                    id: crate::state::CleanCategoryId::NativeCache,
+                    label: "Pacman cache (keep 3)".to_owned(),
+                    available: false,
+                    reclaimable_bytes: Some(0),
+                    exact_reclaimable: true,
+                    item_count: Some(0),
+                    needs_root: true,
+                    note: Some("no candidates".to_owned()),
+                },
+                crate::state::CleanItemSummary {
+                    id: crate::state::CleanCategoryId::AurCache,
+                    label: "AUR helper build cache".to_owned(),
+                    available: true,
+                    reclaimable_bytes: Some(600_683_225),
+                    exact_reclaimable: true,
+                    item_count: Some(16),
+                    needs_root: false,
+                    note: Some("~/.cache/paru/clone".to_owned()),
+                },
+            ],
+            snap_note: None,
+        })),
+        selected: 1,
+        checked,
+        error: None,
+    }));
+    let mut t2 = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t2.draw(|f| view(&st, f)).unwrap();
+    let txt = t2.backend().to_string();
+    assert!(txt.contains("Maintenance & Cleanup"));
+    assert!(txt.contains("[-] Pacman cache (keep 3)"));
+    assert!(txt.contains("[x] AUR helper build cache"));
+    assert!(txt.contains("572.9 MiB (16)"));
+    assert!(txt.contains("~/.cache/paru/clone"));
+}

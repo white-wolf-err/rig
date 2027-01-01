@@ -1,15 +1,15 @@
 use std::fs::{self, File};
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rig_backends::{
-    AUR_CATALOG_CACHE_FILE, AurHelperAvailability, CacheReadOutcome, CommandSpec,
-    FLATPAK_CATALOG_CACHE_FILE, PacmanConfInfo, apt_reboot_required, load_catalog_validated,
+    AUR_CATALOG_CACHE_FILE, AurHelperAvailability, CacheReadOutcome, FLATPAK_CATALOG_CACHE_FILE,
+    PacmanConfInfo, apt_reboot_required, load_catalog_validated,
     with_validated_archive_allow_stale,
 };
-use rig_core::{AurHelperMode, Config, LockStatus, TxRequest, format_bytes_iec};
+use rig_core::{AurHelperMode, Config, LockStatus, format_bytes_iec};
 use rig_exec::{detect_escalator, find_in_path, has_cached_credentials};
 use rig_tui::{ColorDepth, IconSet};
 use rustix::fs::{Mode, OFlags};
@@ -18,15 +18,13 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog_service::{
-    CliTxOpts, HostBackends, TargetRoute, classify_target_route, empty_prefix_error,
-    load_or_sync_catalog, run_cli_non_arch_tx, run_cli_tx, spawn_and_stream_pty,
-    wrap_command_with_privilege,
+    HostBackends, TargetRoute, classify_target_route, empty_prefix_error, load_or_sync_catalog,
 };
 use crate::cli::ConfigCommand;
 use crate::cli_style::{
     BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_WHITE, BOLD_YELLOW, CYAN, DIM, Tone, eprintln_error,
-    eprintln_warning, fmt_cancelled, fmt_heading, fmt_history_row, fmt_kv, fmt_note_line,
-    fmt_prompt, fmt_status, paint, stderr_styled, stdout_styled,
+    eprintln_warning, fmt_heading, fmt_history_row, fmt_kv, fmt_note_line, fmt_status, paint,
+    stdout_styled,
 };
 use crate::config_io::{load_config, save_aur_helper_preference};
 use crate::paths::AppPaths;
@@ -1399,237 +1397,6 @@ pub async fn run_cli_export(
         let _ = writeln!(out, "{n}");
     }
     Ok(())
-}
-
-/// Cleans package caches and/or orphan dependencies with real dry-run byte reporting (`U-01`).
-#[allow(clippy::too_many_arguments)]
-pub async fn run_cli_clean(
-    backends: &HostBackends,
-    cfg: &Config,
-    cache_file: Option<&Path>,
-    distro: &str,
-    cache_only: bool,
-    orphans_only: bool,
-    dry_run: bool,
-    yes: bool,
-    no_color: bool,
-) -> color_eyre::Result<i32> {
-    let do_cache = !orphans_only;
-    let do_orphans = !cache_only;
-
-    if do_cache {
-        if backends.arch.is_some() {
-            let conf = PacmanConfInfo::probe_system();
-            let cache_dir = conf
-                .cache_dirs
-                .first()
-                .cloned()
-                .unwrap_or_else(|| PathBuf::from("/var/cache/pacman/pkg"));
-            let bytes = dir_regular_file_bytes(&cache_dir, Some(".pkg.tar.zst"))
-                .saturating_add(dir_regular_file_bytes(&cache_dir, Some(".pkg.tar.xz")));
-            let styled = stdout_styled();
-            println!(
-                "{}: {}",
-                fmt_heading(&format!("Package cache ({})", cache_dir.display()), styled),
-                paint(&format_bytes_iec(rig_core::ByteSize(bytes)), CYAN, styled)
-            );
-            if !dry_run {
-                let Some(paccache) = find_in_path("paccache") else {
-                    println!(
-                        "{}",
-                        fmt_note_line(
-                            "paccache (pacman-contrib) is not installed; skipping cache prune.",
-                            styled
-                        )
-                    );
-                    return Ok(0);
-                };
-                if !yes && io::stdin().is_terminal() {
-                    eprint!(
-                        "{}",
-                        fmt_prompt("Run paccache -r?", "[y/N]", stderr_styled())
-                    );
-                    let _ = io::stderr().flush();
-                    let mut ans = String::new();
-                    io::stdin().lock().read_line(&mut ans)?;
-                    if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                        println!("{}", fmt_cancelled(styled));
-                        return Ok(10);
-                    }
-                }
-                let cmd = CommandSpec {
-                    program: paccache.to_string_lossy().into_owned(),
-                    args: vec!["-r".to_owned()],
-                    env: Vec::new(),
-                    needs_root: true,
-                };
-                let (pty_spec, _) = wrap_command_with_privilege(
-                    &cmd,
-                    cfg,
-                    None,
-                    cfg.general.scrollback_rows,
-                    no_color,
-                    crossterm::terminal::size().unwrap_or((100, 30)),
-                )
-                .map_err(|e| color_eyre::eyre::eyre!(e))?;
-                let rc = spawn_and_stream_pty(pty_spec, true, None).await?;
-                if rc != 0 {
-                    return Ok(rc);
-                }
-            }
-        } else if backends.apt.is_some() {
-            let bytes = dir_regular_file_bytes(Path::new("/var/cache/apt/archives"), Some(".deb"));
-            let styled = stdout_styled();
-            println!(
-                "{}: {}",
-                fmt_heading("APT cache (/var/cache/apt/archives)", styled),
-                paint(&format_bytes_iec(rig_core::ByteSize(bytes)), CYAN, styled)
-            );
-            if !dry_run && (yes || confirm_simple("Run apt-get clean?")?) {
-                let cmd = CommandSpec {
-                    program: "/usr/bin/apt-get".to_owned(),
-                    args: vec!["clean".to_owned()],
-                    env: Vec::new(),
-                    needs_root: true,
-                };
-                let (pty_spec, _) = wrap_command_with_privilege(
-                    &cmd,
-                    cfg,
-                    None,
-                    cfg.general.scrollback_rows,
-                    no_color,
-                    crossterm::terminal::size().unwrap_or((100, 30)),
-                )
-                .map_err(|e| color_eyre::eyre::eyre!(e))?;
-                let rc = spawn_and_stream_pty(pty_spec, true, None).await?;
-                if rc != 0 {
-                    return Ok(rc);
-                }
-            }
-        } else if let Some(dnf) = &backends.dnf {
-            let cache_dir = if dnf.flavor() == rig_backends::DnfFlavor::Dnf5 {
-                Path::new("/var/cache/libdnf5")
-            } else {
-                Path::new("/var/cache/dnf")
-            };
-            let bytes = dir_regular_file_bytes(cache_dir, None);
-            let styled = stdout_styled();
-            println!(
-                "{}: {}",
-                fmt_heading(&format!("DNF cache ({})", cache_dir.display()), styled),
-                paint(&format_bytes_iec(rig_core::ByteSize(bytes)), CYAN, styled)
-            );
-            if !dry_run && (yes || confirm_simple("Run dnf clean all?")?) {
-                let cmd = CommandSpec {
-                    program: "dnf".to_owned(),
-                    args: vec!["clean".to_owned(), "all".to_owned()],
-                    env: Vec::new(),
-                    needs_root: true,
-                };
-                let (pty_spec, _) = wrap_command_with_privilege(
-                    &cmd,
-                    cfg,
-                    None,
-                    cfg.general.scrollback_rows,
-                    no_color,
-                    crossterm::terminal::size().unwrap_or((100, 30)),
-                )
-                .map_err(|e| color_eyre::eyre::eyre!(e))?;
-                let rc = spawn_and_stream_pty(pty_spec, true, None).await?;
-                if rc != 0 {
-                    return Ok(rc);
-                }
-            }
-        }
-    }
-
-    if do_orphans && let Some(primary) = backends.primary_backend() {
-        let cancel = CancellationToken::new();
-        let stamps = backends.primary_source_stamps();
-        let catalog =
-            load_or_sync_catalog(primary.as_ref(), stamps, cache_file, distro, &cancel).await?;
-        let orphans: Vec<_> = catalog
-            .packages
-            .iter()
-            .filter(|p| p.installed && p.orphan)
-            .map(|p| p.key.clone())
-            .collect();
-        let styled = stdout_styled();
-        if orphans.is_empty() {
-            println!(
-                "{}",
-                crate::cli_style::fmt_ok_line("No orphan packages found.", styled)
-            );
-        } else {
-            println!(
-                "{}: {}",
-                fmt_heading(&format!("Orphan packages ({})", orphans.len()), styled),
-                orphans
-                    .iter()
-                    .map(|k| paint(&k.name, BOLD_YELLOW, styled))
-                    .collect::<Vec<_>>()
-                    .join(&paint(", ", DIM, styled))
-            );
-            if !dry_run {
-                let opts = CliTxOpts {
-                    dry_run: false,
-                    yes,
-                    no_color,
-                    aur_scoped: false,
-                };
-                let req = TxRequest {
-                    install: Vec::new(),
-                    remove: orphans,
-                    upgrade: false,
-                };
-                if let Some(arch) = &backends.arch {
-                    return run_cli_tx(
-                        arch,
-                        backends.aur.as_deref(),
-                        cache_file,
-                        None,
-                        distro,
-                        cfg,
-                        |_| req,
-                        opts,
-                    )
-                    .await
-                    .map(|o| o.exit_code);
-                } else if let Some(apt) = &backends.apt {
-                    return run_cli_non_arch_tx(
-                        apt.as_ref(),
-                        Some(apt.as_ref()),
-                        None,
-                        cfg,
-                        req,
-                        opts,
-                    )
-                    .await
-                    .map(|o| o.exit_code);
-                } else if let Some(dnf) = &backends.dnf {
-                    return run_cli_non_arch_tx(dnf.as_ref(), None, None, cfg, req, opts)
-                        .await
-                        .map(|o| o.exit_code);
-                }
-            }
-        }
-    }
-
-    Ok(0)
-}
-
-fn confirm_simple(prompt: &str) -> color_eyre::Result<bool> {
-    if !io::stdin().is_terminal() {
-        return Ok(false);
-    }
-    eprint!("{}", fmt_prompt(prompt, "[y/N]", stderr_styled()));
-    let _ = io::stderr().flush();
-    let mut ans = String::new();
-    io::stdin().lock().read_line(&mut ans)?;
-    Ok(matches!(
-        ans.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
 }
 
 #[cfg(test)]

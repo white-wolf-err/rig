@@ -2,6 +2,25 @@
 
 All notable changes to `rig` are documented in this file.
 
+## 1.3.0 — 2027-01-01
+
+### Added
+- **User-only AppImage & tarball manager (`rig app` + `rig install <archive>`):** Zero new Cargo dependencies. Manages local software under `$XDG_DATA_HOME/rig/apps/<id>/` (`0700`) with an atomic `$XDG_DATA_HOME/rig/apps.json` registry (`schema: 1`, `0600`), managed symlinks in `$XDG_BIN_HOME`/`~/.local/bin/`, and optional sanitized `.desktop` files in `~/.local/share/applications/rig-app-<id>.desktop`. Supports `install`, `update` (atomic swap with backup rollback), `list [--json]`, `info [--json]`, `verify [name] [--json]` (SHA-256 + executable/symlink/desktop drift checks), and `remove`. Validates `tar -tvf` listings against absolute paths, `..` traversal, block/char/FIFO nodes, and escaping symlinks before extraction; never auto-executes AppImages.
+- **Local package file installation (`rig install <path>`):** Auto-routes `.deb` (`dpkg-deb` + `apt-get -s` + `apt-get install -- <abs>`), `.rpm` (`rpm -qp` + `dnf`/`dnf5 --assumeno` or `zypper --dry-run` + native install without `--allow-unsigned-rpm`), `.pkg.tar.{zst,xz,gz}` / `.pkg.tar` (`pacman -Qpi` + `pacman -Up` + `pacman -U -- <abs>`, never `-Sy`), `PKGBUILD` / `*.pkgbuild` / directory containing `PKGBUILD` (content preview + static `scan_pkgbuild_notes`, refuses root, scrubs askpass env vars, runs `makepkg -si --needed` in PTY), and `.flatpak` / `.flatpakref` (honoring `flatpak_default_scope` with `--bundle` / `--from`). Rejects mixed local paths and repo names in one command (exit `2`) without hijacking repo identifiers.
+- **Expanded cleanup & maintenance (`rig clean` + TUI modal):** Added `--uninstalled` (`paccache -ruk0`), `--aur-cache` (removes non-symlink build dirs inside `~/.cache/paru/clone` and `~/.cache/yay`, preserving `packages.aur`, `vcs.json`, and `completion.cache`), `--flatpak` (`flatpak uninstall --unused` per active scope, honest `size unknown`), `--rig-cache` (`*.rkyv` + `rig.log.1`), `--all`, `--keep <N>`, `--json` (`schema: 1`), Zypper/APK cache cleanup, APT `apt-get -s autoremove` preview/cleanup, and a pure TUI **Maintenance & Cleanup** overlay opened with `c` inside Status (`S`). Distro-aware help and `rig __complete` gate AUR/Flatpak flags and descriptions off Arch / when Flatpak is absent.
+
+### Fixed
+- **Arch `rig clean` missing `paccache` early return:** Skipping cache pruning when `paccache` is absent no longer aborts before running orphan cleanup or other selected categories.
+- **Cleanup history & TUI user-cache logging:** `rig clean` and TUI user-cache cleanups now record `history.jsonl` / `active_run.json` cleanly.
+- **Corrupt `.pkg.tar.*` dry-run exit code:** `rig install --dry-run <corrupt.pkg.tar.zst>` now fails with `pacman -Up`'s non-zero exit code instead of printing a warning and exiting `0`.
+- **Shell completion parity:** Added `app` to zsh subcommands and gated `clean` flags on `is_arch` and `has_flatpak` inside `rig __complete`.
+
+### Notes on verification
+- Passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`325` passed, `0` failed), `cargo test --doc --workspace`, `python3 scripts/check-docs.py`, `cargo deny check`, `cargo audit`, and static `x86_64-unknown-linux-musl` build/install/purity checks (`DEMO DATA: 0`, `/home/atomic: 0`).
+- Verified live on host CachyOS (`rig clean --all --dry-run` / `--json`, `rig app` install/list/info/verify/update/remove + tamper drift detection, `desktop-file-validate`, `rig install --dry-run` on `PKGBUILD`/missing `.deb`/wrong-backend `.deb`, zsh completion, and `rig __complete`).
+- Verified offline in rootless Podman across `debian:stable` (including building, installing, verifying with `dpkg -s`, and removing a real dummy `.deb`, plus confirming `rig __complete -- clean --` hides Arch/Flatpak flags), `ubuntu:latest`, `fedora:latest`, `rockylinux:9`, `opensuse/tumbleweed:latest`, `alpine:latest`, and `archlinux:latest` (including corrupt `.pkg.tar.zst` non-zero exit and orphan reporting without `paccache`).
+- Remaining unverified items: live `snapd` PTY capture (`snap` is experimental/best-effort; `// UNVERIFIED:` in `clean.rs` and `snap.rs`), and live mutating installs of `.rpm`/`.pkg.tar.zst`/`PKGBUILD`/`.flatpak`/`.flatpakref` (dry-runs/unit tests verified; `.deb` verified live in ephemeral Debian container).
+
 ## 1.2.0 — 2026-12-31
 
 ### Added

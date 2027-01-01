@@ -164,6 +164,7 @@ pub struct RuntimeContext {
     pub cfg: Config,
     pub config_file: Option<PathBuf>,
     pub cache_file: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub distro_id: String,
     pub initial_exec: Option<InitialExec>,
@@ -233,6 +234,7 @@ struct LoopServices {
     cfg: Config,
     config_file: Option<PathBuf>,
     cache_file: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     distro_id: String,
     msg_tx: mpsc::Sender<Msg>,
@@ -399,6 +401,7 @@ pub async fn run_event_loop(
         cfg: ctx.cfg,
         config_file: ctx.config_file,
         cache_file: ctx.cache_file,
+        data_dir: ctx.data_dir,
         state_dir: ctx.state_dir,
         distro_id: ctx.distro_id,
         msg_tx: msg_tx.clone(),
@@ -1188,6 +1191,7 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                 let app_paths = crate::paths::AppPaths {
                     config_file: services.config_file.clone(),
                     cache_file: services.cache_file.clone(),
+                    data_dir: services.data_dir.clone(),
                     state_dir: services.state_dir.clone(),
                     themes_dir: None,
                     lock_file: None,
@@ -1202,6 +1206,33 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
                     .await;
                     let _ = tx.send(Msg::StatusLoaded(Box::new(snap))).await;
                 });
+            }
+            Effect::LoadCleanReport => {
+                let backends = services.backends.clone();
+                let app_paths = crate::paths::AppPaths {
+                    config_file: services.config_file.clone(),
+                    cache_file: services.cache_file.clone(),
+                    data_dir: services.data_dir.clone(),
+                    state_dir: services.state_dir.clone(),
+                    themes_dir: None,
+                    lock_file: None,
+                };
+                let distro = services.distro_id.clone();
+                let tx = services.msg_tx.clone();
+                tokio::spawn(async move {
+                    let cancel = CancellationToken::new();
+                    let inspection =
+                        crate::clean::inspect_cleanup(&backends, &app_paths, &distro, 3, &cancel)
+                            .await;
+                    let _ = tx
+                        .send(Msg::CleanReportLoaded(Box::new(
+                            inspection.to_tui_snapshot(),
+                        )))
+                        .await;
+                });
+            }
+            Effect::RunCleanup(categories) => {
+                spawn_tui_cleanup(state, services, categories);
             }
             Effect::CopyToClipboard { label, text } => {
                 let mut out = io::stdout();
@@ -1332,6 +1363,160 @@ fn process_msg(state: &mut AppState, msg: Msg, services: &mut LoopServices) {
     {
         services.clear_remote_search_overlay(state);
     }
+}
+
+fn spawn_tui_cleanup(
+    state: &mut AppState,
+    services: &mut LoopServices,
+    categories: Vec<rig_tui::CleanCategoryId>,
+) {
+    let backends = services.backends.clone();
+    let app_paths = crate::paths::AppPaths {
+        config_file: services.config_file.clone(),
+        cache_file: services.cache_file.clone(),
+        data_dir: services.data_dir.clone(),
+        state_dir: services.state_dir.clone(),
+        themes_dir: None,
+        lock_file: None,
+    };
+    let distro = services.distro_id.clone();
+    let cfg = services.cfg.clone();
+    let no_color = state.theme.monochrome;
+    let viewport = state.viewport;
+    let tx = services.msg_tx.clone();
+    let cancel = CancellationToken::new();
+
+    // Inspect synchronously on a spawned task before choosing user-only vs PTY commands.
+    let has_pty_cat = categories.iter().any(|c| {
+        !matches!(
+            c,
+            rig_tui::CleanCategoryId::AurCache | rig_tui::CleanCategoryId::RigCache
+        )
+    });
+    if !has_pty_cat {
+        let state_dir = app_paths.state_dir.clone();
+        tokio::spawn(async move {
+            let inspection =
+                crate::clean::inspect_cleanup(&backends, &app_paths, &distro, 3, &cancel).await;
+            let (removed, freed, errs) =
+                crate::clean::run_user_only_cleanup(&inspection, &categories);
+            if removed > 0 || !errs.is_empty() {
+                crate::ops::record_tx_history(
+                    state_dir.as_deref(),
+                    &crate::ops::HistoryEntry {
+                        timestamp_secs: crate::ops::now_unix_secs(),
+                        action: "clean".to_owned(),
+                        packages: vec![format!("user-cache ({removed} items)")],
+                        exit_code: Some(i32::from(!errs.is_empty())),
+                        success: errs.is_empty(),
+                    },
+                );
+            }
+            let msg = if errs.is_empty() {
+                format!(
+                    "Cleaned {removed} item(s) ({}).",
+                    rig_core::format_bytes_iec(rig_core::ByteSize(freed))
+                )
+            } else {
+                format!(
+                    "Cleaned {removed} item(s) with {} error(s): {}",
+                    errs.len(),
+                    errs[0]
+                )
+            };
+            let _ = tx.send(Msg::StatusNotice(msg)).await;
+        });
+        return;
+    }
+
+    // For PTY-backed categories, inspect synchronously on the current runtime handle so we can
+    // launch directly into rig's unified Exec modal.
+    let inspection = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(crate::clean::inspect_cleanup(
+            &backends, &app_paths, &distro, 3, &cancel,
+        ))
+    });
+    let user_cats: Vec<_> = categories
+        .iter()
+        .copied()
+        .filter(|c| {
+            matches!(
+                c,
+                rig_tui::CleanCategoryId::AurCache | rig_tui::CleanCategoryId::RigCache
+            )
+        })
+        .collect();
+    if !user_cats.is_empty() {
+        let (removed, freed, errs) = crate::clean::run_user_only_cleanup(&inspection, &user_cats);
+        if removed > 0 || !errs.is_empty() {
+            crate::ops::record_tx_history(
+                app_paths.state_dir.as_deref(),
+                &crate::ops::HistoryEntry {
+                    timestamp_secs: crate::ops::now_unix_secs(),
+                    action: "clean".to_owned(),
+                    packages: vec![format!("user-cache ({removed} items)")],
+                    exit_code: Some(i32::from(!errs.is_empty())),
+                    success: errs.is_empty(),
+                },
+            );
+        }
+        let note = if errs.is_empty() {
+            format!(
+                "Cleaned {removed} user cache item(s) ({}).",
+                rig_core::format_bytes_iec(rig_core::ByteSize(freed))
+            )
+        } else {
+            format!("User cache cleanup error: {}", errs[0])
+        };
+        let _ = update(state, Msg::StatusNotice(note));
+    }
+
+    let cmds = crate::clean::build_cleanup_commands(&backends, &inspection, &categories);
+    let mut iter = cmds.into_iter();
+    let Some((first_label, first_cmd)) = iter.next() else {
+        return;
+    };
+    let (tcols, trows) = exec_term_inner_size(viewport);
+    let (spec, _esc) = match wrap_command_with_privilege(
+        &first_cmd,
+        &cfg,
+        None,
+        cfg.general.scrollback_rows,
+        no_color,
+        (tcols, trows),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = update(
+                state,
+                Msg::StatusNotice(format!("Failed preparing cleanup command: {err}")),
+            );
+            return;
+        }
+    };
+    let remaining: VecDeque<PendingStep> = iter
+        .map(|(_, cmd)| PendingStep {
+            cmd,
+            plan_slice: TxPlan::default(),
+            pm_interactive: true,
+            pty_interactive: true,
+            is_apt_fifo: false,
+        })
+        .collect();
+    spawn_raw_pty(
+        state,
+        services,
+        spec,
+        first_label,
+        true,
+        None,
+        None,
+        None,
+        None,
+        Some(("clean".to_owned(), vec![first_cmd.program.clone()])),
+        remaining,
+        None,
+    );
 }
 
 fn spawn_add_custom_repo(

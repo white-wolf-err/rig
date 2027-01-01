@@ -160,6 +160,22 @@ Hand-written entry for every public export in `crates/rig-tui/src/lib.rs` (pure 
 - Horizontal quick-filter chip (`All`, `AUR`, `Flatpak`, `Snap`, `Installed`, `Updates`, `NotInstalled`, `Explicit`, `Orphans`, `Foreign`, `Repo`).
 - Learn: [Filter chips](../learn/06-tui-and-theming.md#filter-chips).
 
+### `CleanCategoryId`
+- Selectable cleanup category inside the Maintenance / Clean overlay (`NativeCache`, `UninstalledCache`, `Orphans`, `AurCache`, `FlatpakUnused`, `RigCache`).
+- Learn: [TEA loop](../learn/06-tui-and-theming.md#tea-loop).
+
+### `CleanItemSummary`
+- Honest measured cleanup summary for one [`CleanCategoryId`](#cleancategoryid) (real bytes/counts or `None` when unmeasurable).
+- Learn: [TEA loop](../learn/06-tui-and-theming.md#tea-loop).
+
+### `CleanModalState`
+- Overlay state for the interactive Maintenance / Clean modal (opened via `c` inside Status).
+- Learn: [TEA loop](../learn/06-tui-and-theming.md#tea-loop).
+
+### `CleanReportSnapshot`
+- Read-only cleanup inspection payload rendered inside [`CleanModalState`](#cleanmodalstate).
+- Learn: [TEA loop](../learn/06-tui-and-theming.md#tea-loop).
+
 ### `ConfirmModalState`
 - Dry-run plan preview state including protected-target `CONFIRM` input.
 - Learn: [TEA loop](../learn/06-tui-and-theming.md#tea-loop).

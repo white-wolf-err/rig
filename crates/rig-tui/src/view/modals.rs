@@ -1865,7 +1865,141 @@ pub(super) fn render_status_modal(
         Line::from(vec![
             Span::styled("r", t.keycap_style(false)),
             Span::styled(" Refresh  ", t.muted_style()),
+            Span::styled("c", t.keycap_style(false)),
+            Span::styled(" Clean  ", t.muted_style()),
             Span::styled("S / Esc / q", t.keycap_style(false)),
+            Span::styled(" Close", t.muted_style()),
+        ]),
+    ];
+    Paragraph::new(footer_lines).render(sections[1], buf);
+}
+
+pub(super) fn render_clean_modal(
+    state: &AppState,
+    clean: &CleanModalState,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let popup = centered_rect(78, 22, area);
+    Clear.render(popup, buf);
+
+    let t = &state.theme;
+    let block = Block::default()
+        .title(Span::styled(
+            " Maintenance & Cleanup ",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(border_type(state))
+        .border_style(t.border_style(true))
+        .style(t.surface_style())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(2)])
+        .split(inner);
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if clean.loading && clean.report.is_none() {
+        let spinner = if state.reduced_motion {
+            state.icons.reduced_motion_busy
+        } else {
+            state.icons.spinner_frames[state.spinner_frame % state.icons.spinner_frames.len()]
+        };
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {spinner} "), Style::default().fg(t.info)),
+            Span::styled(
+                "Measuring caches, orphans, and reclaimable files...",
+                Style::default().fg(t.text),
+            ),
+        ]));
+    } else if let Some(err) = &clean.error {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!("{} {err}", state.icons.warning),
+            Style::default().fg(t.danger),
+        )));
+    } else if let Some(rep) = &clean.report {
+        for (idx, item) in rep.items.iter().enumerate() {
+            let is_sel = idx == clean.selected;
+            let is_checked = clean.checked.contains(&item.id);
+            let box_str = if !item.available {
+                "[-]"
+            } else if is_checked {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let size_str = match (item.reclaimable_bytes, item.exact_reclaimable) {
+                (Some(b), true) => format_bytes_iec(rig_core::ByteSize(b)),
+                (Some(b), false) => format!("{} dir", format_bytes_iec(rig_core::ByteSize(b))),
+                (None, _) => "unknown".to_owned(),
+            };
+            let size_col = format!(
+                "{size_str}{}",
+                item.item_count.map_or(String::new(), |c| format!(" ({c})"))
+            );
+            let root_tag = if item.needs_root { " root" } else { " user" };
+            let row_style = if is_sel {
+                t.selection_style()
+            } else if item.available {
+                Style::default().fg(t.text)
+            } else {
+                t.muted_style()
+            };
+            let size_color = if is_sel {
+                t.selection_fg
+            } else if item.available {
+                t.warning
+            } else {
+                t.text_muted
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {box_str} "), row_style),
+                Span::styled(format!("{:<28}", item.label), row_style),
+                Span::styled(format!("{size_col:<18}"), Style::default().fg(size_color)),
+                Span::styled(root_tag, if is_sel { row_style } else { t.muted_style() }),
+            ]));
+            if is_sel && let Some(ref note) = item.note {
+                lines.push(Line::from(vec![
+                    Span::styled("     ", t.muted_style()),
+                    Span::styled(note.clone(), t.muted_style()),
+                ]));
+            }
+        }
+        if let Some(ref sn) = rep.snap_note {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(sn.clone(), t.muted_style())));
+        }
+    }
+
+    Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .render(sections[0], buf);
+
+    let rule_ch = hrule_char(state);
+    let footer_lines = vec![
+        Line::from(Span::styled(
+            rule_ch.repeat(usize::from(sections[1].width)),
+            Style::default().fg(t.border),
+        )),
+        Line::from(vec![
+            Span::styled("Space", t.keycap_style(false)),
+            Span::styled(" Toggle  ", t.muted_style()),
+            Span::styled("a", t.keycap_style(false)),
+            Span::styled(" All  ", t.muted_style()),
+            Span::styled("Enter", t.keycap_style(false)),
+            Span::styled(" Clean  ", t.muted_style()),
+            Span::styled("r", t.keycap_style(false)),
+            Span::styled(" Refresh  ", t.muted_style()),
+            Span::styled("Esc", t.keycap_style(false)),
             Span::styled(" Close", t.muted_style()),
         ]),
     ];
