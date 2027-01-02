@@ -27,7 +27,7 @@ Learn concept: [Configuration types](../learn/02-domain-and-identity.md#configur
 | `ignore_missing_flatpak` | bool | `false` | Suppress the missing Flatpak prompt. |
 | `terminal_progress` | bool | `true` | Emit `OSC 9;4` progress indicators (cleared on exit and panic). |
 | `terminal_osc52` | bool | `true` | Emit `OSC 52` clipboard sequences for `y` / `Y`. |
-| `remove_flags` | `string[]` | `[]` | Extra backend-specific flags forwarded on removals. |
+| `remove_flags` | `string[]` | `[]` | Reserved: extra backend-specific flags for removals (parsed into config/state; not yet forwarded by backends). |
 | `default_exec_mode` | `non-interactive` \| `interactive` | `"non-interactive"` | Default execution mode for confirmed transactions. |
 | `scrollback_rows` | integer (`1000..=50000`) | `5000` | Clamped finalized rows retained per PTY transaction. |
 | `show_terminal_pane` | bool | `true` | Expand the live terminal pane by default while a command runs. |

@@ -896,3 +896,64 @@ fn rig_cli_extra_subcommand_variations_and_error_guards() {
         assert!(st.success(), "zsh -n failed on generated completion script");
     }
 }
+
+#[test]
+fn rig_export_json_round_trip_plain_mode_and_distro_mismatch_rejection() {
+    let env = IsolatedEnv::new();
+
+    // Legacy plain mode outputs raw package names (not JSON).
+    let plain = env.run(&["export", "--explicit", "--plain"]);
+    assert!(plain.status.success(), "stderr: {}", stderr_str(&plain));
+    let plain_out = stdout_str(&plain);
+    assert!(!plain_out.trim().is_empty());
+    assert!(!plain_out.trim_start().starts_with('{'));
+
+    // Default JSON manifest written atomically with -o round-trips into `rig install --dry-run`.
+    let out_path = env.tmp.path().join("export.json");
+    let exp = env.run(&["export", "--explicit", "-o", out_path.to_str().unwrap()]);
+    assert!(exp.status.success(), "stderr: {}", stderr_str(&exp));
+    let raw = fs::read_to_string(&out_path).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("valid export JSON");
+    assert_eq!(v["schema"], 1);
+    assert_eq!(v["format"], "rig-export");
+    assert_eq!(v["selection"]["explicit_only"], true);
+
+    let dry = env.run(&["install", "--dry-run", out_path.to_str().unwrap()]);
+    assert!(dry.status.success(), "stderr: {}", stderr_str(&dry));
+    assert!(stdout_str(&dry).contains("Export manifest install plan (dry-run)"));
+
+    // Interactive mode on non-TTY stdin fails cleanly instead of hanging.
+    let non_tty_i = env.run(&["export", "-i"]);
+    assert!(!non_tty_i.status.success());
+    assert!(stderr_str(&non_tty_i).contains("interactive terminal"));
+
+    // Manifest from a foreign distro family is rejected.
+    let wrong_family = if v["distro"]["family"] == "debian" {
+        ("fedora", "dnf")
+    } else {
+        ("debian", "apt")
+    };
+    let mut foreign = v.clone();
+    foreign["distro"]["id"] = serde_json::json!(wrong_family.0);
+    foreign["distro"]["family"] = serde_json::json!(wrong_family.0);
+    foreign["distro"]["native_backend"] = serde_json::json!(wrong_family.1);
+    let foreign_path = env.tmp.path().join("foreign.json");
+    fs::write(
+        &foreign_path,
+        serde_json::to_string_pretty(&foreign).unwrap(),
+    )
+    .unwrap();
+    let rejected = env.run(&["install", "--dry-run", foreign_path.to_str().unwrap()]);
+    assert!(!rejected.status.success());
+    assert!(stderr_str(&rejected).contains("Refusing to install export manifest"));
+
+    // Mixing manifest with another target is rejected.
+    let mixed = env.run(&[
+        "install",
+        "--dry-run",
+        out_path.to_str().unwrap(),
+        foreign_path.to_str().unwrap(),
+    ]);
+    assert!(!mixed.status.success());
+    assert!(stderr_str(&mixed).contains("single export manifest"));
+}

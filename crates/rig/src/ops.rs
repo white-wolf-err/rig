@@ -18,7 +18,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog_service::{
-    HostBackends, TargetRoute, classify_target_route, empty_prefix_error, load_or_sync_catalog,
+    HostBackends, TargetRoute, classify_target_route, empty_prefix_error,
 };
 use crate::cli::ConfigCommand;
 use crate::cli_style::{
@@ -30,13 +30,22 @@ use crate::config_io::{load_config, save_aur_helper_preference};
 use crate::paths::AppPaths;
 
 const DEFAULT_CONFIG_TEMPLATE: &str = r#"# rig configuration file
+# Run `rig config check` after editing. Unknown or invalid keys fall back to defaults with a warning.
+# See docs/reference/config.md and docs/reference/keybindings.md for full details.
+
 [general]
 # Built-in themes: terminal, tokyo-night, catppuccin-mocha, gruvbox-dark, nord, rose-pine, kanagawa-wave
+# Or drop a custom <name>.toml under $XDG_CONFIG_HOME/rig/themes/ and set theme = "<name>".
 theme = "terminal"
+# Color output mode: auto | always | never (overridden by --color)
 color = "auto"
+# Icon glyph set: auto | ascii | unicode | nerd (`auto` never picks nerd)
 icons = "auto"
+# Disable spinners and animations (also controlled by NO_MOTION / REDUCED_MOTION)
 reduced_motion = false
+# Privilege escalator policy: auto | sudo | doas
 privilege_escalator = "auto"
+# Password prompt path: pty | socket
 sudo_askpass_mode = "pty"
 # Opt-in non-interactive `sudo -n -v` keepalive during long mixed builds (never stores passwords)
 sudo_loop = false
@@ -44,9 +53,10 @@ sudo_loop = false
 aur_helper = "auto"
 # Per-source catalog lookup policy: cached | live
 aur_fetch_policy = "cached"
+# Preload the AUR catalog automatically after TUI startup on Arch hosts
 aur_eager_preload = false
 flatpak_fetch_policy = "cached"
-# Default scope for Flatpak installs: user | system
+# Default scope for Flatpak installs when unspecified: user | system
 flatpak_default_scope = "user"
 snap_fetch_policy = "cached"
 # Freshness window (hours) for AUR/Flatpak catalog caches (1..=720)
@@ -55,21 +65,46 @@ cache_ttl_hours = 24
 pkgbuild_review = false
 ignore_missing_aur_helper = false
 ignore_missing_flatpak = false
+# Emit OSC 9;4 terminal progress sequences (cleared on exit and panic)
 terminal_progress = true
+# Emit OSC 52 clipboard sequences for y / Y
 terminal_osc52 = true
+# Reserved: extra backend-specific flags for removals (parsed into config/state; not yet forwarded by backends)
+remove_flags = []
+# Default execution mode for confirmed transactions: non-interactive | interactive
+default_exec_mode = "non-interactive"
+# Finalized PTY scrollback rows retained per transaction (1000..=50000)
 scrollback_rows = 5000
+# Expand the live terminal pane by default while a command runs
+show_terminal_pane = true
+# Reserved compatibility flag for Omarchy systems
+omarchy_guard_bypass = false
 
 [search]
+# Case-insensitive matching unless query contains uppercase letters
 smart_case = true
+# Fold Latin diacritics during fuzzy matching
 normalize_latin = true
 
 [updates]
 # Update-check schedule: off | weekly | twice-weekly | daily | "<systemd OnCalendar>"
 schedule = "off"
+# Send desktop notification (notify-send) when updates are found
 notify = true
+# Refresh user-owned .rkyv caches during scheduled update checks
 refresh_cache = true
+# Run optional pre-/post-update checklist (news, .pacnew/.rpmnew, orphans, reboot status)
 guided_checklist = true
+# Warm stale user-owned caches asynchronously after TUI startup
 background_warmup = false
+
+[keys]
+# Override any TUI binding using action names from `docs/reference/keybindings.md`, for example:
+# focus_search = "/"
+# open_settings = ","
+# toggle_detail = "d"
+# cycle_theme = "t"
+# reload_config = "R"
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1370,35 +1405,6 @@ pub fn run_cli_owns(backends: &HostBackends, target_path: &str) -> color_eyre::R
     Ok(status.code().unwrap_or(1))
 }
 
-/// Exports sorted installed (or explicit-only) package names one per line (`U-07`).
-pub async fn run_cli_export(
-    backends: &HostBackends,
-    cache_file: Option<&Path>,
-    distro: &str,
-    explicit_only: bool,
-) -> color_eyre::Result<()> {
-    let Some(primary) = backends.primary_backend() else {
-        return Err(color_eyre::eyre::eyre!("No supported backend available"));
-    };
-    let cancel = CancellationToken::new();
-    let stamps = backends.primary_source_stamps();
-    let catalog =
-        load_or_sync_catalog(primary.as_ref(), stamps, cache_file, distro, &cancel).await?;
-    let mut names: Vec<&str> = catalog
-        .packages
-        .iter()
-        .filter(|p| p.installed && (!explicit_only || p.explicit))
-        .map(|p| p.key.name.as_str())
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    let mut out = io::stdout().lock();
-    for n in names {
-        let _ = writeln!(out, "{n}");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1438,10 +1444,16 @@ mod tests {
 
     #[test]
     fn default_config_template_parses_cleanly() {
-        let parsed: Config = toml::from_str(DEFAULT_CONFIG_TEMPLATE).expect("valid template");
-        assert_eq!(parsed.general.aur_helper, AurHelperMode::Auto);
-        assert!(parsed.general.terminal_progress);
-        assert!(parsed.general.terminal_osc52);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, DEFAULT_CONFIG_TEMPLATE).unwrap();
+        let loaded = load_config(Some(&path));
+        assert!(
+            loaded.warning.is_none(),
+            "unexpected config warning: {:?}",
+            loaded.warning
+        );
+        assert_eq!(loaded.config, Config::default());
     }
 
     #[test]

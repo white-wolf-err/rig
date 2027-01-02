@@ -2,6 +2,24 @@
 
 All notable changes to `rig` are documented in this file.
 
+## 1.4.0 — 2027-01-02
+
+### Added
+- **Structured JSON export manifests (`rig export`):** Exports explicit-only installed packages by default as a `rig-export` (`schema: 1`) JSON manifest containing distro metadata (`id`, `id_like`, `family`, `native_backend`), selection metadata, honest `notes`, and categorized buckets (`native`, `aur`, `flatpak` keeping `system`/`user` scope and origin remote without runtimes, `snap`, tracked local `local_apps` AppImages/tarballs with `source_path` and `sha256`, and non-repo `manual` packages). Supports `--explicit`, `--include-deps` (`--deps`), `--no-aur`, `--no-flatpak`, `--no-snap`, `--no-local-apps`, `--json`, legacy one-name-per-line `--plain`, atomic `-o` / `--output`, and `-i` / `--interactive` (plus automatic stderr prompts in a TTY when no selection flags are given; non-TTY `-i` exits cleanly with an error).
+- **Manifest import (`rig install <path.json>`):** Validates schema, format, regular-file/`<= 16 MiB` limits, and package identifiers (rejecting flag injection, whitespace, slashes, and control characters). Enforces distro-family compatibility (refusing cross-family imports like `debian` ↔ `arch` ↔ `fedora`, while allowing same-family imports like `cachyos` ↔ `arch` with a note and repo remapping; cross-distro Flatpak-only manifests remain portable). Skips already-installed items, never auto-adds missing Flatpak remotes or helpers, executes automatable items through `rig`'s existing transaction pipeline (preserving exact Flatpak `system`/`user` scope), and prints a **Manual install required** summary before and after execution. Rejects mixing a manifest with other arguments.
+- **Synced `rig config init` template:** Updated `DEFAULT_CONFIG_TEMPLATE` in `crates/rig/src/ops.rs` to cover every key in `rig-core::Config` (all 24 `[general]` keys, `[search]`, `[updates]`, and a commented `[keys]` block) and strengthened `default_config_template_parses_cleanly` to assert zero unknown-key warnings and exact equality with `Config::default()`.
+
+### Fixed
+- **Honest `dnf` export behavior:** When `dnf` has no per-package `explicit` flags populated, `rig export` exports all installed native packages, sets `selection.explicit_only = false`, and records an explicit note instead of silently returning an empty list.
+- **Honest `remove_flags` documentation:** Clarified in `DEFAULT_CONFIG_TEMPLATE` and `docs/reference/config.md` that `remove_flags` is currently reserved (parsed into config/state, not yet forwarded to backend remove commands).
+- **Shell completion parity:** Updated `rig __complete` flag candidates for `export` (with distro-aware `--no-aur` / `--no-flatpak` gating).
+
+### Notes on verification
+- Passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`384` passed, `0` failed), `cargo test --doc --workspace`, `python3 scripts/check-docs.py`, the CI honesty & safety source gate, `cargo deny check`, `cargo audit`, and static `x86_64-unknown-linux-musl` build/install/purity checks (`DEMO DATA: 0`, `/home/atomic: 0`).
+- Live verified read-only on host CachyOS: `rig export --explicit -o ...` (`native: 270 · aur: 12 · flatpak: 5`), `rig install --dry-run` (`skipped: 287 already installed`, `to install: 0`), and cross-family `debian`/`apt` manifest rejection.
+- Not run live: mutating `rig install <export.json>` against missing packages on a fresh VM/container, and live interactive TTY prompt walkthrough for `rig export`.
+- Remaining unverified item: live `snapd` PTY/CLI capture (`// UNVERIFIED:` markers remain in `snap.rs` and `clean.rs`).
+
 ## 1.3.1 — 2027-01-02
 
 ### Fixed

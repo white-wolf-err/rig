@@ -1188,6 +1188,11 @@ pub fn update_local_app(
     Ok(0)
 }
 
+pub(crate) fn tracked_local_apps(app_paths: &AppPaths) -> Result<Vec<LocalAppRecord>, String> {
+    let data_dir = apps_data_dir(app_paths)?;
+    Ok(load_registry(&data_dir)?.apps)
+}
+
 pub fn list_local_apps(app_paths: &AppPaths, json_out: bool) -> color_eyre::Result<i32> {
     let data_dir = apps_data_dir(app_paths).map_err(|e| color_eyre::eyre::eyre!(e))?;
     let reg = load_registry(&data_dir).map_err(|e| color_eyre::eyre::eyre!(e))?;

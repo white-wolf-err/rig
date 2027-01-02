@@ -62,6 +62,8 @@ Show full metadata for `name`, `repo/name`, `aur/name`, or a Flatpak app ID.
 rig install [--aur | --flatpak | --all] [--dry-run] [--yes] <packages...>
 ```
 
+Also accepts local package paths (`.deb`, `.rpm`, `.pkg.tar.zst`, `PKGBUILD`, `.flatpak`, `.flatpakref`, `.AppImage`, tarballs) and exported JSON manifests (`rig export` `.json` files — rejects manifests from a different distro family, skips already-installed packages, and reports local apps / missing backends / unresolved packages for manual install).
+
 Compute and print a [Transaction Plan](../learn/04-backends-and-safety.md#transactions-plans-and-reconciliation) (showing `(system)`/`(user)` scope for Flatpak targets), prompt `[Y/n]` (unless `--yes`), and execute through the [PTY Engine](../learn/03-execution-engine.md#pty-engine). Explicit `aur/`, `flatpak/`, `snap/`, and reverse-DNS Flatpak IDs auto-route without `--all`, and Arch official + AUR targets chain in one PTY to reuse `sudo`'s per-TTY ticket. Bare empty prefixes (`aur/`, `flatpak/`, `snap/`) exit `2`. Pass `-` to read package names from stdin. Local package and archive paths (`.deb`, `.rpm`, `.pkg.tar.{zst,xz,gz}`, `PKGBUILD` / `*.pkgbuild` / directory containing `PKGBUILD`, `.flatpak`, `.flatpakref`, `.AppImage`, `.tar.{gz,xz,zst,bz2}`) auto-route to their matching host backend (with PKGBUILD review and askpass-scrubbed `makepkg -si --needed` as unprivileged user) or to `rig app` for user-only AppImages and tarballs. Do not mix local paths and repo names in one invocation.
 
 ### `remove`
@@ -188,10 +190,10 @@ Print which installed package owns `<path>`.
 ### `export`
 
 ```text
-rig export [--explicit]
+rig export [--explicit | --include-deps] [--no-aur] [--no-flatpak] [--no-snap] [--no-local-apps] [--json | --plain] [-o <path>] [-i]
 ```
 
-Print installed package names, one per line (`--explicit` limits to explicitly installed packages).
+Export installed packages as a structured JSON manifest (`schema: 1`, `format: "rig-export"`) that `rig install <path.json>` can apply on a matching distro family. Defaults to explicitly installed packages only, prompts interactively on a terminal when no selection flags are given (or with `-i` / `--interactive`), writes atomically when `-o` / `--output` is set, and keeps legacy one-name-per-line output under `--plain`. Tracks native repo packages, Arch AUR/foreign packages, Flatpak apps (preserving `system`/`user` scope and origin remote), Snap packages, tracked local AppImages/tarballs (for manual install reporting), and non-repo local packages.
 
 ### `history`
 

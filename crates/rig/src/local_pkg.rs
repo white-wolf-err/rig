@@ -32,6 +32,7 @@ pub enum LocalTargetKind {
     FlatpakRef,
     AppImage,
     Tarball,
+    ExportManifest,
 }
 
 impl LocalTargetKind {
@@ -46,6 +47,7 @@ impl LocalTargetKind {
             Self::FlatpakRef => "flatpakref",
             Self::AppImage => "appimage",
             Self::Tarball => "tarball",
+            Self::ExportManifest => "export-manifest",
         }
     }
 }
@@ -92,6 +94,9 @@ pub fn classify_local_target(raw: &str) -> Option<LocalTargetKind> {
     }
     if lower.ends_with(".flatpakref") {
         return Some(LocalTargetKind::FlatpakRef);
+    }
+    if lower.ends_with(".json") {
+        return Some(LocalTargetKind::ExportManifest);
     }
     match local_apps::detect_local_app_kind(path) {
         Some(LocalAppKind::AppImage) => Some(LocalTargetKind::AppImage),
@@ -651,7 +656,9 @@ pub async fn install_local_target(
             clear_active_run_marker(state_dir);
             rc
         }
-        LocalTargetKind::AppImage | LocalTargetKind::Tarball => unreachable!(),
+        LocalTargetKind::AppImage | LocalTargetKind::Tarball | LocalTargetKind::ExportManifest => {
+            unreachable!()
+        }
     };
 
     record_tx_history(
@@ -824,6 +831,7 @@ mod tests {
         assert_eq!(LocalTargetKind::FlatpakRef.as_str(), "flatpakref");
         assert_eq!(LocalTargetKind::AppImage.as_str(), "appimage");
         assert_eq!(LocalTargetKind::Tarball.as_str(), "tarball");
+        assert_eq!(LocalTargetKind::ExportManifest.as_str(), "export-manifest");
 
         for (p, exp) in [
             ("./pkg.pkg.tar.xz", Some(LocalTargetKind::ArchPkg)),
@@ -832,6 +840,7 @@ mod tests {
             ("./app.txz", Some(LocalTargetKind::Tarball)),
             ("./app.tzst", Some(LocalTargetKind::Tarball)),
             ("./app.tar", Some(LocalTargetKind::Tarball)),
+            ("./backup.json", Some(LocalTargetKind::ExportManifest)),
             ("./app.unknown", None),
         ] {
             assert_eq!(classify_local_target(p), exp, "path {p}");

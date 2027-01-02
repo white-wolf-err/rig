@@ -331,6 +331,10 @@ pub fn build_cli_command(
             .mut_arg("flatpak", |a| a.hide(hide_flatpak))
             .mut_arg("keep", |a| a.hide(hide_aur))
     });
+    cmd = cmd.mut_subcommand("export", |sc| {
+        sc.mut_arg("no_aur", |a| a.hide(hide_aur))
+            .mut_arg("no_flatpak", |a| a.hide(hide_flatpak))
+    });
     restyle_command_tree(cmd, styled_help, true)
 }
 
@@ -767,11 +771,38 @@ pub enum Commands {
         /// File path to query
         path: String,
     },
-    /// Export installed package names (one per line)
+    /// Export installed packages (explicit-only JSON manifest by default; `--plain` for raw names)
     Export {
-        /// Only explicitly installed packages
+        /// Export only explicitly installed packages (default unless `--include-deps` is set)
         #[arg(long)]
         explicit: bool,
+        /// Include dependencies alongside explicitly installed packages
+        #[arg(long, alias = "deps", conflicts_with = "explicit")]
+        include_deps: bool,
+        /// Omit AUR / foreign packages from JSON export
+        #[arg(long)]
+        no_aur: bool,
+        /// Omit Flatpak apps from JSON export
+        #[arg(long)]
+        no_flatpak: bool,
+        /// Omit Snap packages from JSON export
+        #[arg(long)]
+        no_snap: bool,
+        /// Omit tracked local AppImages and tarballs from JSON export
+        #[arg(long)]
+        no_local_apps: bool,
+        /// Emit structured JSON manifest (default; accepted explicitly for scripts)
+        #[arg(long, conflicts_with = "plain")]
+        json: bool,
+        /// Legacy plain-text output: sorted package names one per line
+        #[arg(long, conflicts_with = "json")]
+        plain: bool,
+        /// Write export output atomically to a file instead of stdout
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        /// Ask interactively which package categories to include
+        #[arg(short = 'i', long)]
+        interactive: bool,
     },
     /// Show recent transactions recorded by rig
     History {

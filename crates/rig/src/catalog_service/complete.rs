@@ -903,7 +903,26 @@ fn emit_matching_flags<W: Write>(
             f
         }
         "app" => vec!["--json", "--dry-run", "--yes", "--help"],
-        "export" => vec!["--explicit", "--help"],
+        "export" => {
+            let mut f = vec![
+                "--explicit",
+                "--include-deps",
+                "--no-snap",
+                "--no-local-apps",
+                "--json",
+                "--plain",
+                "--output",
+                "--interactive",
+                "--help",
+            ];
+            if is_arch {
+                f.push("--no-aur");
+            }
+            if has_flatpak {
+                f.push("--no-flatpak");
+            }
+            f
+        }
         "config" => vec!["--force", "--help"],
         _ => {
             let mut f = Vec::new();

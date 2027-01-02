@@ -6,6 +6,7 @@ mod cli;
 mod cli_style;
 mod config_io;
 mod doctor;
+mod export;
 mod local_apps;
 mod local_pkg;
 mod multi_source;
@@ -732,6 +733,15 @@ async fn async_main(
                 std::process::exit(2);
             }
             if !local_targets.is_empty() {
+                let has_manifest = local_targets
+                    .iter()
+                    .any(|(_, k)| *k == local_pkg::LocalTargetKind::ExportManifest);
+                if has_manifest && local_targets.len() != 1 {
+                    eprintln_error(
+                        "Pass a single export manifest JSON file to 'rig install' without mixing other local files.",
+                    );
+                    std::process::exit(2);
+                }
                 let _lock = match (!dry_run)
                     .then_some(app_paths.lock_file.as_deref())
                     .flatten()
@@ -739,6 +749,26 @@ async fn async_main(
                     Some(path) => Some(InstanceLock::try_acquire(path)?),
                     None => None,
                 };
+                if has_manifest {
+                    let (manifest_path, _) = local_targets[0];
+                    let opts = CliTxOpts {
+                        dry_run,
+                        yes,
+                        no_color: theme.monochrome,
+                        aur_scoped: host_backends.aur_scoped || aur_only,
+                    };
+                    let rc = export::install_export_manifest(
+                        Path::new(manifest_path),
+                        &host_backends,
+                        &cfg,
+                        &app_paths,
+                        &distro,
+                        opts,
+                    )
+                    .await?;
+                    drop(_log_guard);
+                    std::process::exit(rc);
+                }
                 let mut final_code = 0i32;
                 for (raw_path, kind) in local_targets {
                     let rc = local_pkg::install_local_target(
@@ -1492,12 +1522,33 @@ async fn async_main(
             let code = ops::run_cli_owns(&host_backends, &path)?;
             std::process::exit(code);
         }
-        Some(Commands::Export { explicit }) => {
-            ops::run_cli_export(
+        Some(Commands::Export {
+            explicit,
+            include_deps,
+            no_aur,
+            no_flatpak,
+            no_snap,
+            no_local_apps,
+            json: _,
+            plain,
+            output,
+            interactive,
+        }) => {
+            export::run_cli_export_command(
                 &host_backends,
-                app_paths.cache_file.as_deref(),
+                &app_paths,
                 &distro,
-                explicit,
+                export::ExportCliOpts {
+                    explicit,
+                    include_deps,
+                    no_aur,
+                    no_flatpak,
+                    no_snap,
+                    no_local_apps,
+                    plain,
+                    output,
+                    interactive,
+                },
             )
             .await?;
             return Ok(());
