@@ -993,19 +993,22 @@ mod tests {
             ))),
             ..empty.clone()
         };
-        assert_eq!(
-            install_local_target(
-                deb.to_str().unwrap(),
-                LocalTargetKind::Deb,
-                &with_apt,
-                &cfg,
-                &app_paths,
-                opts
-            )
-            .await
-            .unwrap(),
-            0
-        );
+        let deb_rc = install_local_target(
+            deb.to_str().unwrap(),
+            LocalTargetKind::Deb,
+            &with_apt,
+            &cfg,
+            &app_paths,
+            opts,
+        )
+        .await
+        .unwrap();
+        if find_in_path("apt-get").is_some() {
+            // On Debian/Ubuntu hosts (including CI), real apt-get -s rejects the 4-byte dummy .deb.
+            assert_ne!(deb_rc, 0);
+        } else {
+            assert_eq!(deb_rc, 0);
+        }
 
         let with_dnf = HostBackends {
             dnf: Some(Arc::new(rig_backends::DnfBackend::new(
