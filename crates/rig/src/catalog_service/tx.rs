@@ -1580,3 +1580,201 @@ pub async fn run_cli_non_arch_tx(
     crate::ops::clear_active_run_marker(state_dir);
     Ok(CliTxOutcome::ran(exit_code))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tx_outcome_marker_label_quoting_and_prompt_helpers_cover_edge_cases() {
+        assert_eq!(
+            CliTxOutcome::skipped(1),
+            CliTxOutcome {
+                exit_code: 1,
+                executed: false
+            }
+        );
+        assert_eq!(
+            CliTxOutcome::ran(0),
+            CliTxOutcome {
+                exit_code: 0,
+                executed: true
+            }
+        );
+
+        let k = |n: &str| PkgKey::new(BackendId::Arch, "extra", PkgScope::System, n);
+        assert_eq!(format_plan_marker_label(&TxPlan::default()), "transaction");
+        assert_eq!(
+            format_plan_marker_label(&TxPlan {
+                to_install: vec![k("rg")],
+                to_upgrade: vec![k("fd"), k("rg")],
+                to_remove: vec![k("ag")],
+                ..TxPlan::default()
+            }),
+            "install+upgrade+remove ag fd rg"
+        );
+        assert_eq!(
+            format_plan_marker_label(&TxPlan {
+                to_install: vec![k("rg")],
+                ..TxPlan::default()
+            }),
+            "install rg"
+        );
+
+        assert!(should_use_interactive_pty(
+            EscalatorKind::Doas,
+            AskpassMode::Socket
+        ));
+        assert!(should_use_interactive_pty(
+            EscalatorKind::Sudo,
+            AskpassMode::Pty
+        ));
+        assert!(!should_use_interactive_pty(
+            EscalatorKind::Sudo,
+            AskpassMode::Socket
+        ));
+
+        assert_eq!(posix_single_quote("simple"), "'simple'");
+        assert_eq!(posix_single_quote("a'b"), "'a'\\''b'");
+        assert_eq!(posix_single_quote("$(id) `x`"), "'$(id) `x`'");
+
+        assert_eq!(
+            suffix_prefix_overlap(
+                &["a".to_owned(), "b".to_owned(), "c".to_owned()],
+                &["b".to_owned(), "c".to_owned(), "d".to_owned()]
+            ),
+            2
+        );
+        assert_eq!(suffix_prefix_overlap(&[], &["a".to_owned()]), 0);
+
+        assert!(is_progress_redraw_pair(
+            "[1/1] figlet 10%",
+            "[1/1] figlet 55%"
+        ));
+        assert!(!is_progress_redraw_pair("Installing a", "Removing b"));
+        assert!(is_incomplete_progress_bar(
+            "(0/1) checking keys [C o o] 12%"
+        ));
+        assert!(!is_incomplete_progress_bar(
+            "(1/1) checking keys [-----] 100%"
+        ));
+
+        assert!(looks_like_interactive_prompt("[sudo] password for user:"));
+        assert!(looks_like_interactive_prompt("Proceed? [Y/n]"));
+        assert!(!looks_like_interactive_prompt("Installing figlet..."));
+
+        assert_eq!(format_keys(&[k("rg"), k("fd")]), "extra/rg, extra/fd");
+
+        print_no_changes_message(
+            None,
+            &TxRequest {
+                upgrade: true,
+                ..TxRequest::default()
+            },
+            true,
+        );
+        print_no_changes_message(None, &TxRequest::default(), true);
+        print_recovery_hint(BackendId::Arch, &["unrelated error".to_owned()], true);
+    }
+
+    #[tokio::test]
+    async fn run_pty_streaming_executes_real_shell_and_captures_exit_and_tail() {
+        let ok_spec = PtyCommandSpec::new("/bin/sh")
+            .args(["-c", "echo rig-pty-ok; exit 0"])
+            .size(80, 24);
+        let ok_handle = PtyHandle::spawn(ok_spec).expect("spawn ok pty");
+        let (rc, tail) = run_pty_streaming_with_tail_mode(ok_handle, false, None, false)
+            .await
+            .expect("pty ok");
+        assert_eq!(rc, 0);
+        assert!(tail.iter().any(|l| l.contains("rig-pty-ok")));
+
+        let fail_spec = PtyCommandSpec::new("/bin/sh")
+            .args(["-c", "echo rig-pty-fail >&2; exit 7"])
+            .size(80, 24);
+        let fail_handle = PtyHandle::spawn(fail_spec).expect("spawn fail pty");
+        let (rc, tail) = run_pty_streaming_with_tail_mode(fail_handle, false, None, false)
+            .await
+            .expect("pty fail");
+        assert_eq!(rc, 7);
+        assert!(tail.iter().any(|l| l.contains("rig-pty-fail")));
+    }
+
+    #[tokio::test]
+    async fn run_cli_non_arch_tx_handles_dry_run_noop_and_missing_pkg_with_mock_apk() {
+        let tmp = TempDir::new().unwrap();
+        let apk_bin = tmp.path().join("apk");
+        std::fs::write(
+            &apk_bin,
+            r#"#!/bin/sh
+if [ "$1" = "add" ] && [ "$2" = "--simulate" ]; then
+  for a in "$@"; do
+    if [ "$a" = "missing-pkg" ]; then
+      echo "ERROR: unable to select packages: missing-pkg" >&2
+      exit 1
+    fi
+  done
+  echo "(1/1) Installing figlet (2.2.5-r0)"
+  exit 0
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&apk_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let apk = rig_backends::ApkBackend::new(rig_backends::ApkBackendConfig {
+            apk_bin,
+            lock_path: tmp.path().join("apk.lock"),
+            extra_protected: Vec::new(),
+        });
+        let opts = CliTxOpts {
+            dry_run: true,
+            yes: true,
+            no_color: true,
+            aur_scoped: false,
+        };
+        let cfg = Config::default();
+
+        let ok = run_cli_non_arch_tx(
+            &apk,
+            None,
+            None,
+            &cfg,
+            TxRequest {
+                install: vec![PkgKey::new(
+                    BackendId::Apk,
+                    "apk",
+                    PkgScope::System,
+                    "figlet",
+                )],
+                remove: Vec::new(),
+                upgrade: false,
+            },
+            opts,
+        )
+        .await
+        .expect("dry run");
+        assert_eq!(ok, CliTxOutcome::skipped(0));
+
+        let err = run_cli_non_arch_tx(
+            &apk,
+            None,
+            None,
+            &cfg,
+            TxRequest {
+                install: vec![PkgKey::new(
+                    BackendId::Apk,
+                    "apk",
+                    PkgScope::System,
+                    "missing-pkg",
+                )],
+                remove: Vec::new(),
+                upgrade: false,
+            },
+            opts,
+        )
+        .await
+        .expect("missing pkg");
+        assert_eq!(err, CliTxOutcome::skipped(1));
+    }
+}

@@ -2215,4 +2215,645 @@ mod tests {
         ];
         assert!(pick_same_native_exact_match("figlet", &diff_names).is_none());
     }
+
+    #[test]
+    fn format_source_tag_and_completion_variants_cover_all_sources() {
+        assert_eq!(
+            format_source_tag(&PkgKey::new(
+                BackendId::Aur,
+                "aur",
+                PkgScope::System,
+                "paru"
+            )),
+            "aur/paru"
+        );
+        assert_eq!(
+            format_source_tag(&PkgKey::new(
+                BackendId::Flatpak,
+                "flathub",
+                PkgScope::User,
+                "org.app"
+            )),
+            "flathub/org.app [user]"
+        );
+        assert_eq!(
+            format_source_tag(&PkgKey::new(
+                BackendId::Flatpak,
+                "",
+                PkgScope::System,
+                "org.app"
+            )),
+            "flatpak/org.app"
+        );
+        assert_eq!(
+            format_source_tag(&PkgKey::new(
+                BackendId::Snap,
+                "snap",
+                PkgScope::System,
+                "nvim"
+            )),
+            "snap/nvim"
+        );
+        assert_eq!(
+            format_source_tag(&PkgKey::new(BackendId::Arch, "", PkgScope::System, "bash")),
+            "bash"
+        );
+        assert_eq!(
+            format_source_tag(&PkgKey::new(
+                BackendId::Arch,
+                "core",
+                PkgScope::System,
+                "bash"
+            )),
+            "core/bash"
+        );
+        // Arch-only zsh completion without Flatpak.
+        let arch_no_fp = render_zsh_completion(true, false);
+        assert!(arch_no_fp.contains("--aur"));
+        assert!(!arch_no_fp.contains("--flatpak"));
+        // Verify prerequisite probe never panics.
+        let _ = validate_aur_helper_git_prereqs();
+        let _ = is_pkg_in_pacman_repo("nonexistent-rig-pkg-xyz");
+    }
+
+    #[test]
+    fn completion_script_variants_and_search_catalog_sync_and_prompt_pick() {
+        for is_arch in [false, true] {
+            for has_fp in [false, true] {
+                let zsh = completion_script(CompletionShell::Zsh, is_arch, has_fp);
+                assert!(zsh.starts_with("#compdef rig"));
+                if is_arch {
+                    assert!(zsh.contains("--aur"));
+                } else {
+                    assert!(!zsh.contains("--aur"));
+                }
+                if has_fp {
+                    assert!(zsh.contains("--flatpak"));
+                } else {
+                    assert!(!zsh.contains("--flatpak"));
+                }
+                let bash = completion_script(CompletionShell::Bash, is_arch, has_fp);
+                assert!(bash.contains("_rig_completions"));
+                let fish = completion_script(CompletionShell::Fish, is_arch, has_fp);
+                assert!(fish.contains("__rig_complete_args"));
+            }
+        }
+
+        let cat = Catalog {
+            distro_id: "arch".into(),
+            packages: vec![
+                Package {
+                    key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+                    version: "14.1".into(),
+                    installed_version: None,
+                    desc: "fast grep".into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: false,
+                    explicit: false,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                },
+                Package {
+                    key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "fd"),
+                    version: "10.0".into(),
+                    installed_version: None,
+                    desc: "find replacement".into(),
+                    installed_size: None,
+                    download_size: None,
+                    installed: false,
+                    explicit: false,
+                    orphan: false,
+                    foreign: false,
+                    has_update: false,
+                },
+            ],
+            repo_counts: Vec::new(),
+        };
+        let hits = search_catalog_sync(&cat, SearchConfig::default(), "rip");
+        assert_eq!(hits[0].key.name, "ripgrep");
+        let all = search_catalog_sync(&cat, SearchConfig::default(), "");
+        assert_eq!(all.len(), 2);
+
+        // With --yes, ambiguous candidates return empty cleanly without prompting.
+        let picked = prompt_pick_candidates("rip", &cat.packages, true).unwrap();
+        assert!(picked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multi_source_search_info_and_install_all_work_with_mock_backends() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let mk_script = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let apk_bin = mk_script(
+            "apk",
+            r#"#!/bin/sh
+if [ "$1" = "list" ] && [ "$2" = "--no-network" ] && [ "$3" = "--installed" ]; then
+  echo "busybox-1.36.1-r0 x86_64 {busybox} (GPL-2.0) [installed]"
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "--no-network" ] && [ "$3" = "--available" ]; then
+  echo "busybox-1.36.1-r0 x86_64 {busybox} (GPL-2.0)"
+  echo "figlet-2.2.5-r0 x86_64 {figlet} (BSD)"
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "--no-network" ] && [ "$3" = "--upgradable" ]; then
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  for a in "$@"; do
+    if [ "$a" = "missing-all-xyz" ]; then
+      exit 1
+    fi
+  done
+  printf 'figlet-2.2.5-r0 description:\nASCII banners\n'
+  exit 0
+fi
+exit 0
+"#,
+        );
+        let fp_bin = mk_script(
+            "flatpak",
+            r#"#!/bin/sh
+if [ "$1" = "remotes" ]; then
+  printf 'flathub\tuser\n'
+  exit 0
+fi
+if [ "$1" = "search" ]; then
+  printf 'Calculator\tMath app\torg.gnome.Calculator\t46.0\tstable\tflathub\n'
+  exit 0
+fi
+if [ "$1" = "remote-info" ]; then
+  for a in "$@"; do
+    if [ "$a" = "missing-all-xyz" ]; then
+      exit 1
+    fi
+  done
+  printf 'Calculator - Math app\n            ID: org.gnome.Calculator\n       Version: 46.0\n Download Size: 1.5 MB\nInstalled Size: 4.0 MB\n'
+  exit 0
+fi
+if [ "$1" = "list" ]; then
+  exit 0
+fi
+exit 1
+"#,
+        );
+        let snap_bin = mk_script(
+            "snap",
+            r#"#!/bin/sh
+if [ "$1" = "find" ]; then
+  printf 'Name   Version  Publisher  Notes  Summary\nfiglet-s 1.0 pub - banner\n'
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  for a in "$@"; do
+    if [ "$a" = "missing-all-xyz" ]; then
+      exit 1
+    fi
+  done
+  printf 'name: figlet-s\nsummary: banner\npublisher: pub\n'
+  exit 0
+fi
+exit 1
+"#,
+        );
+
+        let apk = Arc::new(rig_backends::ApkBackend::new(
+            rig_backends::ApkBackendConfig {
+                apk_bin,
+                lock_path: tmp.path().join("apk.lock"),
+                extra_protected: Vec::new(),
+            },
+        ));
+        let fp = Arc::new(FlatpakBackend::new(rig_backends::FlatpakBackendConfig {
+            flatpak_bin: fp_bin,
+        }));
+        let snap = Arc::new(SnapBackend::new(rig_backends::SnapBackendConfig {
+            snap_bin,
+        }));
+        let cache_file = tmp.path().join("catalog-alpine.rkyv");
+        let stamps = vec![SourceStamp {
+            path: tmp.path().join("apk").display().to_string(),
+            size_bytes: 1,
+            mtime_secs: 1_700_000_000,
+            mtime_nanos: 0,
+            inode: 1,
+        }];
+
+        run_cli_all_search(
+            Some(apk.as_ref()),
+            None,
+            Some(&fp),
+            Some(&snap),
+            stamps.clone(),
+            Some(&cache_file),
+            "alpine",
+            SearchConfig::default(),
+            "figlet",
+        )
+        .await
+        .expect("all search");
+
+        // info --all: empty prefix errors, explicit flatpak/, snap/, combined search, and missing error.
+        assert!(
+            run_cli_info_all(
+                Some(apk.as_ref()),
+                None,
+                Some(&fp),
+                Some(&snap),
+                stamps.clone(),
+                Some(&cache_file),
+                "alpine",
+                "flatpak/"
+            )
+            .await
+            .is_err()
+        );
+        run_cli_info_all(
+            Some(apk.as_ref()),
+            None,
+            Some(&fp),
+            Some(&snap),
+            stamps.clone(),
+            Some(&cache_file),
+            "alpine",
+            "flatpak/org.gnome.Calculator",
+        )
+        .await
+        .expect("info flatpak/");
+        run_cli_info_all(
+            Some(apk.as_ref()),
+            None,
+            Some(&fp),
+            Some(&snap),
+            stamps.clone(),
+            Some(&cache_file),
+            "alpine",
+            "snap/figlet-s",
+        )
+        .await
+        .expect("info snap/");
+        run_cli_info_all(
+            Some(apk.as_ref()),
+            None,
+            Some(&fp),
+            Some(&snap),
+            stamps.clone(),
+            Some(&cache_file),
+            "alpine",
+            "figlet",
+        )
+        .await
+        .expect("info all combined");
+        assert!(
+            run_cli_info_all(
+                Some(apk.as_ref()),
+                None,
+                Some(&fp),
+                Some(&snap),
+                stamps.clone(),
+                Some(&cache_file),
+                "alpine",
+                "missing-all-xyz"
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            run_cli_info_all(
+                Some(apk.as_ref()),
+                None,
+                None,
+                None,
+                stamps.clone(),
+                Some(&cache_file),
+                "alpine",
+                "flatpak/org.gnome.Calculator"
+            )
+            .await
+            .is_err()
+        );
+
+        let backends = HostBackends {
+            arch: None,
+            aur: None,
+            apt: None,
+            dnf: None,
+            zypper: None,
+            apk: Some(apk),
+            flatpak: Some(fp),
+            snap: Some(snap),
+            aur_scoped: false,
+        };
+        // Dry-run install --all with empty prefix rejects cleanly, flatpak/ dry-run works.
+        assert!(
+            run_cli_install_all(
+                &backends,
+                stamps.clone(),
+                Some(&cache_file),
+                None,
+                "alpine",
+                &Config::default(),
+                &["aur/".to_owned()],
+                CliTxOpts {
+                    dry_run: true,
+                    yes: true,
+                    no_color: true,
+                    aur_scoped: false,
+                },
+            )
+            .await
+            .is_err()
+        );
+        let fp_dry = run_cli_install_all(
+            &backends,
+            stamps,
+            Some(&cache_file),
+            None,
+            "alpine",
+            &Config::default(),
+            &["flathub/org.gnome.Calculator".to_owned()],
+            CliTxOpts {
+                dry_run: true,
+                yes: true,
+                no_color: true,
+                aur_scoped: false,
+            },
+        )
+        .await
+        .expect("install --all dry-run");
+        assert_eq!(fp_dry.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn multi_source_list_aur_flatpak_remove_and_update_all_dry_runs_work() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let mk_script = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let apk_bin = mk_script(
+            "apk",
+            r#"#!/bin/sh
+if [ "$1" = "list" ]; then
+  for a in "$@"; do
+    case "$a" in
+      --installed) echo "busybox-1.36.1-r0 x86_64 {busybox} (GPL-2.0) [installed]"; exit 0 ;;
+      --available) echo "busybox-1.36.1-r0 x86_64 {busybox} (GPL-2.0)"; exit 0 ;;
+      --upgradable) exit 0 ;;
+    esac
+  done
+  exit 0
+fi
+if [ "$1" = "del" ] && [ "$2" = "--simulate" ]; then
+  echo "(1/1) Purging busybox (1.36.1-r0)"
+  exit 0
+fi
+if [ "$1" = "upgrade" ] && [ "$2" = "--simulate" ]; then
+  echo "OK: 10 MiB in 1 packages"
+  exit 0
+fi
+exit 0
+"#,
+        );
+        let pacman_bin = mk_script(
+            "pacman",
+            r#"#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    -Qm) echo "my-aur-pkg 1.0-1"; exit 0 ;;
+    -Qdtq) exit 1 ;;
+    -Qe|-Qeq) echo "my-aur-pkg"; exit 0 ;;
+    -Qi) exit 1 ;;
+  esac
+done
+exit 1
+"#,
+        );
+        let paru_bin = mk_script(
+            "paru",
+            r#"#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "missing-aur" ]; then
+    echo "error: package 'missing-aur' was not found" >&2
+    exit 1
+  fi
+done
+case "$1" in
+  -Qm) echo "my-aur-pkg 1.0-1"; exit 0 ;;
+  -Si)
+    cat <<'EOF'
+Repository      : aur
+Name            : my-aur-pkg
+Version         : 1.0-1
+Description     : Demo AUR package
+URL             : https://example.invalid
+EOF
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+        );
+        let fp_bin = mk_script(
+            "flatpak",
+            r#"#!/bin/sh
+if [ "$1" = "list" ]; then
+  printf 'org.gnome.Calc\tCalc\t46.0\tflathub\tuser\tCalculator\n'
+  exit 0
+fi
+if [ "$1" = "remotes" ]; then
+  printf 'flathub\tuser\n'
+  exit 0
+fi
+exit 0
+"#,
+        );
+        let snap_bin = mk_script(
+            "snap",
+            r#"#!/bin/sh
+if [ "$1" = "list" ]; then
+  printf 'Name Version Rev Tracking Publisher Notes\nvlc 3.0 1 stable pub -\n'
+  exit 0
+fi
+exit 0
+"#,
+        );
+
+        let apk = Arc::new(rig_backends::ApkBackend::new(
+            rig_backends::ApkBackendConfig {
+                apk_bin,
+                lock_path: tmp.path().join("apk.lock"),
+                extra_protected: Vec::new(),
+            },
+        ));
+        let aur = Arc::new(AurBackend::new(rig_backends::AurBackendConfig {
+            helper: rig_backends::AurHelperKind::Paru,
+            helper_bin: paru_bin,
+            pacman_bin,
+            lock_path: tmp.path().join("pacman.lck"),
+            extra_protected: Vec::new(),
+        }));
+        let fp = Arc::new(FlatpakBackend::new(rig_backends::FlatpakBackendConfig {
+            flatpak_bin: fp_bin,
+        }));
+        let snap = Arc::new(SnapBackend::new(rig_backends::SnapBackendConfig {
+            snap_bin,
+        }));
+        let cache_file = tmp.path().join("catalog-alpine.rkyv");
+        let stamps = vec![SourceStamp {
+            path: tmp.path().join("apk").display().to_string(),
+            size_bytes: 1,
+            mtime_secs: 1_700_000_000,
+            mtime_nanos: 0,
+            inode: 1,
+        }];
+
+        // run_cli_aur_list & run_cli_all_list (unfiltered and filtered).
+        run_cli_aur_list(&aur).await.expect("aur list");
+        run_cli_all_list(
+            Some(apk.as_ref()),
+            Some(&aur),
+            Some(&fp),
+            Some(&snap),
+            stamps.clone(),
+            Some(&cache_file),
+            "alpine",
+            CliListOpts {
+                installed: true,
+                updates: false,
+                orphans: false,
+                explicit: false,
+                foreign: false,
+            },
+        )
+        .await
+        .expect("all list");
+
+        // print_cached_aur_hit & run_cli_info_aur (live + not-found error).
+        print_cached_aur_hit(&CachedAurHit {
+            name: "my-aur-pkg".to_owned(),
+            version: "1.0-1".to_owned(),
+            desc: "Cached desc".to_owned(),
+            installed: true,
+        });
+        run_cli_info_aur(&aur, Some(&cache_file), "aur/my-aur-pkg")
+            .await
+            .expect("info aur");
+        assert!(
+            run_cli_info_aur(&aur, Some(&cache_file), "missing-aur")
+                .await
+                .is_err()
+        );
+
+        let dry = CliTxOpts {
+            dry_run: true,
+            yes: true,
+            no_color: true,
+            aur_scoped: false,
+        };
+        let cfg = Config::default();
+
+        // run_cli_flatpak_tx empty no-op and remove dry-run.
+        let noop = run_cli_flatpak_tx(&fp, None, &cfg, TxRequest::default(), dry)
+            .await
+            .expect("flatpak noop");
+        assert_eq!(noop, CliTxOutcome::skipped(0));
+        let rm_fp = run_cli_flatpak_tx(
+            &fp,
+            None,
+            &cfg,
+            TxRequest {
+                install: Vec::new(),
+                remove: vec![PkgKey::new(
+                    BackendId::Flatpak,
+                    "flathub",
+                    PkgScope::User,
+                    "org.gnome.Calc",
+                )],
+                upgrade: false,
+            },
+            dry,
+        )
+        .await
+        .expect("flatpak remove dry-run");
+        assert_eq!(rm_fp, CliTxOutcome::skipped(0));
+
+        let backends = HostBackends {
+            arch: None,
+            aur: Some(aur),
+            apt: None,
+            dnf: None,
+            zypper: None,
+            apk: Some(apk),
+            flatpak: Some(fp),
+            snap: Some(snap),
+            aur_scoped: false,
+        };
+        let upd = run_cli_update_all(&backends, Some(&cache_file), None, "alpine", &cfg, dry)
+            .await
+            .expect("update all dry-run");
+        assert_eq!(upd, CliTxOutcome::skipped(0));
+
+        let rm_all = run_cli_remove_all(
+            &backends,
+            stamps.clone(),
+            Some(&cache_file),
+            None,
+            "alpine",
+            &cfg,
+            &[
+                "busybox".to_owned(),
+                "flatpak/org.gnome.Calc".to_owned(),
+                "snap/vlc".to_owned(),
+            ],
+            dry,
+        )
+        .await
+        .expect("remove all dry-run");
+        assert_eq!(rm_all, CliTxOutcome::skipped(0));
+
+        let empty_backends = HostBackends {
+            arch: None,
+            aur: None,
+            apt: None,
+            dnf: None,
+            zypper: None,
+            apk: None,
+            flatpak: None,
+            snap: None,
+            aur_scoped: false,
+        };
+        assert!(
+            run_cli_remove_all(
+                &empty_backends,
+                stamps,
+                Some(&cache_file),
+                None,
+                "alpine",
+                &cfg,
+                &["flatpak/org.gnome.Calc".to_owned()],
+                dry,
+            )
+            .await
+            .is_err()
+        );
+    }
 }

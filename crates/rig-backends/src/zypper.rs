@@ -707,4 +707,224 @@ exit 1
             let _ = zypper_info_not_found(&s);
         }
     }
+
+    #[tokio::test]
+    async fn zypper_backend_exercises_detect_inspect_plan_build_and_protected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = dir.path().join("zypper");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "zypper 1.14.103"
+  exit 0
+fi
+if [ "$3" = "info" ]; then
+  if [ "$5" = "missing-pkg" ]; then
+    echo "package 'missing-pkg' not found."
+    exit 0
+  fi
+  cat <<'EOF'
+Repository     : repo-oss
+Name           : figlet
+Version        : 2.2.5-1
+Arch           : x86_64
+Vendor         : openSUSE
+Upstream URL   : http://www.figlet.org/
+Installed Size : 1.2 MiB
+Summary        : ASCII banners
+Description    :
+    Makes large letters out of ordinary text.
+EOF
+  exit 0
+fi
+if [ "$4" = "install" ]; then
+  if [ "$7" = "conflict-pkg" ]; then
+    echo "solver conflict" >&2
+    exit 104
+  fi
+  cat <<'EOF'
+<stream><install-summary download-size="12345" space-usage-diff="67890"><to-install><solvable name="figlet" edition="2.2.5-1" repository="repo-oss"/></to-install></install-summary></stream>
+EOF
+  exit 0
+fi
+if [ "$4" = "remove" ]; then
+  cat <<'EOF'
+<stream><install-summary><to-remove><solvable name="figlet" edition="2.2.5-1" repository="repo-oss"/></to-remove></install-summary></stream>
+EOF
+  exit 0
+fi
+if [ "$4" = "dup" ]; then
+  cat <<'EOF'
+<stream><install-summary><to-upgrade><solvable name="bash" edition="5.3-2" repository="repo-oss"/></to-upgrade></install-summary></stream>
+EOF
+  exit 100
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let backend = ZypperBackend::new(ZypperBackendConfig {
+            zypper_bin: script,
+            rpm_bin: None,
+            lock_path: dir.path().join("zypp.pid"),
+            extra_protected: vec!["my-crit".to_owned()],
+        });
+        let cancel = CancellationToken::new();
+
+        assert_eq!(backend.id(), BackendId::Zypper);
+        assert!(backend.capabilities().supports_dry_run_solver);
+        let det = backend.detect(&cancel).await;
+        assert!(det.available);
+        assert_eq!(det.version.as_deref(), Some("zypper 1.14.103"));
+
+        let figlet = PkgKey::new(BackendId::Zypper, "repo-oss", PkgScope::System, "figlet");
+        let detail = backend.inspect(&figlet, &cancel).await.unwrap();
+        assert_eq!(detail.architecture.as_deref(), Some("x86_64"));
+        assert_eq!(detail.maintainer.as_deref(), Some("openSUSE"));
+        assert_eq!(detail.url.as_deref(), Some("http://www.figlet.org/"));
+        assert!(detail.installed_size.is_some());
+        let missing = PkgKey::new(
+            BackendId::Zypper,
+            "repo-oss",
+            PkgScope::System,
+            "missing-pkg",
+        );
+        assert!(backend.inspect(&missing, &cancel).await.is_err());
+
+        // Mixed install + remove rejected.
+        let mixed = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![figlet.clone()],
+                    remove: vec![figlet.clone()],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(!mixed.conflicts.is_empty());
+
+        // Empty request.
+        assert!(
+            backend
+                .plan_tx(&TxRequest::default(), &cancel)
+                .await
+                .unwrap()
+                .to_install
+                .is_empty()
+        );
+
+        // Install, conflict exit 104, remove, upgrade.
+        let inst = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![figlet.clone()],
+                    remove: Vec::new(),
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inst.explicit_targets.len(), 1);
+        let bad = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![PkgKey::new(
+                        BackendId::Zypper,
+                        "repo-oss",
+                        PkgScope::System,
+                        "conflict-pkg",
+                    )],
+                    remove: Vec::new(),
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(!bad.conflicts.is_empty());
+        let rm = backend
+            .plan_tx(
+                &TxRequest {
+                    install: Vec::new(),
+                    remove: vec![figlet],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(rm.explicit_targets.is_empty());
+        let upg = backend
+            .plan_tx(
+                &TxRequest {
+                    install: Vec::new(),
+                    remove: Vec::new(),
+                    upgrade: true,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upg.to_upgrade.len(), 1);
+
+        let ci = backend.build_tx_command(
+            &inst,
+            &ExecOpts {
+                interactive: false,
+                no_color: true,
+            },
+        );
+        assert!(ci.args.contains(&"--non-interactive".to_owned()));
+        assert!(ci.args.contains(&"install".to_owned()));
+        let cr = backend.build_tx_command(
+            &TxPlan {
+                to_remove: vec![PkgKey::new(
+                    BackendId::Zypper,
+                    "repo-oss",
+                    PkgScope::System,
+                    "figlet",
+                )],
+                ..TxPlan::default()
+            },
+            &ExecOpts {
+                interactive: true,
+                no_color: false,
+            },
+        );
+        assert!(!cr.args.contains(&"--non-interactive".to_owned()));
+        assert!(cr.args.contains(&"remove".to_owned()));
+        let cu = backend.build_tx_command(&upg, &ExecOpts::default());
+        assert!(cu.args.contains(&"dup".to_owned()));
+
+        let installed = vec![Package {
+            key: PkgKey::new(BackendId::Zypper, "repo-oss", PkgScope::System, "zypper"),
+            version: "1.14".into(),
+            installed_version: Some("1.14".into()),
+            desc: "".into(),
+            installed_size: None,
+            download_size: None,
+            installed: true,
+            explicit: true,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        }];
+        let prot = backend.protected_packages(&installed);
+        assert!(prot.iter().any(|k| k.name == "zypper"));
+        assert!(matches!(backend.check_locks(), LockStatus::Unlocked));
+
+        let mut ext = backend.make_progress_extractor();
+        let mut st = ProgressState::new(Some(1));
+        ext.observe_line("(1/1) Installing: figlet-2.2.5-1.x86_64", &mut st);
+        ext.observe_line("Retrieving: figlet-2.2.5-1.x86_64.rpm [done]", &mut st);
+        ext.observe_line("   ", &mut st);
+    }
 }

@@ -1926,3 +1926,624 @@ fn clean_modal_opens_from_status_toggles_and_dispatches_selected_categories() {
     );
     assert!(state.modal.is_none());
 }
+
+#[test]
+fn clean_modal_navigation_refresh_empty_enter_error_and_close_paths() {
+    let mut state = test_state();
+    update(&mut state, Msg::Key(KeyEvent::ch('S')));
+    update(&mut state, Msg::Key(KeyEvent::ch('c')));
+    update(
+        &mut state,
+        Msg::CleanReportFailed("disk read error".to_owned()),
+    );
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Clean(c)) if !c.loading && c.error.as_deref() == Some("disk read error")
+    ));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('r')));
+    assert_eq!(eff, vec![Effect::LoadCleanReport]);
+
+    let rep = crate::state::CleanReportSnapshot {
+        keep: 3,
+        items: vec![
+            crate::state::CleanItemSummary {
+                id: crate::state::CleanCategoryId::AurCache,
+                label: "AUR cache".to_owned(),
+                available: true,
+                reclaimable_bytes: Some(1024),
+                exact_reclaimable: true,
+                item_count: Some(1),
+                needs_root: false,
+                note: None,
+            },
+            crate::state::CleanItemSummary {
+                id: crate::state::CleanCategoryId::RigCache,
+                label: "rig cache".to_owned(),
+                available: true,
+                reclaimable_bytes: Some(2048),
+                exact_reclaimable: true,
+                item_count: Some(2),
+                needs_root: false,
+                note: None,
+            },
+        ],
+        snap_note: None,
+    };
+    update(&mut state, Msg::CleanReportLoaded(Box::new(rep)));
+
+    // Enter with nothing checked does nothing and keeps modal open.
+    let eff = update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    assert!(eff.is_empty());
+    assert!(matches!(&state.modal, Some(ModalState::Clean(_))));
+
+    // j / k navigation wraps cleanly and Space toggles on/off.
+    update(&mut state, Msg::Key(KeyEvent::ch('k')));
+    assert!(matches!(&state.modal, Some(ModalState::Clean(c)) if c.selected == 1));
+    update(&mut state, Msg::Key(KeyEvent::ch(' ')));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Clean(c)) if c.checked.contains(&crate::state::CleanCategoryId::RigCache)
+    ));
+    update(&mut state, Msg::Key(KeyEvent::ch(' ')));
+    assert!(matches!(&state.modal, Some(ModalState::Clean(c)) if c.checked.is_empty()));
+    update(&mut state, Msg::Key(KeyEvent::ch('j')));
+    assert!(matches!(&state.modal, Some(ModalState::Clean(c)) if c.selected == 0));
+
+    // `a` toggles all on then toggles all off.
+    update(&mut state, Msg::Key(KeyEvent::ch('a')));
+    assert!(matches!(&state.modal, Some(ModalState::Clean(c)) if c.checked.len() == 2));
+    update(&mut state, Msg::Key(KeyEvent::ch('a')));
+    assert!(matches!(&state.modal, Some(ModalState::Clean(c)) if c.checked.is_empty()));
+
+    // Ctrl+C closes modal cleanly.
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CTRL)),
+    );
+    assert!(state.modal.is_none());
+
+    // Status error & q/Ctrl+C close.
+    update(&mut state, Msg::Key(KeyEvent::ch('S')));
+    update(&mut state, Msg::StatusFailed("boom".to_owned()));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Status(s)) if !s.loading && s.error.as_deref() == Some("boom")
+    ));
+    update(&mut state, Msg::Key(KeyEvent::ch('q')));
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn list_actions_navigation_copy_guards_theme_and_refresh_work_cleanly() {
+    let mut state = test_state();
+    // Seed 15 packages so GoTop / GoBottom / HalfPageUp / HalfPageDown exercise movement.
+    let mut pkgs = Vec::new();
+    for i in 0..15 {
+        pkgs.push(Package {
+            key: PkgKey::new(
+                BackendId::Arch,
+                "extra",
+                PkgScope::System,
+                format!("pkg-{i:02}"),
+            ),
+            version: "1.0.0".into(),
+            installed_version: None,
+            desc: format!("desc {i}").into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        });
+    }
+    let cat = Arc::new(Catalog {
+        distro_id: "cachyos".into(),
+        packages: pkgs,
+        repo_counts: Vec::new(),
+    });
+    update(&mut state, Msg::CatalogLoaded(Box::new(cat)));
+
+    update(&mut state, Msg::Key(KeyEvent::ch('G')));
+    assert_eq!(state.selected_idx, Some(14));
+    update(&mut state, Msg::Key(KeyEvent::ch('g')));
+    update(&mut state, Msg::Key(KeyEvent::ch('g')));
+    assert_eq!(state.selected_idx, Some(0));
+
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+    );
+    assert_eq!(state.selected_idx, Some(10));
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)),
+    );
+    assert_eq!(state.selected_idx, Some(0));
+
+    // Toggle reduced motion twice.
+    let before_rm = state.reduced_motion;
+    update(&mut state, Msg::Key(KeyEvent::ch('m')));
+    assert_ne!(state.reduced_motion, before_rm);
+    update(&mut state, Msg::Key(KeyEvent::ch('m')));
+    assert_eq!(state.reduced_motion, before_rm);
+
+    // Theme cycle emits SaveTheme.
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('t')));
+    assert!(matches!(eff.as_slice(), [Effect::SaveTheme(_)]));
+
+    // Copy name & install command when enabled vs disabled.
+    state.terminal_osc52 = true;
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('y')));
+    assert!(matches!(eff.as_slice(), [Effect::CopyToClipboard { .. }]));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('Y')));
+    assert!(matches!(eff.as_slice(), [Effect::CopyToClipboard { .. }]));
+    state.terminal_osc52 = false;
+    assert!(update(&mut state, Msg::Key(KeyEvent::ch('y'))).is_empty());
+    assert!(update(&mut state, Msg::Key(KeyEvent::ch('Y'))).is_empty());
+
+    // ViewPkgbuild guards when disabled or on non-AUR package.
+    state.pkgbuild_review = false;
+    assert!(update(&mut state, Msg::Key(KeyEvent::ch('V'))).is_empty());
+    state.pkgbuild_review = true;
+    assert!(update(&mut state, Msg::Key(KeyEvent::ch('V'))).is_empty());
+
+    // Detail toggle on wide screen shows notice rather than opening overlay.
+    state.viewport = (140, 40);
+    update(&mut state, Msg::Key(KeyEvent::ch('d')));
+    assert!(state.modal.is_none());
+
+    // RefreshCatalog emits RefreshCatalog on Install/All.
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('r')));
+    assert_eq!(eff, vec![Effect::RefreshCatalog]);
+
+    // ClearMarks clears queued selection.
+    update(&mut state, Msg::Key(KeyEvent::ch(' ')));
+    assert_eq!(state.marked.len(), 1);
+    update(&mut state, Msg::Key(KeyEvent::ch('c')));
+    assert!(state.marked.is_empty());
+}
+
+#[test]
+fn settings_modal_cycles_every_visible_setting_row_and_reload_and_close() {
+    let mut state = test_state();
+    state.source_status = SourceStatus {
+        populated: true,
+        is_arch: true,
+        has_paru: true,
+        has_yay: false,
+        aur_mode: AurHelperMode::Auto,
+        active_aur_helper: Some("paru".into()),
+        has_flatpak: true,
+        has_snap: true,
+        ignore_missing_aur_helper: false,
+        ignore_missing_flatpak: false,
+    };
+    let items = SettingId::visible_for_status(&state.source_status);
+    assert!(items.len() >= 18);
+
+    // Step forward and backward on every single visible setting row.
+    for (idx, item) in items.iter().enumerate() {
+        state.modal = Some(ModalState::Settings(SettingsModalState { selected: idx }));
+        let fwd = update(&mut state, Msg::Key(KeyEvent::ch('l')));
+        assert!(!fwd.is_empty(), "expected save effect for {item:?}");
+        let bwd = update(&mut state, Msg::Key(KeyEvent::ch('h')));
+        assert!(!bwd.is_empty(), "expected save effect for {item:?}");
+    }
+
+    // `R` emits ReloadConfig, `Ctrl+C` closes cleanly.
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('R')));
+    assert_eq!(eff, vec![Effect::ReloadConfig]);
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CTRL)),
+    );
+    assert!(state.modal.is_none());
+
+    // AddRepo modal: invalid input Enter keeps modal open, Ctrl+C closes.
+    state.repo_caps = rig_core::HostRepoCaps {
+        primary: Some(BackendId::Apt),
+        is_dnf5: false,
+        has_flatpak: true,
+    };
+    update(&mut state, Msg::Key(KeyEvent::ch('a')));
+    let eff = update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    assert!(eff.is_empty());
+    assert!(matches!(&state.modal, Some(ModalState::AddRepo(_))));
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CTRL)),
+    );
+    assert!(state.modal.is_none());
+
+    // MissingSource advances through remaining queue on `n` and closes on last item.
+    update(
+        &mut state,
+        Msg::OpenMissingSourcePrompt {
+            kind: rig_core::MissingSourceKind::AurHelper,
+            aur_in_repo: true,
+            remaining: vec![rig_core::MissingSourceKind::Flatpak],
+        },
+    );
+    update(&mut state, Msg::Key(KeyEvent::ch('n')));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::MissingSource(m)) if m.kind == rig_core::MissingSourceKind::Flatpak
+    ));
+    update(&mut state, Msg::Key(KeyEvent::ch('i')));
+    assert!(state.source_status.ignore_missing_flatpak);
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn pkgbuild_password_exec_confirm_and_aur_picker_modals_cover_all_variations() {
+    let mut state = test_state();
+    state.terminal_osc52 = false;
+
+    // 1. AurHelperPicker: wrap down/up, Enter selects, Esc/q/Ctrl+C close.
+    state.modal = Some(ModalState::AurHelperPicker(AurHelperPickerState {
+        selected: 0,
+    }));
+    update(&mut state, Msg::Key(KeyEvent::ch('k')));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::AurHelperPicker(p)) if p.selected == AurHelperMode::ALL.len() - 1
+    ));
+    update(&mut state, Msg::Key(KeyEvent::ch('j')));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::AurHelperPicker(p)) if p.selected == 0
+    ));
+    let eff = update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    assert!(matches!(eff.as_slice(), [Effect::SetAurHelper(_)]));
+    assert!(state.modal.is_none());
+
+    state.modal = Some(ModalState::AurHelperPicker(AurHelperPickerState {
+        selected: 0,
+    }));
+    update(&mut state, Msg::Key(KeyEvent::ch('q')));
+    assert!(state.modal.is_none());
+
+    // 2. ConfirmModal: scroll keys, conflict block, `v` disabled notice, `i` interactive.
+    let mut long_plan = TxPlan::default();
+    for i in 0..40 {
+        long_plan.to_install.push(PkgKey::new(
+            BackendId::Aur,
+            "aur",
+            PkgScope::System,
+            format!("aur-pkg-{i:02}"),
+        ));
+    }
+    state.viewport = (80, 24);
+    state.pkgbuild_review = false;
+    state.modal = Some(ModalState::Confirm(Box::new(ConfirmModalState {
+        request: TxRequest::default(),
+        plan: long_plan.clone(),
+        protected_targets: Vec::new(),
+        confirm_input: tui_input::Input::default(),
+        scroll_offset: 0,
+        default_interactive: false,
+    })));
+    update(&mut state, Msg::Key(KeyEvent::ch('j')));
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+    );
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Confirm(c)) if c.scroll_offset > 0
+    ));
+    update(&mut state, Msg::Key(KeyEvent::ch('g')));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Confirm(c)) if c.scroll_offset == 0
+    ));
+    update(&mut state, Msg::Key(KeyEvent::ch('G')));
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Confirm(c)) if c.scroll_offset > 0
+    ));
+    // `v` when pkgbuild_review=false shows notice and stays open.
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('v')));
+    assert!(eff.is_empty());
+    assert!(
+        state
+            .status_notice
+            .as_deref()
+            .is_some_and(|s| s.contains("disabled"))
+    );
+    // `i` executes interactively when pkgbuild_review=false.
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('i')));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::ExecutePlan {
+            interactive: true,
+            ..
+        }]
+    ));
+
+    // Conflict blocks Enter.
+    let mut conflict_plan = TxPlan::default();
+    conflict_plan.conflicts.push("foo conflicts bar".to_owned());
+    state.modal = Some(ModalState::Confirm(Box::new(ConfirmModalState {
+        request: TxRequest::default(),
+        plan: conflict_plan,
+        protected_targets: Vec::new(),
+        confirm_input: tui_input::Input::default(),
+        scroll_offset: 0,
+        default_interactive: false,
+    })));
+    let eff = update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    assert!(eff.is_empty());
+    assert!(
+        state
+            .status_notice
+            .as_deref()
+            .is_some_and(|s| s.contains("conflict"))
+    );
+
+    // 3. PkgbuildModal: multi-target tab/[/], scroll, diff, baseline, refresh, copy disabled/enabled, error Enter.
+    let multi_content = (0..60)
+        .map(|i| format!("line-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.modal = Some(ModalState::Pkgbuild(Box::new(PkgbuildModalState {
+        pkg_name: "pkg-a".to_owned(),
+        aur_targets: vec!["pkg-a".to_owned(), "pkg-b".to_owned()],
+        target_idx: 0,
+        loading: false,
+        error: Some("network error".to_owned()),
+        content: Some(multi_content.clone()),
+        previous: Some("old\n".to_owned()),
+        show_diff: false,
+        scroll_offset: 0,
+        return_confirm: Some(Box::new(ConfirmModalState {
+            request: TxRequest::default(),
+            plan: TxPlan::default(),
+            protected_targets: Vec::new(),
+            confirm_input: tui_input::Input::default(),
+            scroll_offset: 0,
+            default_interactive: false,
+        })),
+        pending_exec_interactive: Some(false),
+        baseline_saved: false,
+    })));
+    // Enter while error is set blocks and prints notice.
+    let eff = update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    assert!(eff.is_empty());
+    assert!(
+        state
+            .status_notice
+            .as_deref()
+            .is_some_and(|s| s.contains("Fetch the PKGBUILD"))
+    );
+    // Copy while OSC52 disabled.
+    assert!(update(&mut state, Msg::Key(KeyEvent::ch('y'))).is_empty());
+    // Copy while OSC52 enabled.
+    state.terminal_osc52 = true;
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('y')));
+    assert!(matches!(eff.as_slice(), [Effect::CopyToClipboard { .. }]));
+    // Scroll / diff / baseline / refresh.
+    update(&mut state, Msg::Key(KeyEvent::ch('j')));
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CTRL)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CTRL)),
+    );
+    update(&mut state, Msg::Key(KeyEvent::ch('G')));
+    update(&mut state, Msg::Key(KeyEvent::ch('g')));
+    update(&mut state, Msg::Key(KeyEvent::ch('d')));
+    assert!(matches!(&state.modal, Some(ModalState::Pkgbuild(pb)) if pb.show_diff));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('a')));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::SavePkgbuildBaseline { .. }]
+    ));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('r')));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::FetchPkgbuild {
+            force_refresh: true,
+            ..
+        }]
+    ));
+
+    // Multi-target browse mode (pending_exec_interactive = None).
+    state.modal = Some(ModalState::Pkgbuild(Box::new(PkgbuildModalState {
+        pkg_name: "pkg-a".to_owned(),
+        aur_targets: vec!["pkg-a".to_owned(), "pkg-b".to_owned()],
+        target_idx: 0,
+        loading: false,
+        error: None,
+        content: Some(multi_content),
+        previous: None,
+        show_diff: false,
+        scroll_offset: 0,
+        return_confirm: None,
+        pending_exec_interactive: None,
+        baseline_saved: false,
+    })));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch(']')));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::FetchPkgbuild { name, force_refresh: false }] if name == "pkg-b"
+    ));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('[')));
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::FetchPkgbuild { name, force_refresh: false }] if name == "pkg-a"
+    ));
+    update(&mut state, Msg::Key(KeyEvent::ch('q')));
+    assert!(state.modal.is_none());
+
+    // 4. PasswordModal: full editing key coverage + Ctrl+C clears secret.
+    state.modal = Some(ModalState::Password(Box::new(PasswordModalState {
+        prompt_title: "sudo:".to_owned(),
+        input: crate::state::PasswordBuffer::new(),
+        error_banner: None,
+        pending_plan: TxPlan::default(),
+        pending_interactive: false,
+    })));
+    for ch in ['a', 'b', 'c', ' ', 'd', 'e'] {
+        update(&mut state, Msg::Key(KeyEvent::ch(ch)));
+    }
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CTRL)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CTRL)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CTRL)),
+    );
+    assert!(state.modal.is_none());
+
+    // 5. ExecModal: interactive Ctrl+] exits interactive, typing sends TermWrite, PgUp/PgDn scroll.
+    let mut exec = ExecModalState::new("pacman -S foo".to_owned(), true);
+    let mut snap = rig_core::TermSnapshot::empty(80, 24);
+    snap.scrollback_len = 20;
+    exec.term_snapshot = Some(Arc::new(snap));
+    state.modal = Some(ModalState::Exec(Box::new(exec)));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('x')));
+    assert!(matches!(eff.as_slice(), [Effect::TermWrite(b)] if b == b"x"));
+    let eff = update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)),
+    );
+    assert!(matches!(eff.as_slice(), [Effect::TermScroll(5)]));
+    let eff = update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+    );
+    assert!(matches!(eff.as_slice(), [Effect::TermScroll(0)]));
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CTRL)),
+    );
+    assert!(matches!(
+        &state.modal,
+        Some(ModalState::Exec(e)) if !e.interactive
+    ));
+    // Abort double-confirm cancel (`c` then `n`), then confirm (`c` then `y`).
+    update(&mut state, Msg::Key(KeyEvent::ch('c')));
+    assert!(update(&mut state, Msg::Key(KeyEvent::ch('n'))).is_empty());
+    update(&mut state, Msg::Key(KeyEvent::ch('c')));
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('y')));
+    assert_eq!(eff, vec![Effect::CancelExec]);
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('t')));
+    assert!(eff.is_empty());
+
+    // 6. DetailOverlay: hardware nav keys, help, theme cycle, Ctrl+C quit.
+    state.viewport = (100, 30);
+    let dk = PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep");
+    let cat = Arc::new(Catalog {
+        distro_id: "arch".into(),
+        packages: vec![Package {
+            key: dk.clone(),
+            version: "14.1".into(),
+            installed_version: None,
+            desc: "fast grep".into(),
+            installed_size: None,
+            download_size: None,
+            installed: false,
+            explicit: false,
+            orphan: false,
+            foreign: false,
+            has_update: false,
+        }],
+        repo_counts: Vec::new(),
+    });
+    update(&mut state, Msg::CatalogLoaded(Box::new(cat)));
+    state.insert_detail_cache(
+        dk,
+        rig_core::PkgDetail {
+            description: Some("line\n".repeat(40).into()),
+            ..rig_core::PkgDetail::default()
+        },
+    );
+    state.modal = Some(ModalState::DetailOverlay);
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+    );
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+    );
+    let eff = update(&mut state, Msg::Key(KeyEvent::ch('t')));
+    assert!(matches!(eff.as_slice(), [Effect::SaveTheme(_)]));
+    update(&mut state, Msg::Key(KeyEvent::ch('?')));
+    assert!(matches!(state.modal, Some(ModalState::Help)));
+    state.modal = Some(ModalState::DetailOverlay);
+    update(
+        &mut state,
+        Msg::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CTRL)),
+    );
+    assert!(state.should_quit);
+}

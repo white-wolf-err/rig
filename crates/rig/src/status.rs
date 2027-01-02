@@ -1818,4 +1818,367 @@ Version         : 10.2.0-1
         assert_eq!(blocks[0][2].1, "git: ignore rules\nfzf: interactive search");
         assert_eq!(block_field(&blocks[1], &["Version"]), Some("10.2.0-1"));
     }
+
+    #[test]
+    fn parse_helpers_handle_whitespace_top_largest_cap_and_filters() {
+        // Space-separated and missing scope default cleanly.
+        assert_eq!(
+            parse_flatpak_scope_counts("app.One user\napp.Two\n\napp.Three system\n"),
+            (2, 1)
+        );
+        // Empty catalog and top-5 tie-breaking truncation.
+        let empty = compute_package_metrics(&Catalog::default());
+        assert_eq!(empty.native_total, 0);
+        assert!(empty.top_largest.is_empty());
+
+        let mut pkgs = Vec::new();
+        for (n, sz) in [
+            ("zeta", 100),
+            ("alpha", 100),
+            ("big", 500),
+            ("mid1", 200),
+            ("mid2", 200),
+            ("mid3", 200),
+            ("tiny", 10),
+        ] {
+            pkgs.push(mk_pkg("extra", n, true, true, false, false, Some(sz)));
+        }
+        // Duplicate key must not double-count.
+        pkgs.push(mk_pkg("extra", "big", true, true, false, false, Some(500)));
+        let m = compute_package_metrics(&Catalog {
+            distro_id: "arch".into(),
+            packages: pkgs,
+            repo_counts: Vec::new(),
+        });
+        assert_eq!(m.native_total, 7);
+        assert_eq!(m.top_largest.len(), 5);
+        assert_eq!(m.top_largest[0].0, "big");
+        assert_eq!(m.top_largest[1].0, "mid1");
+
+        // matches_list_opts across all 5 flags.
+        let mut p = mk_pkg("extra", "demo", true, true, true, true, Some(42));
+        p.has_update = true;
+        let all_on = CliListOpts {
+            installed: true,
+            updates: true,
+            orphans: true,
+            explicit: true,
+            foreign: true,
+        };
+        assert!(matches_list_opts(&p, all_on));
+        p.orphan = false;
+        assert!(!matches_list_opts(&p, all_on));
+
+        let j = pkg_to_json(&p);
+        assert_eq!(j["scope"], "system");
+        assert_eq!(j["name"], "demo");
+        assert_eq!(j["installed_size_bytes"], 42);
+        let mut user_p = p.clone();
+        user_p.key.scope = PkgScope::User;
+        assert_eq!(pkg_to_json(&user_p)["scope"], "user");
+
+        // kv_block_to_json flattens newlines and print_styled_kv_block handles styled/plain.
+        let block = vec![
+            ("Name".to_owned(), "ripgrep".to_owned()),
+            ("Version".to_owned(), "14.1".to_owned()),
+            ("Install Date".to_owned(), "2026-01-01".to_owned()),
+            (
+                "Install Reason".to_owned(),
+                "Explicitly installed".to_owned(),
+            ),
+            ("Description".to_owned(), "line1\nline2".to_owned()),
+        ];
+        let map = kv_block_to_json(&block);
+        assert_eq!(
+            map.get("Description").map(String::as_str),
+            Some("line1 line2")
+        );
+        let mut buf = Vec::new();
+        print_styled_kv_block(&block, false, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("ripgrep"));
+        assert!(text.contains("line2"));
+    }
+
+    #[tokio::test]
+    async fn status_snapshot_cli_status_and_list_extended_with_mock_backends() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        crate::ops::record_tx_history(
+            Some(&state_dir),
+            &crate::ops::HistoryEntry {
+                timestamp_secs: 1_700_000_000,
+                action: "install".to_owned(),
+                packages: vec!["ripgrep".to_owned()],
+                exit_code: Some(0),
+                success: true,
+            },
+        );
+        crate::ops::write_active_run_marker(Some(&state_dir), "interrupted-tx");
+
+        let fp_bin = tmp.path().join("flatpak");
+        fs::write(
+            &fp_bin,
+            r#"#!/bin/sh
+if [ "$1" = "list" ] && [ "$2" = "--app" ]; then
+  printf 'org.gnome.Calc\tuser\norg.mozilla.firefox\tsystem\n'
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "--runtime" ]; then
+  printf 'org.gnome.Platform\n'
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "--columns=application,installation,branch" ]; then
+  printf 'org.gnome.Platform\tsystem\t50\norg.gnome.Platform\tsystem\t51\norg.gnome.Calc\tuser\tstable\n'
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "--columns=application,name,version,origin,installation,description" ]; then
+  printf 'org.gnome.Platform\tPlatform\t50\tflathub\tsystem\tPlatform runtime\norg.gnome.Calc\tCalc\t46.0\tflathub\tuser\tCalculator\n'
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "--columns=application,installation" ]; then
+  printf 'org.gnome.Platform\tsystem\norg.gnome.Calc\tuser\n'
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "--user" ]; then
+  printf 'org.gnome.Calc\t46.0\tstable\tuser\tflathub\tCalculator\n'
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "--system" ]; then
+  printf 'org.gnome.Platform\t50\t50\tsystem\tflathub\tPlatform\n'
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  scope="$2"
+  app="$4"
+  branch="${5:-stable}"
+  printf '%s - Info (%s %s)\n            ID: %s\n        Branch: %s\n' "$app" "$scope" "$branch" "$app" "$branch"
+  exit 0
+fi
+if [ "$1" = "remote-ls" ]; then
+  printf 'org.gnome.Calc\n'
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let snap_bin = tmp.path().join("snap");
+        fs::write(
+            &snap_bin,
+            r#"#!/bin/sh
+if [ "$1" = "list" ]; then
+  printf 'Name   Version  Rev  Tracking  Publisher  Notes\nvlc    3.0.21   123  stable    videolan   -\n'
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  printf 'name: vlc\nsummary: Media player\npublisher: VideoLAN\n'
+  exit 0
+fi
+if [ "$1" = "refresh" ] && [ "$2" = "--list" ]; then
+  printf 'All snaps up to date.\n'
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&snap_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fp = Arc::new(FlatpakBackend::new(rig_backends::FlatpakBackendConfig {
+            flatpak_bin: fp_bin,
+        }));
+        let snap = Arc::new(SnapBackend::new(rig_backends::SnapBackendConfig {
+            snap_bin,
+        }));
+
+        // Multi-branch runtimes (50 and 51) must BOTH be collected!
+        let fp_pkgs = vec![
+            Package {
+                key: PkgKey::new(
+                    BackendId::Flatpak,
+                    "flathub",
+                    PkgScope::System,
+                    "org.gnome.Platform",
+                ),
+                version: "50".into(),
+                installed_version: Some("50".into()),
+                desc: "Platform".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(
+                    BackendId::Flatpak,
+                    "flathub",
+                    PkgScope::User,
+                    "org.gnome.Calc",
+                ),
+                version: "46".into(),
+                installed_version: Some("46".into()),
+                desc: "Calc".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+        ];
+        let blocks = collect_flatpak_info_blocks(&fp, &fp_pkgs);
+        assert_eq!(
+            blocks.len(),
+            3,
+            "expected 2 Platform branches + 1 Calc: {blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|b| block_field(b, &["Branch"]) == Some("50"))
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|b| block_field(b, &["Branch"]) == Some("51"))
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|b| block_field(b, &["Scope"]) == Some("user"))
+        );
+
+        let counts = probe_flatpak_counts(&fp).expect("flatpak counts");
+        assert_eq!(counts.apps_system, 1);
+        assert_eq!(counts.apps_user, 1);
+        assert_eq!(counts.runtimes, 1);
+        assert_eq!(probe_snap_count(&snap), Some(1));
+
+        let backends = HostBackends {
+            arch: None,
+            aur: None,
+            apt: None,
+            dnf: None,
+            zypper: None,
+            apk: None,
+            flatpak: Some(fp),
+            snap: Some(snap),
+            aur_scoped: false,
+        };
+        let app_paths = AppPaths {
+            config_file: None,
+            themes_dir: None,
+            cache_file: Some(tmp.path().join("catalog.rkyv")),
+            data_dir: None,
+            state_dir: Some(state_dir),
+            lock_file: None,
+        };
+
+        assert_eq!(
+            run_cli_status(
+                &backends,
+                &app_paths,
+                "TestLinux",
+                false,
+                StatusOpts {
+                    offline: true,
+                    show_updates: false,
+                    json: true,
+                },
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_cli_status(
+                &backends,
+                &app_paths,
+                "TestLinux",
+                false,
+                StatusOpts {
+                    offline: true,
+                    show_updates: true,
+                    json: false,
+                },
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        let tui_snap = collect_tui_status_snapshot(
+            &backends,
+            &Catalog::default(),
+            &app_paths,
+            "TestLinux",
+            false,
+        )
+        .await;
+        assert_eq!(tui_snap.flatpak_apps_system, Some(1));
+        assert_eq!(tui_snap.flatpak_apps_user, Some(1));
+        assert_eq!(tui_snap.snap_installed, Some(1));
+        assert!(tui_snap.last_tx.is_some());
+
+        // run_cli_list_extended in flatpak-only info + json modes and --all json mode.
+        run_cli_list_extended(
+            &backends,
+            false,
+            true,
+            false,
+            Vec::new(),
+            app_paths.cache_file.as_deref(),
+            "TestLinux",
+            CliListOpts {
+                installed: false,
+                updates: false,
+                orphans: false,
+                explicit: false,
+                foreign: false,
+            },
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        run_cli_list_extended(
+            &backends,
+            false,
+            false,
+            true,
+            Vec::new(),
+            app_paths.cache_file.as_deref(),
+            "TestLinux",
+            CliListOpts {
+                installed: false,
+                updates: false,
+                orphans: false,
+                explicit: false,
+                foreign: false,
+            },
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Update lines helper prints cleanly for non-empty and skips empty.
+        let mut out = Vec::new();
+        print_update_lines_section("flatpak", &[], false, &mut out);
+        assert!(out.is_empty());
+        print_update_lines_section("flatpak", &["org.gnome.Calc".to_owned()], false, &mut out);
+        assert!(String::from_utf8(out).unwrap().contains("org.gnome.Calc"));
+    }
 }

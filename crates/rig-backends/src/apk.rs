@@ -560,4 +560,217 @@ mod tests {
             let _ = parse_apk_simulate_output(&s, &s);
         }
     }
+
+    #[tokio::test]
+    async fn apk_backend_exercises_detect_sync_inspect_plan_build_and_protected() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("apk");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+case "$1" in
+  --version)
+    echo "apk-tools 3.0.12-r0"
+    ;;
+  list)
+    if echo "$*" | grep -q -- --available; then
+      echo "figlet-2.2.5-r3 x86_64 {figlet}"
+      echo "busybox-1.37.0-r1 x86_64 {busybox}"
+    elif echo "$*" | grep -q -- --installed; then
+      echo "busybox-1.37.0-r0 x86_64 {busybox}"
+      echo "musl-1.2.5-r0 x86_64 {musl}"
+    elif echo "$*" | grep -q -- --upgradable; then
+      echo "busybox-1.37.0-r1 x86_64 {busybox} [upgradable from: busybox-1.37.0-r0]"
+    fi
+    ;;
+  info)
+    echo "figlet-2.2.5-r3 description:"
+    echo "ASCII banners"
+    echo ""
+    echo "figlet-2.2.5-r3 webpage:"
+    echo "https://www.figlet.org/"
+    echo ""
+    echo "figlet-2.2.5-r3 installed size:"
+    echo "633 KiB"
+    ;;
+  add)
+    if echo "$*" | grep -q badpkg; then
+      echo "ERROR: unable to select packages:" >&2
+      echo "  badpkg (no such package)" >&2
+      exit 1
+    fi
+    echo "(1/1) Installing figlet (2.2.5-r3)"
+    echo "OK: 1 MiB in 2 packages"
+    ;;
+  del)
+    echo "(1/1) Purging figlet (2.2.5-r3)"
+    echo "World updated, but the following packages are not removed due to dependencies: musl"
+    ;;
+  upgrade)
+    echo "(1/1) Upgrading busybox (1.37.0-r0 -> 1.37.0-r1)"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let backend = ApkBackend::new(ApkBackendConfig {
+            apk_bin: script,
+            lock_path: tmp.path().join("lock"),
+            extra_protected: vec!["custom-crit".to_owned()],
+        });
+        let cancel = CancellationToken::new();
+        let ctx = QueryContext::new();
+
+        assert_eq!(backend.id(), BackendId::Apk);
+        assert!(backend.capabilities().supports_dry_run_solver);
+
+        let det = backend.detect(&cancel).await;
+        assert!(det.available);
+        assert_eq!(det.version.as_deref(), Some("apk-tools 3.0.12-r0"));
+
+        let snap = backend.sync_snapshot(&ctx, &cancel).await.unwrap();
+        assert_eq!(snap.id, BackendId::Apk);
+        assert!(
+            snap.packages
+                .iter()
+                .any(|p| p.key.name == "busybox" && p.has_update)
+        );
+        assert!(
+            snap.packages
+                .iter()
+                .any(|p| p.key.name == "musl" && p.installed)
+        );
+        assert!(
+            snap.packages
+                .iter()
+                .any(|p| p.key.name == "figlet" && !p.installed)
+        );
+
+        let protected = backend.protected_packages(&snap.packages);
+        assert!(protected.iter().any(|k| k.name == "busybox"));
+        assert!(protected.iter().any(|k| k.name == "musl"));
+
+        let figlet_key = PkgKey::new(BackendId::Apk, "apk", PkgScope::System, "figlet");
+        let detail = backend.inspect(&figlet_key, &cancel).await.unwrap();
+        assert_eq!(detail.url.as_deref(), Some("https://www.figlet.org/"));
+
+        // Mixed install + remove rejected.
+        let mixed = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![figlet_key.clone()],
+                    remove: vec![figlet_key.clone()],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(!mixed.conflicts.is_empty());
+
+        // Empty request returns empty plan.
+        let empty = backend
+            .plan_tx(&TxRequest::default(), &cancel)
+            .await
+            .unwrap();
+        assert!(empty.to_install.is_empty());
+
+        // Install, failing install, remove, and upgrade plans.
+        let inst_plan = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![figlet_key.clone()],
+                    remove: Vec::new(),
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inst_plan.to_install.len(), 1);
+
+        let bad_plan = backend
+            .plan_tx(
+                &TxRequest {
+                    install: vec![PkgKey::new(
+                        BackendId::Apk,
+                        "apk",
+                        PkgScope::System,
+                        "badpkg",
+                    )],
+                    remove: Vec::new(),
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(!bad_plan.conflicts.is_empty());
+
+        let rm_plan = backend
+            .plan_tx(
+                &TxRequest {
+                    install: Vec::new(),
+                    remove: vec![figlet_key.clone()],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rm_plan.to_remove.len(), 1);
+        assert_eq!(rm_plan.warnings.len(), 1);
+
+        let upg_plan = backend
+            .plan_tx(
+                &TxRequest {
+                    install: Vec::new(),
+                    remove: Vec::new(),
+                    upgrade: true,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upg_plan.to_upgrade.len(), 1);
+
+        let cmd_inst = backend.build_tx_command(
+            &inst_plan,
+            &ExecOpts {
+                interactive: false,
+                no_color: true,
+            },
+        );
+        assert_eq!(cmd_inst.args[0], "add");
+        assert!(cmd_inst.args.contains(&"--no-progress".to_owned()));
+
+        let cmd_rm = backend.build_tx_command(&rm_plan, &ExecOpts::default());
+        assert_eq!(cmd_rm.args[0], "del");
+
+        let cmd_upg = backend.build_tx_command(
+            &upg_plan,
+            &ExecOpts {
+                interactive: false,
+                no_color: true,
+            },
+        );
+        assert_eq!(cmd_upg.args[0], "upgrade");
+
+        let mut ext = backend.make_progress_extractor();
+        let mut pstate = ProgressState::new(Some(1));
+        ext.observe_line("(1/1) Installing figlet (2.2.5-r3)", &mut pstate);
+        assert!(pstate.last_observation.is_some());
+        ext.observe_line("OK: 1 MiB in 2 packages", &mut pstate);
+        ext.observe_line("   ", &mut pstate);
+        assert!(matches!(backend.check_locks(), LockStatus::Unlocked));
+    }
 }

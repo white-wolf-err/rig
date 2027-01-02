@@ -1714,3 +1714,112 @@ async fn async_main(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    #[test]
+    fn rotate_log_if_oversized_handles_missing_small_large_and_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let log = tmp.path().join("rig.log");
+        rotate_log_if_oversized(&log, 10);
+        assert!(!log.exists());
+
+        fs::write(&log, "small").unwrap();
+        rotate_log_if_oversized(&log, 10);
+        assert!(log.exists());
+        assert!(!tmp.path().join("rig.log.1").exists());
+
+        fs::write(&log, "0123456789abcdef").unwrap();
+        rotate_log_if_oversized(&log, 10);
+        assert!(!log.exists());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("rig.log.1")).unwrap(),
+            "0123456789abcdef"
+        );
+
+        let target = tmp.path().join("real.log");
+        fs::write(&target, "0123456789abcdef").unwrap();
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        rotate_log_if_oversized(&log, 10);
+        assert!(log.is_symlink());
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn init_file_tracing_creates_private_dir_and_log_file() {
+        let tmp = TempDir::new().unwrap();
+        let log = tmp.path().join("state/rig.log");
+        let guard = init_file_tracing(Some(&log));
+        assert!(log.is_file());
+        let dir_mode = fs::metadata(tmp.path().join("state"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        drop(guard);
+        assert!(init_file_tracing(None).is_none());
+    }
+
+    #[test]
+    fn command_requests_flatpak_and_resolve_configured_theme_cover_all_cases() {
+        assert!(!command_requests_flatpak(&None));
+        assert!(command_requests_flatpak(&Some(Commands::Search {
+            aur: false,
+            flatpak: true,
+            all: false,
+            query: vec!["calc".to_owned()],
+        })));
+        assert!(!command_requests_flatpak(&Some(Commands::Search {
+            aur: true,
+            flatpak: false,
+            all: false,
+            query: vec!["paru".to_owned()],
+        })));
+
+        let depth = rig_tui::ColorDepth::Truecolor;
+        let (_, warn) = resolve_configured_theme(&ThemeId::TokyoNight, &[], depth);
+        assert!(warn.is_none());
+
+        let (_, missing_warn) =
+            resolve_configured_theme(&ThemeId::Custom("missing".to_owned()), &[], depth);
+        assert!(missing_warn.unwrap().contains("not found"));
+
+        let bad_spec = ThemeOverride {
+            id: "bad".to_owned(),
+            display_name: Some("Bad".to_owned()),
+            base: Some("tokyo-night".to_owned()),
+            bg: Some("not-a-color".to_owned()),
+            surface: None,
+            surface_alt: None,
+            border: None,
+            border_ui: None,
+            border_focus: None,
+            text: None,
+            text_muted: None,
+            accent: None,
+            accent_alt: None,
+            success: None,
+            warning: None,
+            danger: None,
+            info: None,
+            selection_bg: None,
+            selection_fg: None,
+            repo_core: None,
+            repo_extra: None,
+            repo_multilib: None,
+            repo_aur: None,
+            repo_thirdparty: None,
+        };
+        let (fallback, invalid_warn) =
+            resolve_configured_theme(&ThemeId::Custom("bad".to_owned()), &[bad_spec], depth);
+        assert_eq!(fallback.id, "terminal");
+        assert!(invalid_warn.unwrap().contains("Invalid custom theme"));
+    }
+}

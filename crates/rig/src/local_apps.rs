@@ -187,6 +187,9 @@ pub fn detect_local_app_kind(path: &Path) -> Option<LocalAppKind> {
 
 /// Validates and normalizes a local app slug (`[a-z0-9][a-z0-9._-]*`).
 pub(crate) fn normalize_app_id(raw: &str) -> Result<String, String> {
+    if raw.contains('/') || raw.contains('\\') || raw.contains('\0') {
+        return Err(format!("Invalid app name '{raw}'."));
+    }
     let trimmed = raw.trim().to_ascii_lowercase();
     let mut out = String::with_capacity(trimmed.len());
     for ch in trimmed.chars() {
@@ -1468,11 +1471,87 @@ mod tests {
             infer_version_from_filename("mytool-linux-x86_64.tar.gz"),
             None
         );
-        assert!(
-            normalize_app_id("../evil").is_err()
-                || !normalize_app_id("../evil").unwrap().contains("..")
-        );
+        assert!(normalize_app_id("../evil").is_err());
+        assert!(normalize_app_id("/etc/passwd").is_err());
+        assert!(normalize_app_id("foo/bar").is_err());
+        assert!(normalize_app_id("foo\\bar").is_err());
         assert!(normalize_app_id("..").is_err());
+        assert!(normalize_app_id(".").is_err());
+        assert!(normalize_app_id("---").is_err());
+        assert_eq!(normalize_app_id("My App+").unwrap(), "my-app");
+        assert_eq!(
+            detect_local_app_kind(Path::new("Tool.APPIMAGE")),
+            Some(LocalAppKind::AppImage)
+        );
+        assert_eq!(
+            detect_local_app_kind(Path::new("tool.txz")),
+            Some(LocalAppKind::Tarball)
+        );
+        assert_eq!(detect_local_app_kind(Path::new("tool.deb")), None);
+        assert_eq!(
+            infer_version_from_filename("app-v2.4.0.tgz"),
+            Some("2.4.0".to_owned())
+        );
+    }
+
+    #[test]
+    fn validate_tar_listing_rejects_empty_and_bad_hardlinks() {
+        assert!(validate_tar_listing("").is_err());
+        assert!(
+            validate_tar_listing("hrw-r--r-- 0/0 0 2025-01-01 00:00 a/b link to ../etc/passwd\n")
+                .is_err()
+        );
+        assert_eq!(
+            validate_tar_listing(
+                "-rw-r--r-- 0/0 1 2025-01-01 00:00 first\n\
+                 -rw-r--r-- 0/0 1 2025-01-01 00:00 second\n"
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_tarball_executable_and_managed_symlink_ownership_checks() {
+        let tmp = TempDir::new().unwrap();
+        let app_dir = tmp.path().join("app");
+        fs::create_dir_all(app_dir.join("bin")).unwrap();
+        let exec = app_dir.join("bin/demo");
+        fs::write(&exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            detect_tarball_executable(&app_dir, "demo", None).unwrap(),
+            exec
+        );
+
+        // Explicit --exec marks non-executable file as +x.
+        let script = app_dir.join("run.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            detect_tarball_executable(&app_dir, "demo", Some("run.sh")).unwrap(),
+            script
+        );
+        assert!(detect_tarball_executable(&app_dir, "demo", Some("../bad")).is_err());
+        assert!(detect_tarball_executable(&app_dir, "demo", Some("missing")).is_err());
+
+        // Owned symlink can be replaced and removed; foreign file/symlink is untouched.
+        let link = tmp.path().join("bin-link");
+        create_managed_symlink(&exec, &link, &app_dir).unwrap();
+        create_managed_symlink(&script, &link, &app_dir).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), script);
+        remove_managed_symlink_if_owned(&link, &app_dir);
+        assert!(!link.exists());
+
+        let foreign = tmp.path().join("foreign");
+        fs::write(&foreign, "keep").unwrap();
+        std::os::unix::fs::symlink(&foreign, &link).unwrap();
+        assert!(create_managed_symlink(&exec, &link, &app_dir).is_err());
+        remove_managed_symlink_if_owned(&link, &app_dir);
+        assert!(link.is_symlink());
+
+        let regular = tmp.path().join("regular");
+        fs::write(&regular, "keep").unwrap();
+        assert!(create_managed_symlink(&exec, &regular, &app_dir).is_err());
     }
 
     #[test]

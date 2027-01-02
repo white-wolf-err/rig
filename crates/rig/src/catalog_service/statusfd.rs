@@ -224,3 +224,116 @@ pub(super) fn print_statusfd_milestone(
         let _ = writeln!(io::stderr(), "[status] {summary}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn statusfd_fifo_session_streams_progress_and_formats_milestones() {
+        let mut session = spawn_apt_statusfd_session().expect("spawn fifo session");
+        let fifo = session.fifo_path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = OpenOptions::new().write(true).open(&fifo).unwrap();
+            writeln!(f, "dlstatus:1:50.0000:Retrieving file 1 of 2").unwrap();
+            writeln!(f, "pmstatus:figlet:67.0000:Installing figlet").unwrap();
+            write!(f, "pmstatus:figlet:100.0000:Installed figlet").unwrap();
+            f.flush().unwrap();
+        });
+
+        let mut observed_figlet = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, session.rx.changed()).await {
+                Ok(Ok(())) => {
+                    let st = session.rx.borrow().clone();
+                    if st.pkgs.keys().any(|k| k.name.as_str() == "figlet") {
+                        observed_figlet = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        writer.join().expect("fifo writer thread");
+        let mut rx_after = session.rx.clone();
+        session.finish();
+        assert!(observed_figlet, "expected FIFO reader to extract figlet");
+        let final_state = rx_after.borrow_and_update().clone();
+        assert!(
+            final_state.pkgs.keys().any(|k| k.name.as_str() == "figlet"),
+            "expected final state to include figlet: {final_state:?}"
+        );
+
+        let mut apt_cmd = CommandSpec {
+            program: "/usr/bin/apt-get".to_owned(),
+            args: vec!["install".to_owned(), "-y".to_owned(), "figlet".to_owned()],
+            env: Vec::new(),
+            needs_root: true,
+        };
+        enable_apt_fancy_progress(&mut apt_cmd);
+        assert_eq!(&apt_cmd.args[..2], &["-o", "Dpkg::Progress-Fancy=1"]);
+
+        let mut pacman_cmd = CommandSpec {
+            program: "/usr/bin/pacman".to_owned(),
+            args: vec!["-S".to_owned(), "figlet".to_owned()],
+            env: Vec::new(),
+            needs_root: true,
+        };
+        enable_apt_fancy_progress(&mut pacman_cmd);
+        assert_eq!(pacman_cmd.args, vec!["-S", "figlet"]);
+
+        // Exercise milestone & warning formatting across determinate and indeterminate phases.
+        let mut st = ProgressState::new(Some(1));
+        st.push_warning("dpkg warning test");
+        if let Some(p) = st
+            .phases
+            .iter_mut()
+            .find(|p| p.kind == rig_core::PhaseKind::Install)
+        {
+            p.status = PhaseStatus::Active(ProgressSignal::Determinate {
+                done: 1,
+                total: 2,
+                bytes_done: None,
+                bytes_total: None,
+                speed_bps: Some(1024),
+                eta_secs: Some(3),
+            });
+        }
+        let mut seen = BTreeSet::new();
+        let mut last = String::new();
+        print_statusfd_milestone(&st, &mut last, &mut seen, true);
+        assert!(last.contains("Remove: 50%"));
+        assert!(last.contains("ETA 3s"));
+        assert!(seen.contains("dpkg warning test"));
+
+        // Switching is_remove to false labels Install instead of Remove.
+        print_statusfd_milestone(&st, &mut last, &mut seen, false);
+        assert!(last.contains("Install: 50%"));
+
+        // Indeterminate phase branch.
+        if let Some(p) = st
+            .phases
+            .iter_mut()
+            .find(|p| p.kind == rig_core::PhaseKind::Download)
+        {
+            p.status = PhaseStatus::Active(ProgressSignal::Indeterminate {
+                label: "fetching".into(),
+            });
+        }
+        print_statusfd_milestone(&st, &mut last, &mut seen, false);
+        assert!(last.contains("Download: fetching"));
+
+        // Duplicate milestone & already-seen warning are no-ops.
+        let prev = last.clone();
+        print_statusfd_milestone(&st, &mut last, &mut seen, false);
+        assert_eq!(last, prev);
+
+        let mut at_start = false;
+        print_statusfd_warnings_only(&st, &mut seen, &mut at_start);
+        assert!(!at_start);
+
+        print_statusfd_warnings_only(&st, &mut BTreeSet::new(), &mut at_start);
+        assert!(at_start);
+    }
+}

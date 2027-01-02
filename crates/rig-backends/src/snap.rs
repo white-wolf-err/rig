@@ -873,4 +873,150 @@ installed:          0.9.5    (555) 32MB classic
         assert_eq!(st.finished_pkgs, 0);
         assert!(st.pkgs.is_empty());
     }
+
+    #[tokio::test]
+    async fn snap_backend_exercises_detect_sync_inspect_plan_and_protected() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("snap");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+case "$1" in
+  --version|version)
+    echo "snap    2.63"
+    echo "snapd   2.63"
+    ;;
+  list)
+    echo "Name      Version   Rev  Tracking       Publisher   Notes"
+    echo "core22    20240101  100  latest/stable  canonical** base"
+    echo "hello     2.10      42   latest/stable  canonical** -"
+    ;;
+  refresh)
+    if [ "$2" = "--list" ]; then
+      echo "Name   Version  Rev  Size   Publisher    Notes"
+      echo "hello  2.11     43   120kB  canonical**  -"
+    fi
+    ;;
+  info)
+    echo "name:      hello"
+    echo "summary:   GNU Hello"
+    echo "confinement: strict"
+    echo "tracking:  latest/stable"
+    echo "installed: 2.10 (42) 120kB -"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let snap = SnapBackend::new(SnapBackendConfig { snap_bin: script });
+        let cancel = CancellationToken::new();
+        let ctx = QueryContext::new();
+
+        assert_eq!(snap.id(), BackendId::Snap);
+        assert!(matches!(snap.check_locks(), LockStatus::Unlocked));
+        let det = snap.detect(&cancel).await;
+        assert!(det.available);
+
+        let snapshot = snap.sync_snapshot(&ctx, &cancel).await.unwrap();
+        assert_eq!(snapshot.id, BackendId::Snap);
+        assert!(
+            snapshot
+                .packages
+                .iter()
+                .any(|p| p.key.name == "hello" && p.has_update)
+        );
+        assert!(
+            snapshot
+                .packages
+                .iter()
+                .any(|p| p.key.name == "core22" && p.installed)
+        );
+
+        let protected = snap.protected_packages(&snapshot.packages);
+        assert!(protected.iter().any(|k| k.name == "core22"));
+
+        let hello = PkgKey::new(BackendId::Snap, "snap", PkgScope::System, "hello");
+        let detail = snap.inspect(&hello, &cancel).await.unwrap();
+        assert_eq!(detail.description.as_deref(), Some("GNU Hello"));
+
+        // Invalid snap names rejected; valid install/remove/upgrade plans built cleanly.
+        let bad_plan = snap
+            .plan_tx(
+                &TxRequest {
+                    install: vec![PkgKey::new(
+                        BackendId::Snap,
+                        "snap",
+                        PkgScope::System,
+                        "-bad",
+                    )],
+                    remove: vec![PkgKey::new(
+                        BackendId::Snap,
+                        "snap",
+                        PkgScope::System,
+                        "BAD!",
+                    )],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(!bad_plan.conflicts.is_empty());
+
+        let inst_plan = snap
+            .plan_tx(
+                &TxRequest {
+                    install: vec![hello.clone()],
+                    remove: Vec::new(),
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inst_plan.to_install.len(), 1);
+        assert_eq!(
+            snap.build_tx_command(&inst_plan, &ExecOpts::default()).args,
+            vec!["install", "--", "hello"]
+        );
+
+        let rm_plan = snap
+            .plan_tx(
+                &TxRequest {
+                    install: Vec::new(),
+                    remove: vec![hello],
+                    upgrade: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            snap.build_tx_command(&rm_plan, &ExecOpts::default()).args,
+            vec!["remove", "--", "hello"]
+        );
+
+        let upg_cmd = snap.build_tx_command(
+            &TxPlan {
+                to_upgrade: vec![PkgKey::new(
+                    BackendId::Snap,
+                    "snap",
+                    PkgScope::System,
+                    "hello",
+                )],
+                ..TxPlan::default()
+            },
+            &ExecOpts::default(),
+        );
+        assert_eq!(upg_cmd.args, vec!["refresh"]);
+    }
 }

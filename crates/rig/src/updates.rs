@@ -1427,4 +1427,220 @@ mod tests {
             2
         );
     }
+
+    #[test]
+    fn schedule_custom_cron_and_validation_edge_cases() {
+        assert_eq!(schedule_to_cron(&UpdateSchedule::Off), None);
+        assert_eq!(
+            schedule_to_cron(&UpdateSchedule::Daily).as_deref(),
+            Some("0 9 * * *")
+        );
+        assert_eq!(
+            schedule_to_cron(&UpdateSchedule::TwiceWeekly).as_deref(),
+            Some("0 9 * * 1,4")
+        );
+        assert!(
+            schedule_to_cron(&UpdateSchedule::Custom("Mon *-*-* 08:00:00".to_owned()))
+                .unwrap()
+                .contains("custom OnCalendar")
+        );
+        assert_eq!(
+            schedule_to_on_calendar(&UpdateSchedule::Custom("Mon *-*-* 08:00:00".to_owned()))
+                .as_deref(),
+            Some("Mon *-*-* 08:00:00")
+        );
+        assert_eq!(
+            schedule_to_on_calendar(&UpdateSchedule::Custom("bad;cmd".to_owned())),
+            None
+        );
+        assert_eq!(schedule_cooldown_secs(&UpdateSchedule::Off), 0);
+        assert_eq!(schedule_cooldown_secs(&UpdateSchedule::Daily), 20 * 3_600);
+        assert_eq!(
+            schedule_cooldown_secs(&UpdateSchedule::TwiceWeekly),
+            72 * 3_600
+        );
+        assert_eq!(
+            schedule_cooldown_secs(&UpdateSchedule::Custom("daily".to_owned())),
+            20 * 3_600
+        );
+        assert!(validate_calendar_expr(&"a".repeat(129)).is_err());
+        for bad in ["a$b", "a`b`", "a|b", "a&b", "a>b", "a<b", "a\\b", "a\tb"] {
+            assert!(
+                validate_calendar_expr(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notify_state_round_trips_and_handles_corruption_and_extract_helpers() {
+        let tmp = TempDir::new().unwrap();
+        assert!(read_notify_state(Some(tmp.path())).is_none());
+        let st = NotifyState {
+            last_notified_secs: 1_700_000_123,
+            last_count: 7,
+        };
+        write_notify_state(Some(tmp.path()), &st);
+        let loaded = read_notify_state(Some(tmp.path())).expect("notify state");
+        assert_eq!(loaded.last_notified_secs, 1_700_000_123);
+        assert_eq!(loaded.last_count, 7);
+
+        fs::write(tmp.path().join(NOTIFY_STATE_FILE), "{bad json").unwrap();
+        assert!(read_notify_state(Some(tmp.path())).is_none());
+        assert!(read_notify_state(None).is_none());
+
+        assert_eq!(
+            extract_nonempty_lines("  a  \n\n b\n"),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+        assert_eq!(
+            extract_apt_upgradable_lines("Listing...\nfoo/stable 1.2\n"),
+            vec!["foo/stable 1.2".to_owned()]
+        );
+        assert!(extract_snap_refresh_lines("All snaps up to date.").is_empty());
+        assert!(extract_snap_refresh_lines("").is_empty());
+        assert_eq!(
+            extract_snap_refresh_lines("Name Version\nvlc 3.0\n"),
+            vec!["vlc 3.0".to_owned()]
+        );
+
+        let mut det = LiveUpdateDetails::default();
+        assert!(!det.any_checked());
+        assert_eq!(det.total_known(), 0);
+        det.flatpak_updates = Some(2);
+        det.snap_updates = Some(1);
+        assert!(det.any_checked());
+        assert_eq!(det.total_known(), 3);
+    }
+
+    #[tokio::test]
+    async fn check_updates_warm_caches_and_cli_check_updates_work_with_mock_backends() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let fp_bin = tmp.path().join("flatpak");
+        fs::write(
+            &fp_bin,
+            r#"#!/bin/sh
+if [ "$1" = "remote-ls" ] && [ "$2" = "--updates" ]; then
+  printf 'org.gnome.Calculator\norg.mozilla.firefox\n'
+  exit 0
+fi
+if [ "$1" = "remote-ls" ]; then
+  printf 'org.gnome.Calculator\tCalculator\t46.0\tstable\tflathub\n'
+  exit 0
+fi
+if [ "$1" = "list" ]; then
+  printf 'org.gnome.Calculator\t46.0\tstable\tuser\tflathub\tCalculator\n'
+  exit 0
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let snap_bin = tmp.path().join("snap");
+        fs::write(
+            &snap_bin,
+            r#"#!/bin/sh
+if [ "$1" = "refresh" ] && [ "$2" = "--list" ]; then
+  printf 'Name Version Rev Size Publisher Notes\nvlc 3.0.21 2 100MB videolan -\n'
+  exit 0
+fi
+if [ "$1" = "list" ]; then
+  printf 'Name Version Rev Tracking Publisher Notes\nvlc 3.0.20 1 stable videolan -\n'
+  exit 0
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&snap_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let backends = HostBackends {
+            arch: None,
+            aur: None,
+            apt: None,
+            dnf: None,
+            zypper: None,
+            apk: None,
+            flatpak: Some(Arc::new(rig_backends::FlatpakBackend::new(
+                rig_backends::FlatpakBackendConfig {
+                    flatpak_bin: fp_bin,
+                },
+            ))),
+            snap: Some(Arc::new(rig_backends::SnapBackend::new(
+                rig_backends::SnapBackendConfig { snap_bin },
+            ))),
+            aur_scoped: false,
+        };
+
+        let online = check_updates_concurrent(&backends, false);
+        assert_eq!(online.flatpak_updates, Some(2));
+        assert_eq!(online.snap_updates, Some(1));
+        assert_eq!(online.total_known(), 3);
+
+        let offline = check_updates_concurrent(&backends, true);
+        assert_eq!(offline.flatpak_updates, None);
+        assert_eq!(offline.snap_updates, None);
+
+        let cache_file = cache_dir.join("catalog-test.rkyv");
+        let app_paths = AppPaths {
+            config_file: None,
+            themes_dir: None,
+            cache_file: Some(cache_file.clone()),
+            data_dir: None,
+            state_dir: Some(state_dir),
+            lock_file: None,
+        };
+        let cfg = Config::default();
+        let cancel = CancellationToken::new();
+        let warmed = warm_user_caches(&backends, Some(&cache_file), "test", &cfg, &cancel).await;
+        assert!(warmed.contains(&"extras".to_owned()));
+        assert!(cache_dir.join("installed-extras.rkyv").is_file());
+
+        assert_eq!(
+            run_cli_check_updates(
+                &backends,
+                &cfg,
+                &app_paths,
+                "test",
+                CheckUpdatesOpts {
+                    notify: false,
+                    refresh_cache: false,
+                    force: false,
+                    from_timer: false,
+                    json: true,
+                },
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_cli_check_updates(
+                &backends,
+                &cfg,
+                &app_paths,
+                "test",
+                CheckUpdatesOpts {
+                    notify: true,
+                    refresh_cache: true,
+                    force: false,
+                    from_timer: false,
+                    json: false,
+                },
+            )
+            .await
+            .unwrap(),
+            0
+        );
+    }
 }

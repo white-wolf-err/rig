@@ -551,12 +551,13 @@ pub async fn install_local_target(
                 return Ok(10);
             }
             let mut spec = PtyCommandSpec::new(makepkg_bin.to_string_lossy().into_owned())
-                .args(vec!["-si".to_owned(), "--needed".to_owned()]);
+                .args(makepkg_args(yes));
             spec.cwd = Some(build_dir);
             spec.scrub_askpass_env = true;
             spec.no_color = no_color;
             spec.scrollback_rows = cfg.general.scrollback_rows;
             write_active_run_marker(state_dir, &format!("makepkg: {}", pkgbuild_file.display()));
+            // Keep PTY stdin forwarding enabled in case makepkg invokes sudo for pacman -U.
             let rc = spawn_and_stream_pty(spec, true, None).await?;
             clear_active_run_marker(state_dir);
             rc
@@ -675,6 +676,14 @@ pub async fn install_local_target(
     Ok(exit_code)
 }
 
+fn makepkg_args(yes: bool) -> Vec<String> {
+    let mut args = vec!["-si".to_owned(), "--needed".to_owned()];
+    if yes {
+        args.push("--noconfirm".to_owned());
+    }
+    args
+}
+
 fn resolve_pkgbuild_dir(abs_path: &Path) -> Result<(PathBuf, PathBuf, Option<TempDir>), String> {
     if abs_path.is_dir() {
         let pb = abs_path.join("PKGBUILD");
@@ -753,6 +762,39 @@ mod tests {
         assert_eq!(classify_local_target("aur/paru"), None);
         assert_eq!(classify_local_target("flatpak/org.gnome.Calculator"), None);
         assert_eq!(classify_local_target("snap/hello-world"), None);
+        assert_eq!(
+            classify_local_target("./TOOL.DEB"),
+            Some(LocalTargetKind::Deb)
+        );
+        assert_eq!(
+            classify_local_target("./TOOL.RPM"),
+            Some(LocalTargetKind::Rpm)
+        );
+        assert_eq!(
+            classify_local_target("./a.tar.xz"),
+            Some(LocalTargetKind::Tarball)
+        );
+        assert_eq!(
+            classify_local_target("./a.tbz2"),
+            Some(LocalTargetKind::Tarball)
+        );
+    }
+
+    #[test]
+    fn resolves_dir_literal_pkgbuild_and_rejects_dir_without_pkgbuild() {
+        let tmp = TempDir::new().unwrap();
+        assert!(resolve_pkgbuild_dir(tmp.path()).is_err());
+        let pb = tmp.path().join("PKGBUILD");
+        fs::write(&pb, "pkgname=ok\n").unwrap();
+        let (found_pb, found_dir, guard) = resolve_pkgbuild_dir(tmp.path()).unwrap();
+        assert_eq!(found_pb, pb);
+        assert_eq!(found_dir, tmp.path());
+        assert!(guard.is_none());
+
+        let (file_pb, file_dir, file_guard) = resolve_pkgbuild_dir(&pb).unwrap();
+        assert_eq!(file_pb, pb);
+        assert_eq!(file_dir, tmp.path());
+        assert!(file_guard.is_none());
     }
 
     #[test]
@@ -764,5 +806,255 @@ mod tests {
         assert_eq!(pb.file_name().unwrap(), "PKGBUILD");
         assert_eq!(pb.parent().unwrap(), dir.as_path());
         assert!(fs::read_to_string(&pb).unwrap().contains("pkgname=demo"));
+    }
+
+    #[test]
+    fn makepkg_args_adds_noconfirm_only_when_yes_is_set() {
+        assert_eq!(makepkg_args(false), vec!["-si", "--needed"]);
+        assert_eq!(makepkg_args(true), vec!["-si", "--needed", "--noconfirm"]);
+    }
+
+    #[test]
+    fn local_target_kind_as_str_and_extra_extensions() {
+        assert_eq!(LocalTargetKind::Deb.as_str(), "deb");
+        assert_eq!(LocalTargetKind::Rpm.as_str(), "rpm");
+        assert_eq!(LocalTargetKind::ArchPkg.as_str(), "pacman-pkg");
+        assert_eq!(LocalTargetKind::Pkgbuild.as_str(), "pkgbuild");
+        assert_eq!(LocalTargetKind::FlatpakBundle.as_str(), "flatpak-bundle");
+        assert_eq!(LocalTargetKind::FlatpakRef.as_str(), "flatpakref");
+        assert_eq!(LocalTargetKind::AppImage.as_str(), "appimage");
+        assert_eq!(LocalTargetKind::Tarball.as_str(), "tarball");
+
+        for (p, exp) in [
+            ("./pkg.pkg.tar.xz", Some(LocalTargetKind::ArchPkg)),
+            ("./pkg.pkg.tar.gz", Some(LocalTargetKind::ArchPkg)),
+            ("./pkg.pkg.tar", Some(LocalTargetKind::ArchPkg)),
+            ("./app.txz", Some(LocalTargetKind::Tarball)),
+            ("./app.tzst", Some(LocalTargetKind::Tarball)),
+            ("./app.tar", Some(LocalTargetKind::Tarball)),
+            ("./app.unknown", None),
+        ] {
+            assert_eq!(classify_local_target(p), exp, "path {p}");
+        }
+        // Directory containing PKGBUILD classifies as Pkgbuild; empty dir classifies as None.
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(classify_local_target(tmp.path().to_str().unwrap()), None);
+        fs::write(tmp.path().join("PKGBUILD"), "pkgname=x\n").unwrap();
+        assert_eq!(
+            classify_local_target(tmp.path().to_str().unwrap()),
+            Some(LocalTargetKind::Pkgbuild)
+        );
+    }
+
+    #[tokio::test]
+    async fn install_local_target_reports_missing_backends_and_dry_runs_cleanly() {
+        use std::sync::Arc;
+
+        let tmp = TempDir::new().unwrap();
+        let deb = tmp.path().join("a.deb");
+        let rpm = tmp.path().join("a.rpm");
+        let pkg = tmp.path().join("a.pkg.tar.zst");
+        let pb = tmp.path().join("PKGBUILD");
+        let fp = tmp.path().join("a.flatpak");
+        let fpref = tmp.path().join("a.flatpakref");
+        for f in [&deb, &rpm, &pkg, &pb, &fp] {
+            fs::write(f, "demo").unwrap();
+        }
+        fs::write(
+            &fpref,
+            "[Flatpak Ref]\nName=org.example.App\nTitle=Example\nUrl=https://example.invalid\nRuntimeRepo=https://example.invalid/rt\n",
+        )
+        .unwrap();
+
+        let empty = HostBackends {
+            arch: None,
+            aur: None,
+            apt: None,
+            dnf: None,
+            zypper: None,
+            apk: None,
+            flatpak: None,
+            snap: None,
+            aur_scoped: false,
+        };
+        let app_paths = AppPaths {
+            config_file: None,
+            themes_dir: None,
+            cache_file: None,
+            data_dir: Some(tmp.path().join("data")),
+            state_dir: Some(tmp.path().join("state")),
+            lock_file: None,
+        };
+        let opts = LocalInstallOpts {
+            dry_run: true,
+            yes: true,
+            no_color: true,
+        };
+        let cfg = Config::default();
+
+        // Missing backends fail honestly with exit code 1.
+        for (p, k) in [
+            (&deb, LocalTargetKind::Deb),
+            (&rpm, LocalTargetKind::Rpm),
+            (&pkg, LocalTargetKind::ArchPkg),
+            (&pb, LocalTargetKind::Pkgbuild),
+            (&fp, LocalTargetKind::FlatpakBundle),
+            (&fpref, LocalTargetKind::FlatpakRef),
+        ] {
+            assert_eq!(
+                install_local_target(p.to_str().unwrap(), k, &empty, &cfg, &app_paths, opts)
+                    .await
+                    .unwrap(),
+                1,
+                "expected missing backend error for {k:?}"
+            );
+        }
+
+        // Mock Flatpak bundle & flatpakref dry-runs succeed without mutating system.
+        let with_fp = HostBackends {
+            flatpak: Some(Arc::new(rig_backends::FlatpakBackend::new(
+                rig_backends::FlatpakBackendConfig {
+                    flatpak_bin: tmp.path().join("flatpak"),
+                },
+            ))),
+            ..empty.clone()
+        };
+        assert_eq!(
+            install_local_target(
+                fp.to_str().unwrap(),
+                LocalTargetKind::FlatpakBundle,
+                &with_fp,
+                &cfg,
+                &app_paths,
+                opts
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            install_local_target(
+                fpref.to_str().unwrap(),
+                LocalTargetKind::FlatpakRef,
+                &with_fp,
+                &cfg,
+                &app_paths,
+                opts
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        // Missing file path fails with exit 1.
+        assert_eq!(
+            install_local_target(
+                tmp.path().join("nope.deb").to_str().unwrap(),
+                LocalTargetKind::Deb,
+                &empty,
+                &cfg,
+                &app_paths,
+                opts
+            )
+            .await
+            .unwrap(),
+            1
+        );
+
+        // AppImage delegation dry-run works via install_local_target.
+        let appimg = tmp.path().join("Tool-1.0.0.AppImage");
+        fs::write(&appimg, "#!/bin/sh\necho hi\n").unwrap();
+        assert_eq!(
+            install_local_target(
+                appimg.to_str().unwrap(),
+                LocalTargetKind::AppImage,
+                &empty,
+                &cfg,
+                &app_paths,
+                opts
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        // Mock AptBackend/DnfBackend/ZypperBackend dry-runs run cleanly (even if host dpkg-deb/rpm absent).
+        let with_apt = HostBackends {
+            apt: Some(Arc::new(rig_backends::AptBackend::new(
+                rig_backends::AptBackendConfig {
+                    apt_get_bin: tmp.path().join("apt-get"),
+                    apt_cache_bin: tmp.path().join("apt-cache"),
+                    apt_mark_bin: None,
+                    dpkg_query_bin: tmp.path().join("dpkg-query"),
+                    status_file: tmp.path().join("status"),
+                    lists_dir: tmp.path().join("lists"),
+                    extra_protected: Vec::new(),
+                },
+            ))),
+            ..empty.clone()
+        };
+        assert_eq!(
+            install_local_target(
+                deb.to_str().unwrap(),
+                LocalTargetKind::Deb,
+                &with_apt,
+                &cfg,
+                &app_paths,
+                opts
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        let with_dnf = HostBackends {
+            dnf: Some(Arc::new(rig_backends::DnfBackend::new(
+                rig_backends::DnfBackendConfig {
+                    dnf_bin: tmp.path().join("dnf5"),
+                    rpm_bin: tmp.path().join("rpm"),
+                    flavor: rig_backends::DnfFlavor::Dnf5,
+                    extra_protected: Vec::new(),
+                },
+            ))),
+            ..empty.clone()
+        };
+        assert_eq!(
+            install_local_target(
+                rpm.to_str().unwrap(),
+                LocalTargetKind::Rpm,
+                &with_dnf,
+                &cfg,
+                &app_paths,
+                opts
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        let with_zyp = HostBackends {
+            zypper: Some(Arc::new(rig_backends::ZypperBackend::new(
+                rig_backends::ZypperBackendConfig {
+                    zypper_bin: tmp.path().join("zypper"),
+                    rpm_bin: None,
+                    lock_path: tmp.path().join("zypp.pid"),
+                    extra_protected: Vec::new(),
+                },
+            ))),
+            ..empty
+        };
+        assert_eq!(
+            install_local_target(
+                rpm.to_str().unwrap(),
+                LocalTargetKind::Rpm,
+                &with_zyp,
+                &cfg,
+                &app_paths,
+                opts
+            )
+            .await
+            .unwrap(),
+            0
+        );
     }
 }

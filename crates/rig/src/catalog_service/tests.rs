@@ -1093,3 +1093,431 @@ fn semantic_routing_error_messages_are_honest_and_actionable() {
             .contains("missing Flatpak app ID")
     );
 }
+
+fn write_mock_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, body).expect("write mock script");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod mock");
+    p
+}
+
+#[test]
+fn host_backends_probe_filters_and_is_arch_host_cover_all_families() {
+    let tmp = TempDir::new().unwrap();
+    let arch_os = tmp.path().join("os-arch");
+    std::fs::write(&arch_os, "ID=cachyos\nID_LIKE=arch\n").unwrap();
+    assert!(is_arch_host(&arch_os));
+
+    let deb_os = tmp.path().join("os-deb");
+    std::fs::write(&deb_os, "ID=debian\n").unwrap();
+    // On hosts with /usr/bin/pacman, is_arch_host checks both os-release and pacman binary.
+    let expected_arch = Path::new("/usr/bin/pacman").is_file();
+    assert_eq!(is_arch_host(&deb_os), expected_arch);
+
+    for filter in [
+        "pacman", "arch", "aur", "apt", "dnf", "dnf5", "dnf4", "zypper", "apk", "flatpak", "snap",
+        "snapd", "bogus",
+    ] {
+        let hb = HostBackends::probe(&arch_os, AurHelperMode::Auto, Some(filter));
+        let reg = hb.to_registry();
+        match filter {
+            "pacman" | "arch" => {
+                assert!(hb.arch.is_some());
+                assert!(!hb.aur_scoped);
+                assert_eq!(hb.primary_backend_id(), Some(BackendId::Arch));
+                assert!(!reg.list().is_empty());
+            }
+            "aur" => {
+                assert!(hb.arch.is_some());
+                assert!(hb.aur_scoped);
+                assert_eq!(hb.primary_backend_id(), Some(BackendId::Arch));
+            }
+            "bogus" => {
+                assert!(hb.primary_backend().is_none());
+                assert!(hb.primary_backend_id().is_none());
+                assert!(hb.primary_source_stamps().is_empty());
+                assert!(reg.list().is_empty());
+            }
+            _ => {
+                // Other backends may or may not exist on the host, but probing must never panic
+                // and must never accidentally include Arch when scoped elsewhere.
+                assert!(hb.arch.is_none());
+                assert!(!hb.aur_scoped);
+            }
+        }
+    }
+
+    // Exercise primary_source_stamps/to_registry/primary_backend_id across synthetic non-Arch backends.
+    let apk_b = HostBackends {
+        arch: None,
+        aur: None,
+        apt: None,
+        dnf: None,
+        zypper: None,
+        apk: Some(Arc::new(ApkBackend::new(rig_backends::ApkBackendConfig {
+            apk_bin: tmp.path().join("apk"),
+            lock_path: tmp.path().join("lock"),
+            extra_protected: Vec::new(),
+        }))),
+        flatpak: None,
+        snap: None,
+        aur_scoped: false,
+    };
+    assert_eq!(apk_b.primary_backend_id(), Some(BackendId::Apk));
+    assert_eq!(apk_b.to_registry().list().len(), 1);
+    let _ = apk_b.primary_source_stamps();
+}
+
+#[test]
+fn resolve_pkg_keys_protected_targets_evaluate_lock_and_progress_snapshot() {
+    let cat = Catalog {
+        distro_id: "arch".into(),
+        packages: vec![
+            Package {
+                key: PkgKey::new(BackendId::Arch, "core", PkgScope::System, "pacman"),
+                version: "7.0-1".into(),
+                installed_version: Some("7.0-1".into()),
+                desc: "pkg manager".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+                version: "14.1-1".into(),
+                installed_version: Some("14.1-1".into()),
+                desc: "fast grep".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Arch, "core", PkgScope::System, "dup"),
+                version: "1.0-1".into(),
+                installed_version: None,
+                desc: "uninstalled".into(),
+                installed_size: None,
+                download_size: None,
+                installed: false,
+                explicit: false,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+            Package {
+                key: PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "dup"),
+                version: "2.0-1".into(),
+                installed_version: Some("2.0-1".into()),
+                desc: "installed".into(),
+                installed_size: None,
+                download_size: None,
+                installed: true,
+                explicit: true,
+                orphan: false,
+                foreign: false,
+                has_update: false,
+            },
+        ],
+        repo_counts: Vec::new(),
+    };
+
+    let pref_inst = resolve_pkg_keys(&cat, &["dup".to_owned()], true, BackendId::Arch);
+    assert_eq!(pref_inst[0].repo, "extra");
+    let pref_first = resolve_pkg_keys(&cat, &["dup".to_owned()], false, BackendId::Arch);
+    assert_eq!(pref_first[0].repo, "core");
+
+    let by_repo = resolve_pkg_keys(&cat, &["EXTRA/ripgrep".to_owned()], false, BackendId::Arch);
+    assert_eq!(by_repo[0].backend, BackendId::Arch);
+    assert_eq!(by_repo[0].repo, "extra");
+
+    let aur_key = resolve_pkg_keys(&cat, &["aur/paru".to_owned()], false, BackendId::Arch);
+    assert_eq!(aur_key[0].backend, BackendId::Aur);
+    let apt_key = resolve_pkg_keys(&cat, &["apt/bash".to_owned()], false, BackendId::Arch);
+    assert_eq!(apt_key[0].backend, BackendId::Apt);
+    let dnf_key = resolve_pkg_keys(&cat, &["dnf5/bash".to_owned()], false, BackendId::Arch);
+    assert_eq!(dnf_key[0].backend, BackendId::Dnf);
+    let fallback_aur = resolve_pkg_keys(&cat, &["ghost".to_owned()], false, BackendId::Aur);
+    assert_eq!(fallback_aur[0].repo, "aur");
+    let fallback_arch = resolve_pkg_keys(&cat, &["ghost".to_owned()], false, BackendId::Arch);
+    assert_eq!(fallback_arch[0].repo, "");
+
+    // evaluate_lock across all variants.
+    assert_eq!(evaluate_lock(&LockStatus::Unlocked), LockDecision::Clear);
+    assert!(matches!(
+        evaluate_lock(&LockStatus::Locked {
+            path: "/tmp/l".into(),
+            holder_pid: Some(12),
+            holder_cmd: Some("pacman".into()),
+            possibly_stale: false,
+        }),
+        LockDecision::Block(msg) if msg.contains("pid 12 (pacman)")
+    ));
+    assert!(matches!(
+        evaluate_lock(&LockStatus::Locked {
+            path: "/tmp/l".into(),
+            holder_pid: Some(99),
+            holder_cmd: None,
+            possibly_stale: false,
+        }),
+        LockDecision::Block(msg) if msg.contains("pid 99")
+    ));
+    assert!(matches!(
+        evaluate_lock(&LockStatus::Locked {
+            path: "/tmp/l".into(),
+            holder_pid: None,
+            holder_cmd: None,
+            possibly_stale: true,
+        }),
+        LockDecision::Block(msg) if msg.contains("possibly stale")
+    ));
+    assert!(matches!(
+        evaluate_lock(&LockStatus::Locked {
+            path: "/tmp/l".into(),
+            holder_pid: None,
+            holder_cmd: None,
+            possibly_stale: false,
+        }),
+        LockDecision::Block(msg) if msg.contains("active database lock")
+    ));
+
+    // protected_targets_for_plan catches protected package names.
+    let arch = ArchBackend::default();
+    let plan = TxPlan {
+        to_remove: vec![
+            PkgKey::new(BackendId::Arch, "core", PkgScope::System, "pacman"),
+            PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+        ],
+        ..TxPlan::default()
+    };
+    let prot = protected_targets_for_plan(&arch, &cat, &plan);
+    assert_eq!(prot.len(), 1);
+    assert_eq!(prot[0].name, "pacman");
+
+    // observe_snapshot_progress feeds VT cells cleanly.
+    let mut snap = TermSnapshot::empty(60, 4);
+    for (i, ch) in "(1/2) installing foo [##########] 50%".chars().enumerate() {
+        snap.cells[i].ch = ch;
+    }
+    let mut ext = rig_backends::PacmanProgressExtractor::default();
+    let mut st = ProgressState::new(Some(2));
+    observe_snapshot_progress(&snap, &mut ext, &mut st);
+    assert!(st.last_observation.is_some());
+
+    // print_pkg_detail handles populated fields and optional deps cleanly.
+    let detail = rig_core::PkgDetail {
+        description: Some("Fast grep".into()),
+        maintainer: Some("Maintainer".into()),
+        license: Some("MIT".into()),
+        url: Some("https://example.org".into()),
+        architecture: Some("x86_64".into()),
+        build_date: Some("2026-01-01".into()),
+        install_date: Some("2026-01-02".into()),
+        install_reason: Some("Explicit".into()),
+        validated_by: Some("Signature".into()),
+        groups: vec!["tools".into()],
+        provides: vec!["rg".into()],
+        depends: vec!["pcre2".into()],
+        optional_deps: vec!["git: vcs support".into(), "plain-opt".into()],
+        required_by: vec!["dev".into()],
+        conflicts: vec!["old-rg".into()],
+        replaces: vec!["rg-old".into()],
+        installed_size: Some(rig_core::ByteSize(4096)),
+        download_size: Some(rig_core::ByteSize(1024)),
+    };
+    print_pkg_detail(
+        &PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+        detail,
+    );
+    print_pkg_detail(
+        &PkgKey::new(BackendId::Arch, "", PkgScope::System, "minimal"),
+        rig_core::PkgDetail::default(),
+    );
+}
+
+#[tokio::test]
+async fn load_sync_search_list_info_and_extras_cache_work_with_mock_apk() {
+    let tmp = TempDir::new().unwrap();
+    let apk_bin = write_mock_script(
+        tmp.path(),
+        "apk",
+        r#"#!/bin/sh
+case "$1" in
+  list)
+    for a in "$@"; do
+      case "$a" in
+        --installed)
+          echo "busybox-1.36.1-r0 x86_64 {busybox} (GPL-2.0) [installed]"
+          exit 0
+          ;;
+        --available)
+          echo "busybox-1.36.1-r0 x86_64 {busybox} (GPL-2.0)"
+          echo "ripgrep-14.1.0-r0 x86_64 {ripgrep} (MIT)"
+          exit 0
+          ;;
+        --upgradable)
+          echo "busybox-1.36.1-r1 x86_64 {busybox} (GPL-2.0) [upgradable from: busybox-1.36.1-r0]"
+          exit 0
+          ;;
+      esac
+    done
+    exit 0
+    ;;
+  search)
+    exit 0
+    ;;
+  info)
+    for a in "$@"; do
+      if [ "$a" = "missing-pkg" ]; then
+        exit 1
+      fi
+      if [ "$a" = "com.example.App" ]; then
+        exit 1
+      fi
+    done
+    cat <<'EOF'
+ripgrep-14.1.0-r0 description:
+Line-oriented search tool
+
+ripgrep-14.1.0-r0 webpage:
+https://github.com/BurntSushi/ripgrep
+
+ripgrep-14.1.0-r0 installed size:
+4 MiB
+EOF
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+    );
+    let backend = ApkBackend::new(rig_backends::ApkBackendConfig {
+        apk_bin,
+        lock_path: tmp.path().join("apk.lock"),
+        extra_protected: Vec::new(),
+    });
+    let stamps = vec![SourceStamp {
+        path: tmp.path().join("apk").display().to_string(),
+        size_bytes: 100,
+        mtime_secs: 1_700_000_000,
+        mtime_nanos: 0,
+        inode: 1,
+    }];
+    let cache_file = tmp.path().join("catalog-alpine.rkyv");
+    let cancel = CancellationToken::new();
+
+    // Cold cache syncs and writes rkyv; second call hits warm cache.
+    assert!(try_load_warm_catalog(&stamps, Some(&cache_file)).is_none());
+    let synced = load_or_sync_catalog(
+        &backend,
+        stamps.clone(),
+        Some(&cache_file),
+        "alpine",
+        &cancel,
+    )
+    .await
+    .expect("sync apk");
+    assert!(synced.packages.iter().any(|p| p.key.name == "ripgrep"));
+    assert!(cache_file.is_file());
+    let warm = try_load_warm_catalog(&stamps, Some(&cache_file)).expect("warm cache hit");
+    assert_eq!(warm.packages.len(), synced.packages.len());
+
+    // Corrupt cache triggers miss cleanly.
+    let bad_cache = tmp.path().join("bad.rkyv");
+    std::fs::write(&bad_cache, b"corrupt-bytes").unwrap();
+    assert!(try_load_warm_catalog(&stamps, Some(&bad_cache)).is_none());
+
+    // write_installed_extras_cache writes installed-extras.rkyv alongside cache_file.
+    write_installed_extras_cache(Some(&cache_file), synced.packages.clone());
+    assert!(tmp.path().join(INSTALLED_EXTRAS_CACHE_FILE).is_file());
+    write_installed_extras_cache(None, Vec::new());
+
+    // run_cli_search, run_cli_list (with all filters), and run_cli_info (hit + miss + flatpak hint).
+    run_cli_search(
+        &backend,
+        stamps.clone(),
+        Some(&cache_file),
+        "alpine",
+        SearchConfig::default(),
+        "ripgrep",
+    )
+    .await
+    .expect("cli search");
+
+    run_cli_list(
+        &backend,
+        stamps.clone(),
+        Some(&cache_file),
+        "alpine",
+        CliListOpts {
+            installed: true,
+            updates: false,
+            orphans: false,
+            explicit: false,
+            foreign: false,
+        },
+    )
+    .await
+    .expect("cli list installed");
+
+    run_cli_list(
+        &backend,
+        stamps.clone(),
+        Some(&cache_file),
+        "alpine",
+        CliListOpts {
+            installed: false,
+            updates: true,
+            orphans: false,
+            explicit: true,
+            foreign: true,
+        },
+    )
+    .await
+    .expect("cli list filtered");
+
+    run_cli_info(
+        &backend,
+        None,
+        false,
+        stamps.clone(),
+        Some(&cache_file),
+        "alpine",
+        "ripgrep",
+    )
+    .await
+    .expect("cli info ripgrep");
+
+    let miss = run_cli_info(
+        &backend,
+        None,
+        false,
+        stamps.clone(),
+        Some(&cache_file),
+        "alpine",
+        "missing-pkg",
+    )
+    .await;
+    assert!(miss.is_err());
+
+    let fp_miss = run_cli_info(
+        &backend,
+        None,
+        false,
+        stamps,
+        Some(&cache_file),
+        "alpine",
+        "com.example.App",
+    )
+    .await;
+    assert!(fp_miss.is_err());
+}

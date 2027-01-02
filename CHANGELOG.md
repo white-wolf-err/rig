@@ -2,6 +2,21 @@
 
 All notable changes to `rig` are documented in this file.
 
+## 1.3.1 — 2027-01-02
+
+### Fixed
+- **Non-interactive `PKGBUILD` installs (`rig install --yes`):** `local_pkg.rs` now passes `--noconfirm` to `makepkg -si --needed` when `--yes` is set (`makepkg_args(yes)`), preventing `pacman -U` from stalling at `Proceed with installation? [Y/n]` while keeping PTY stdin forwarding enabled for `sudo`.
+- **Stricter local app ID validation:** `normalize_app_id` in `local_apps.rs` now explicitly rejects `/`, `\`, and `\0` instead of silently stripping them.
+
+### Testing
+- Added isolated CLI integration suite (`crates/rig/tests/cli_integration.rs`) with per-test `0700` `XDG_RUNTIME_DIR` and expanded multi-variation tests across `rig-core`, `rig-backends`, `rig-tui`, and `rig` (`325 → 378` tests, `0` failed, `0` deleted; zero new product dependencies).
+- Measured workspace coverage via `cargo-llvm-cov nextest --workspace`: lines `56.19% → 74.10%` (+17.91 pp), regions `55.42% → 72.82%` (+17.40 pp), functions `58.48% → 75.85%` (+17.37 pp), with `rig` jumping from `29.26% → 62.99%` (+33.73 pp).
+
+### Notes on verification
+- Passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`378` passed, `0` failed), `cargo test --doc --workspace`, `python3 scripts/check-docs.py`, the CI honesty & safety source gate, `cargo deny check`, `cargo audit`, and static `x86_64-unknown-linux-musl` build/install/purity checks (`DEMO DATA: 0`, `/home/atomic: 0`).
+- Live verified end-to-end: `.pkg.tar.zst` and `PKGBUILD` (`--yes`) install/remove in `archlinux:latest` Podman, `.rpm` build/install/remove (`rpm-build` + `dnf5`) in `fedora:latest` Podman, `.flatpak` bundle and `.flatpakref` in isolated host `XDG_DATA_HOME` (`--user`), real Flathub `flatpak --user` install/remove (`flathub/net.sourceforge.Pdfedit`, restored original state), and `rig clean --all` across `archlinux:latest`, `fedora:latest`, `debian:stable`, `alpine:latest`, and `opensuse/tumbleweed:latest`.
+- Remaining unverified item: live `snapd` PTY/CLI capture (`snap` is not installed on host and `ubuntu:latest` Podman has no booted `systemd`/`snapd` confinement; `// UNVERIFIED:` markers remain in `snap.rs` and `clean.rs`).
+
 ## 1.3.0 — 2027-01-01
 
 ### Added

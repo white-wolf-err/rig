@@ -180,3 +180,111 @@ fn map_indexed_to_ansi16(idx: u8) -> Color {
         _ => Color::Reset,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ColorDepth, resolve_theme};
+    use ratatui_core::layout::Rect;
+    use rig_core::{TermCell, TermCursor, ThemeId};
+
+    #[test]
+    fn renders_attributes_wide_chars_cursor_and_all_color_depths() {
+        let cells = vec![
+            TermCell {
+                ch: 'A',
+                width: 1,
+                fg: TermColor::Rgb(255, 80, 80),
+                bg: TermColor::Indexed(4),
+                attrs: TermCellAttrs::from_bits(
+                    TermCellAttrs::BOLD
+                        | TermCellAttrs::FAINT
+                        | TermCellAttrs::ITALIC
+                        | TermCellAttrs::UNDERLINE
+                        | TermCellAttrs::STRIKETHROUGH
+                        | TermCellAttrs::BLINK
+                        | TermCellAttrs::INVERSE,
+                ),
+            },
+            TermCell {
+                ch: '界',
+                width: 2,
+                fg: TermColor::Indexed(10),
+                bg: TermColor::Rgb(10, 20, 30),
+                attrs: TermCellAttrs::empty(),
+            },
+            TermCell {
+                ch: ' ',
+                width: 0,
+                fg: TermColor::Default,
+                bg: TermColor::Default,
+                attrs: TermCellAttrs::empty(),
+            },
+            TermCell {
+                ch: 'Z',
+                width: 1,
+                fg: TermColor::Default,
+                bg: TermColor::Default,
+                attrs: TermCellAttrs::empty(),
+            },
+        ];
+        let snap = TermSnapshot {
+            cols: 4,
+            rows: 1,
+            cells,
+            cursor: TermCursor {
+                row: 0,
+                col: 3,
+                visible: true,
+            },
+            dirty_gen: 1,
+            scroll_offset: 0,
+            scrollback_len: 0,
+        };
+
+        for depth in [
+            ColorDepth::Truecolor,
+            ColorDepth::Xterm256,
+            ColorDepth::Ansi16,
+            ColorDepth::Monochrome,
+        ] {
+            let theme = resolve_theme(&ThemeId::TokyoNight, depth);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+            TermPaneWidget::new(&snap, &theme)
+                .show_cursor(true)
+                .render(Rect::new(0, 0, 4, 1), &mut buf);
+            assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "A");
+            assert!(buf.cell((0, 0)).unwrap().modifier.contains(Modifier::BOLD));
+            assert!(
+                buf.cell((0, 0))
+                    .unwrap()
+                    .modifier
+                    .contains(Modifier::CROSSED_OUT)
+            );
+            assert!(
+                buf.cell((3, 0))
+                    .unwrap()
+                    .modifier
+                    .contains(Modifier::REVERSED)
+            );
+            if depth == ColorDepth::Monochrome {
+                assert_eq!(buf.cell((0, 0)).unwrap().fg, Color::Reset);
+            }
+        }
+
+        // Zero-sized rect and cursor-hidden path never panic.
+        let theme = resolve_theme(&ThemeId::TokyoNight, ColorDepth::Truecolor);
+        let mut empty_buf = Buffer::empty(Rect::new(0, 0, 1, 1));
+        TermPaneWidget::new(&snap, &theme)
+            .show_cursor(false)
+            .render(Rect::new(0, 0, 0, 0), &mut empty_buf);
+        TermPaneWidget::new(&snap, &theme)
+            .show_cursor(false)
+            .render(Rect::new(0, 0, 1, 1), &mut empty_buf);
+        for i in 0u8..=16 {
+            let _ = map_indexed_to_ansi16(i);
+        }
+        assert_eq!(map_rgb_to_ansi16(255, 255, 255), Color::White);
+        assert_eq!(map_rgb_to_ansi16(0, 0, 0), Color::Black);
+    }
+}

@@ -541,6 +541,17 @@ badhash  rig
             Some("2257925f34a5dd7d9b2ef6f685723ae255c0fca0454576639fac2c479feb1225")
         );
         assert_eq!(parse_sha256sums_for(manifest, "missing"), None);
+        assert_eq!(
+            parse_sha256sums_for("# comment\nnot-two-cols\n", "rig"),
+            None
+        );
+        assert_eq!(
+            parse_sha256sums_for(
+                "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  rig\n",
+                "rig"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -568,5 +579,47 @@ badhash  rig
 
         verify_and_install_binary(&staged, &real_hash, "v9.9.9", &target).unwrap();
         assert!(fs::read_to_string(&target).unwrap().contains("9.9.9"));
+        // Missing staged binary returns an error cleanly.
+        assert!(
+            verify_and_install_binary(
+                &dir.path().join("nonexistent"),
+                &real_hash,
+                "v9.9.9",
+                &target
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn semver_and_sha256_edge_cases() {
+        assert_eq!(
+            parse_semver("  v0.0.0  "),
+            Some(SemVer {
+                major: 0,
+                minor: 0,
+                patch: 0,
+                is_stable: true,
+                pre: String::new()
+            })
+        );
+        assert_eq!(parse_semver("1.2"), None);
+        assert_eq!(parse_semver("1.2.3.4"), None);
+        assert_eq!(parse_semver("1.a.3"), None);
+        assert_eq!(
+            is_newer_version("1.2.0-alpha.1", "1.2.0-beta.1"),
+            Some(true)
+        );
+        assert_eq!(
+            is_newer_version("1.2.0-beta.1", "1.2.0-alpha.1"),
+            Some(false)
+        );
+        assert_eq!(is_newer_version("1.2.0", "1.2.0"), Some(false));
+        assert_eq!(parse_sha256sums_for("", "rig"), None);
+        assert_eq!(parse_sha256sums_for("abcd  rig\n", "rig"), None);
+        assert_eq!(
+            parse_sha256sums_for(&format!("{}  rig-other\n", "a".repeat(64)), "rig"),
+            None
+        );
     }
 }

@@ -1466,5 +1466,259 @@ mod tests {
             ..default_opts
         };
         assert_eq!(all_opts.selected_categories().len(), 6);
+
+        let individual = CleanOpts {
+            cache: true,
+            uninstalled: true,
+            aur_cache: true,
+            flatpak: true,
+            rig_cache: true,
+            orphans: true,
+            ..default_opts
+        };
+        assert_eq!(individual.selected_categories().len(), 6);
+    }
+
+    #[test]
+    fn parse_paccache_dry_run_handles_edge_cases() {
+        assert_eq!(parse_paccache_dry_run(""), (0, None));
+        assert_eq!(
+            parse_paccache_dry_run(
+                "==> finished dry run: 2 candidates (disk space saved: 512 KiB)\n"
+            ),
+            (2, Some(512 * 1024))
+        );
+        assert_eq!(
+            parse_paccache_dry_run(
+                "==> finished dry run: 1 candidates (disk space saved: badsize)\n"
+            ),
+            (1, None)
+        );
+        assert_eq!(
+            parse_paccache_dry_run("==> finished dry run: badnum\n"),
+            (0, None)
+        );
+    }
+
+    #[test]
+    fn rig_cache_discovery_and_removal_skips_symlinks_and_preserves_active_files() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(cache_dir.join("catalog-arch.rkyv"), "12345").unwrap();
+        fs::write(cache_dir.join("aur-catalog.rkyv"), "678").unwrap();
+        fs::write(cache_dir.join("unrelated.txt"), "keep").unwrap();
+        fs::write(state_dir.join("rig.log"), "active").unwrap();
+        fs::write(state_dir.join("rig.log.1"), "old").unwrap();
+
+        let outside = tmp.path().join("outside.rkyv");
+        fs::write(&outside, "dont-touch").unwrap();
+        std::os::unix::fs::symlink(&outside, cache_dir.join("link.rkyv")).unwrap();
+
+        let paths = AppPaths {
+            config_file: None,
+            themes_dir: None,
+            cache_file: Some(cache_dir.join("catalog-arch.rkyv")),
+            data_dir: None,
+            state_dir: Some(state_dir.clone()),
+            lock_file: None,
+        };
+        let found = find_rig_cache_files(&paths);
+        assert_eq!(found.len(), 3);
+        let (removed, freed, errs) = remove_rig_cache_files(&found);
+        assert_eq!(removed, 3);
+        assert_eq!(freed, 11);
+        assert!(errs.is_empty());
+        assert!(cache_dir.join("unrelated.txt").exists());
+        assert!(state_dir.join("rig.log").exists());
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn build_cleanup_commands_and_tui_snapshot_cover_all_backends() {
+        use std::sync::Arc;
+
+        let empty_backends = HostBackends {
+            arch: None,
+            aur: None,
+            apt: None,
+            dnf: None,
+            zypper: None,
+            apk: None,
+            flatpak: None,
+            snap: None,
+            aur_scoped: false,
+        };
+        let mut insp = CleanInspection {
+            keep: 2,
+            native_cache_dirs: vec![PathBuf::from("/var/cache/pacman/pkg")],
+            orphan_names: vec!["orphan-a".to_owned()],
+            flatpak_scopes: vec!["user", "system"],
+            snap_disabled_note: Some("1 disabled".to_owned()),
+            items: vec![(
+                CleanCategoryId::NativeCache,
+                CleanInspectionItem {
+                    id: "cache".to_owned(),
+                    label: "Cache".to_owned(),
+                    available: true,
+                    reclaimable_bytes: None,
+                    total_dir_bytes: Some(1024),
+                    item_count: Some(1),
+                    needs_root: true,
+                    command_preview: None,
+                    note: None,
+                },
+            )],
+            ..CleanInspection::default()
+        };
+        let snap = insp.to_tui_snapshot();
+        assert_eq!(snap.keep, 2);
+        assert_eq!(snap.items[0].reclaimable_bytes, Some(1024));
+        assert!(!snap.items[0].exact_reclaimable);
+        assert_eq!(snap.snap_note.as_deref(), Some("1 disabled"));
+
+        let apt_b = HostBackends {
+            apt: Some(Arc::new(rig_backends::AptBackend::new(
+                rig_backends::AptBackendConfig {
+                    apt_get_bin: PathBuf::from("/usr/bin/apt-get"),
+                    apt_cache_bin: PathBuf::from("/usr/bin/apt-cache"),
+                    apt_mark_bin: None,
+                    dpkg_query_bin: PathBuf::from("/usr/bin/dpkg-query"),
+                    status_file: PathBuf::from("/var/lib/dpkg/status"),
+                    lists_dir: PathBuf::from("/var/lib/apt/lists"),
+                    extra_protected: Vec::new(),
+                },
+            ))),
+            ..empty_backends.clone()
+        };
+        let apt_cmds = build_cleanup_commands(
+            &apt_b,
+            &insp,
+            &[CleanCategoryId::NativeCache, CleanCategoryId::Orphans],
+        );
+        assert_eq!(apt_cmds[0].0, "apt-get clean");
+        assert_eq!(apt_cmds[1].0, "apt-get autoremove");
+
+        let dnf_b = HostBackends {
+            dnf: Some(Arc::new(rig_backends::DnfBackend::new(
+                rig_backends::DnfBackendConfig {
+                    dnf_bin: PathBuf::from("/usr/bin/dnf5"),
+                    rpm_bin: PathBuf::from("/usr/bin/rpm"),
+                    flavor: DnfFlavor::Dnf5,
+                    extra_protected: Vec::new(),
+                },
+            ))),
+            ..empty_backends.clone()
+        };
+        assert_eq!(
+            build_cleanup_commands(&dnf_b, &insp, &[CleanCategoryId::NativeCache])[0].0,
+            "dnf5 clean all"
+        );
+
+        let dnf4_b = HostBackends {
+            dnf: Some(Arc::new(rig_backends::DnfBackend::new(
+                rig_backends::DnfBackendConfig {
+                    dnf_bin: PathBuf::from("/usr/bin/dnf"),
+                    rpm_bin: PathBuf::from("/usr/bin/rpm"),
+                    flavor: DnfFlavor::Dnf4,
+                    extra_protected: Vec::new(),
+                },
+            ))),
+            ..empty_backends.clone()
+        };
+        assert_eq!(
+            build_cleanup_commands(&dnf4_b, &insp, &[CleanCategoryId::NativeCache])[0].0,
+            "dnf clean all"
+        );
+
+        let zyp_b = HostBackends {
+            zypper: Some(Arc::new(rig_backends::ZypperBackend::new(
+                rig_backends::ZypperBackendConfig {
+                    zypper_bin: PathBuf::from("/usr/bin/zypper"),
+                    rpm_bin: None,
+                    lock_path: PathBuf::from("/var/run/zypp.pid"),
+                    extra_protected: Vec::new(),
+                },
+            ))),
+            ..empty_backends.clone()
+        };
+        assert_eq!(
+            build_cleanup_commands(&zyp_b, &insp, &[CleanCategoryId::NativeCache])[0].0,
+            "zypper clean --all"
+        );
+
+        let apk_b = HostBackends {
+            apk: Some(Arc::new(rig_backends::ApkBackend::new(
+                rig_backends::ApkBackendConfig {
+                    apk_bin: PathBuf::from("/sbin/apk"),
+                    lock_path: PathBuf::from("/lib/apk/db/lock"),
+                    extra_protected: Vec::new(),
+                },
+            ))),
+            ..empty_backends.clone()
+        };
+        assert_eq!(
+            build_cleanup_commands(&apk_b, &insp, &[CleanCategoryId::NativeCache])[0].0,
+            "apk cache clean"
+        );
+
+        let fp_b = HostBackends {
+            flatpak: Some(Arc::new(FlatpakBackend::new(
+                rig_backends::FlatpakBackendConfig {
+                    flatpak_bin: PathBuf::from("/usr/bin/flatpak"),
+                },
+            ))),
+            ..empty_backends.clone()
+        };
+        let fp_cmds = build_cleanup_commands(&fp_b, &insp, &[CleanCategoryId::FlatpakUnused]);
+        assert_eq!(fp_cmds.len(), 2);
+        assert!(fp_cmds[0].0.contains("--user --unused"));
+        assert!(fp_cmds[1].0.contains("--system --unused"));
+        assert!(!fp_cmds[0].1.needs_root);
+
+        let arch_b = HostBackends {
+            arch: Some(Arc::new(rig_backends::ArchBackend::default())),
+            ..empty_backends
+        };
+        let arch_orph = build_cleanup_commands(&arch_b, &insp, &[CleanCategoryId::Orphans]);
+        assert_eq!(arch_orph.len(), 1);
+        assert!(arch_orph[0].1.args.contains(&"orphan-a".to_owned()));
+        insp.orphan_names.clear();
+        assert!(build_cleanup_commands(&arch_b, &insp, &[CleanCategoryId::Orphans]).is_empty());
+    }
+
+    #[test]
+    fn mock_flatpak_scopes_snap_disabled_note_and_cat_id_strings() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        assert_eq!(cat_id_str(CleanCategoryId::NativeCache), "cache");
+        assert_eq!(cat_id_str(CleanCategoryId::UninstalledCache), "uninstalled");
+        assert_eq!(cat_id_str(CleanCategoryId::Orphans), "orphans");
+        assert_eq!(cat_id_str(CleanCategoryId::AurCache), "aur-cache");
+        assert_eq!(cat_id_str(CleanCategoryId::FlatpakUnused), "flatpak");
+        assert_eq!(cat_id_str(CleanCategoryId::RigCache), "rig-cache");
+
+        let tmp = TempDir::new().unwrap();
+        let fp_bin = tmp.path().join("flatpak");
+        fs::write(&fp_bin, "#!/bin/sh\necho user\necho system\n").unwrap();
+        fs::set_permissions(&fp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let fp = FlatpakBackend::new(rig_backends::FlatpakBackendConfig {
+            flatpak_bin: fp_bin,
+        });
+        assert_eq!(detect_flatpak_scopes(&fp), vec!["user", "system"]);
+
+        let snap_bin = tmp.path().join("snap");
+        fs::write(
+            &snap_bin,
+            "#!/bin/sh\necho 'Name Version Rev Tracking Publisher Notes'\necho 'foo 1.0 1 stable pub disabled'\necho 'foo 1.1 2 stable pub -'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&snap_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let snap = SnapBackend::new(rig_backends::SnapBackendConfig { snap_bin });
+        let note = probe_snap_disabled_note(&snap).expect("disabled snap note");
+        assert!(note.contains("1 disabled snap revision"));
     }
 }

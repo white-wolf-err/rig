@@ -562,5 +562,42 @@ mod tests {
         assert!(plan_add_repo("ppa:-bad/name", &apt).is_err());
         assert!(plan_add_repo("copr:owner/proj", &apt).is_err());
         assert!(plan_add_repo("https://example.com/app.repo", &apt).is_err());
+
+        // Verify distro-specific examples and display_line helper.
+        assert!(ppa.display_line().starts_with("add-apt-repository -y "));
+        assert!(!repo_examples_for(&apt).is_empty());
+        assert!(!repo_examples_for(&zyp).is_empty());
+        assert!(
+            !repo_examples_for(&HostRepoCaps {
+                primary: Some(BackendId::Arch),
+                is_dnf5: false,
+                has_flatpak: true,
+            })
+            .is_empty()
+        );
+        assert!(
+            !repo_examples_for(&HostRepoCaps {
+                primary: Some(BackendId::Dnf),
+                is_dnf5: true,
+                has_flatpak: false,
+            })
+            .is_empty()
+        );
+        assert!(
+            !repo_examples_for(&HostRepoCaps {
+                primary: Some(BackendId::Apk),
+                is_dnf5: false,
+                has_flatpak: false,
+            })
+            .is_empty()
+        );
+
+        // Reject shell metacharacters, empty input, too many tokens, and http on zypper.
+        assert!(plan_add_repo("", &apt).is_err());
+        assert!(plan_add_repo("a b c", &apt).is_err());
+        assert!(plan_add_repo("myrepo https://example.com/repo/", &apt).is_err());
+        assert!(plan_add_repo("https://example.com/repo/", &zyp).is_ok());
+        assert!(plan_add_repo("https://example.com/app.repo", &zyp).is_ok());
+        assert!(plan_add_repo("https://example.com/app.flatpakrepo?v=1", &apt).is_ok());
     }
 }

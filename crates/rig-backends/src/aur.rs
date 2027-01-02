@@ -1826,4 +1826,80 @@ aur/baz 3.0.0-1 [+1 ~0.00] [Installed]
             let _ = classify_curl_error(18, s.len() as u64, &s);
         }
     }
+
+    #[test]
+    fn aur_validators_headers_curl_errors_and_commands_cover_edge_cases() {
+        assert!(validate_aur_pkg_name("paru-bin"));
+        assert!(validate_aur_pkg_name("lib32-foo+bar.git"));
+        assert!(!validate_aur_pkg_name(""));
+        assert!(!validate_aur_pkg_name("-flag"));
+        assert!(!validate_aur_pkg_name("bad/name"));
+        assert!(!validate_aur_pkg_name("bad;name"));
+
+        let (status, content_len, etag) =
+            parse_http_headers("HTTP/2 304 \r\nETag: \"abc123\"\r\nContent-Length: 42\r\n");
+        assert_eq!(status, Some(304));
+        assert_eq!(content_len, Some(42));
+        assert_eq!(etag.as_deref(), Some("\"abc123\""));
+
+        let e_dns = classify_curl_error(6, 0, "Could not resolve host");
+        assert!(e_dns.contains("No internet connection"));
+        let e_conn = classify_curl_error(7, 0, "Failed to connect");
+        assert!(e_conn.contains("No internet connection"));
+        let e_tls = classify_curl_error(60, 0, "SSL certificate problem");
+        assert!(!e_tls.is_empty());
+        let e_timeout_zero = classify_curl_error(28, 0, "Operation timed out");
+        assert!(e_timeout_zero.contains("timed out"));
+        let e_timeout_some = classify_curl_error(28, 2048, "Operation timed out");
+        assert!(e_timeout_some.contains("stalled after"));
+        let e_partial_zero = classify_curl_error(18, 0, "transfer closed");
+        assert!(e_partial_zero.contains("dropped"));
+        let e_partial_some = classify_curl_error(18, 128, "transfer closed");
+        assert!(e_partial_some.contains("Connection lost after"));
+        let e_http = classify_curl_error(22, 0, "HTTP 503");
+        assert!(e_http.contains("HTTP error"));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let aur = AurBackend::new(AurBackendConfig {
+            helper: AurHelperKind::Paru,
+            helper_bin: PathBuf::from("/usr/bin/paru"),
+            pacman_bin: PathBuf::from("/usr/bin/pacman"),
+            lock_path: dir.path().join("db.lck"),
+            extra_protected: Vec::new(),
+        });
+        let upg = aur.build_full_upgrade_command(&ExecOpts {
+            interactive: false,
+            no_color: true,
+        });
+        assert_eq!(upg.args, vec!["--color", "never", "--noconfirm", "-Syu"]);
+        assert!(!upg.needs_root);
+
+        let upg_color = aur.build_full_upgrade_command(&ExecOpts {
+            interactive: true,
+            no_color: false,
+        });
+        assert_eq!(upg_color.args, vec!["-Syu"]);
+        assert!(!upg_color.needs_root);
+
+        let arch = crate::arch::ArchBackend::default();
+        let mixed_plan = TxPlan {
+            explicit_targets: vec![
+                PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+                PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "paru-bin"),
+            ],
+            ..TxPlan::default()
+        };
+        let mixed = aur.build_mixed_commands(
+            &arch,
+            &mixed_plan,
+            &ExecOpts {
+                interactive: false,
+                no_color: true,
+            },
+        );
+        assert_eq!(mixed.len(), 2);
+        assert!(mixed[0].needs_root);
+        assert!(!mixed[1].needs_root);
+        assert!(matches!(aur.check_locks(), LockStatus::Unlocked));
+    }
 }

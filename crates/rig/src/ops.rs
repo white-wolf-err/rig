@@ -1443,4 +1443,89 @@ mod tests {
         assert!(parsed.general.terminal_progress);
         assert!(parsed.general.terminal_osc52);
     }
+
+    #[test]
+    fn pkgbuild_baseline_history_limits_and_dir_bytes_enforce_safety() {
+        let dir = TempDir::new().unwrap();
+
+        // Reject invalid AUR package names (traversal / uppercase / empty).
+        assert!(save_pkgbuild_baseline(Some(dir.path()), "../evil", "x").is_err());
+        assert!(save_pkgbuild_baseline(Some(dir.path()), "", "x").is_err());
+        assert!(read_pkgbuild_baseline(Some(dir.path()), "../evil").is_none());
+        assert!(save_pkgbuild_baseline(None, "valid-pkg", "x").is_err());
+
+        // Round-trip valid baseline & refuse symlink read.
+        save_pkgbuild_baseline(Some(dir.path()), "valid-pkg", "pkgname=valid-pkg\n").unwrap();
+        assert_eq!(
+            read_pkgbuild_baseline(Some(dir.path()), "valid-pkg").as_deref(),
+            Some("pkgname=valid-pkg\n")
+        );
+        let outside = dir.path().join("outside.pb");
+        fs::write(&outside, "secret").unwrap();
+        let sym = dir.path().join("pkgbuilds/sym-pkg.PKGBUILD");
+        std::os::unix::fs::symlink(&outside, &sym).unwrap();
+        assert!(read_pkgbuild_baseline(Some(dir.path()), "sym-pkg").is_none());
+
+        // History limit=0, malformed lines skipped, newest-first order.
+        let hist_path = dir.path().join("history.jsonl");
+        fs::write(&hist_path, "not-json\n").unwrap();
+        for i in 0..4 {
+            record_tx_history(
+                Some(dir.path()),
+                &HistoryEntry {
+                    timestamp_secs: 100 + i,
+                    action: format!("act-{i}"),
+                    packages: vec![format!("pkg-{i}")],
+                    exit_code: Some(0),
+                    success: true,
+                },
+            );
+        }
+        assert!(read_recent_history(Some(dir.path()), 0).is_empty());
+        let top2 = read_recent_history(Some(dir.path()), 2);
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].action, "act-3");
+        assert_eq!(top2[1].action, "act-2");
+        assert_eq!(read_recent_history(Some(dir.path()), 20).len(), 4);
+        assert!(read_recent_history(None, 5).is_empty());
+
+        // Nested dir regular bytes ignores symlinks and filters suffixes.
+        let sub = dir.path().join("sub/nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(dir.path().join("sub/a.zst"), "1234").unwrap();
+        fs::write(sub.join("b.txt"), "56").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("sub/link.zst")).unwrap();
+        assert_eq!(
+            dir_regular_file_bytes(&dir.path().join("sub"), Some(".zst")),
+            4
+        );
+        assert_eq!(dir_regular_file_bytes(&dir.path().join("sub"), None), 6);
+
+        // `run_cli_config` off-arch aur-helper error and None app paths.
+        let empty_paths = AppPaths {
+            config_file: None,
+            themes_dir: None,
+            cache_file: None,
+            data_dir: None,
+            state_dir: None,
+            lock_file: None,
+        };
+        assert_eq!(
+            run_cli_config(ConfigCommand::Path, &empty_paths, false).unwrap(),
+            1
+        );
+        let cfg_paths = AppPaths {
+            config_file: Some(dir.path().join("config.toml")),
+            ..empty_paths
+        };
+        assert_eq!(
+            run_cli_config(ConfigCommand::AurHelper { mode: None }, &cfg_paths, false).unwrap(),
+            1
+        );
+        // `expand_stdin_targets` passes non-`-` targets verbatim.
+        assert_eq!(
+            expand_stdin_targets(&["alpha".to_owned(), "beta".to_owned()]).unwrap(),
+            vec!["alpha", "beta"]
+        );
+    }
 }

@@ -726,3 +726,337 @@ async fn sync_and_merge_extras_updates_cache_preserves_on_failure_and_respects_c
     .expect("cold partial catalog");
     assert_eq!(read_extras_names(&cold_cache), vec!["ripgrep"]);
 }
+
+#[test]
+fn build_steps_summarize_plan_and_input_mappers_cover_all_variations() {
+    let arch = Arc::new(rig_backends::ArchBackend::default());
+    let aur = Arc::new(rig_backends::AurBackend::new(
+        rig_backends::AurBackendConfig {
+            helper: rig_backends::AurHelperKind::Paru,
+            helper_bin: PathBuf::from("/usr/bin/paru"),
+            pacman_bin: PathBuf::from("/usr/bin/pacman"),
+            lock_path: PathBuf::from("/tmp/nonexistent-rig.lck"),
+            extra_protected: Vec::new(),
+        },
+    ));
+    let fp = Arc::new(rig_backends::FlatpakBackend::new(
+        rig_backends::FlatpakBackendConfig {
+            flatpak_bin: PathBuf::from("/usr/bin/flatpak"),
+        },
+    ));
+    let snap = Arc::new(rig_backends::SnapBackend::new(
+        rig_backends::SnapBackendConfig {
+            snap_bin: PathBuf::from("/usr/bin/snap"),
+        },
+    ));
+    let full_backends = HostBackends {
+        arch: Some(Arc::clone(&arch)),
+        aur: Some(aur),
+        apt: None,
+        dnf: None,
+        zypper: None,
+        apk: None,
+        flatpak: Some(fp),
+        snap: Some(snap),
+        aur_scoped: false,
+    };
+
+    // Mixed Arch + AUR + Flatpak + Snap orders native -> AUR -> Flatpak -> Snap.
+    let mixed = TxPlan {
+        explicit_targets: vec![
+            PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+            PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "paru-bin"),
+            PkgKey::new(
+                BackendId::Flatpak,
+                "flathub",
+                PkgScope::User,
+                "org.gnome.Calculator",
+            ),
+            PkgKey::new(BackendId::Snap, "snap", PkgScope::System, "vlc"),
+        ],
+        to_install: vec![
+            PkgKey::new(BackendId::Arch, "extra", PkgScope::System, "ripgrep"),
+            PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "paru-bin"),
+            PkgKey::new(
+                BackendId::Flatpak,
+                "flathub",
+                PkgScope::User,
+                "org.gnome.Calculator",
+            ),
+            PkgKey::new(BackendId::Snap, "snap", PkgScope::System, "vlc"),
+        ],
+        ..TxPlan::default()
+    };
+    let steps =
+        build_steps_for_plan(&full_backends, arch.as_ref(), &mixed, false, false, true).unwrap();
+    assert!(steps.len() >= 4);
+    assert!(steps[0].cmd.needs_root);
+    assert!(!steps[1].cmd.needs_root);
+    assert!(steps[1].pty_interactive);
+
+    // Missing AUR / Flatpak / Snap fail with clear errors.
+    let empty_extras = HostBackends {
+        arch: Some(Arc::clone(&arch)),
+        aur: None,
+        apt: None,
+        dnf: None,
+        zypper: None,
+        apk: None,
+        flatpak: None,
+        snap: None,
+        aur_scoped: false,
+    };
+    for k in [
+        PkgKey::new(BackendId::Aur, "aur", PkgScope::System, "paru-bin"),
+        PkgKey::new(BackendId::Flatpak, "flathub", PkgScope::User, "org.app"),
+        PkgKey::new(BackendId::Snap, "snap", PkgScope::System, "vlc"),
+    ] {
+        let p = TxPlan {
+            to_install: vec![k],
+            ..TxPlan::default()
+        };
+        assert!(
+            build_steps_for_plan(&empty_extras, arch.as_ref(), &p, false, false, false).is_err()
+        );
+    }
+
+    // Native remove + install splits cleanly into 2 ordered steps.
+    let rm_add = TxPlan {
+        to_remove: vec![PkgKey::new(
+            BackendId::Arch,
+            "extra",
+            PkgScope::System,
+            "old",
+        )],
+        to_install: vec![PkgKey::new(
+            BackendId::Arch,
+            "extra",
+            PkgScope::System,
+            "new",
+        )],
+        ..TxPlan::default()
+    };
+    let split =
+        build_steps_for_plan(&empty_extras, arch.as_ref(), &rm_add, false, false, false).unwrap();
+    assert_eq!(split.len(), 2);
+
+    // summarize_tx_plan covers all 8 install/upgrade/remove combos.
+    let k = |n: &str| PkgKey::new(BackendId::Arch, "extra", PkgScope::System, n);
+    let cases = [
+        (vec![], vec![], vec![], "transaction"),
+        (vec![k("a")], vec![], vec![], "install"),
+        (vec![], vec![k("a")], vec![], "upgrade"),
+        (vec![], vec![], vec![k("a")], "remove"),
+        (vec![k("a")], vec![k("b")], vec![], "install+upgrade"),
+        (vec![k("a")], vec![], vec![k("b")], "install+remove"),
+        (vec![], vec![k("a")], vec![k("b")], "upgrade+remove"),
+        (
+            vec![k("a")],
+            vec![k("a"), k("b")],
+            vec![k("c")],
+            "install+upgrade+remove",
+        ),
+    ];
+    for (inst, upg, rem, label) in cases {
+        let (act, names) = super::exec::summarize_tx_plan(&TxPlan {
+            to_install: inst,
+            to_upgrade: upg,
+            to_remove: rem,
+            ..TxPlan::default()
+        });
+        assert_eq!(act, label);
+        if label == "install+upgrade+remove" {
+            assert_eq!(names, vec!["a", "b", "c"]);
+        }
+    }
+
+    // merge_snap_catalog preserves installed metadata and keeps local-only snaps.
+    let base_snap = Catalog {
+        distro_id: "test".into(),
+        packages: vec![
+            make_test_pkg(BackendId::Snap, "snap", PkgScope::System, "vlc", true),
+            make_test_pkg(BackendId::Snap, "snap", PkgScope::System, "local-s", true),
+        ],
+        repo_counts: Vec::new(),
+    };
+    let mut remote_vlc = make_test_pkg(BackendId::Snap, "snap", PkgScope::System, "vlc", false);
+    remote_vlc.desc = "Media player".into();
+    let merged_snap = merge_snap_catalog(
+        &base_snap,
+        &[
+            remote_vlc,
+            make_test_pkg(BackendId::Snap, "snap", PkgScope::System, "gimp", false),
+        ],
+    );
+    assert_eq!(merged_snap.packages.len(), 3);
+    assert_eq!(
+        merged_snap
+            .packages
+            .iter()
+            .find(|p| p.key.name == "vlc")
+            .unwrap()
+            .desc
+            .as_str(),
+        "Media player"
+    );
+
+    // FrameGate::next_deadline & repo_caps & source_status.
+    let mut gate = FrameGate::default();
+    let now = Instant::now();
+    assert_eq!(gate.next_deadline(false, now), None);
+    assert_eq!(gate.next_deadline(true, now), Some(Duration::ZERO));
+    gate.mark_drawn(now);
+    assert!(gate.next_deadline(true, now).unwrap() > Duration::ZERO);
+
+    let caps = build_repo_caps(&full_backends);
+    assert_eq!(caps.primary, Some(BackendId::Arch));
+    assert!(caps.has_flatpak);
+    let ss = build_source_status(&full_backends, &Config::default(), false);
+    assert!(ss.has_flatpak);
+    assert!(ss.has_snap);
+
+    // map_key_event, map_mouse_event, map_crossterm_event.
+    assert!(
+        map_key_event(CtKeyEvent::new_with_kind(
+            CtKeyCode::Char('a'),
+            CtKeyModifiers::NONE,
+            KeyEventKind::Release
+        ))
+        .is_none()
+    );
+    let ke = map_key_event(CtKeyEvent::new(
+        CtKeyCode::Char('c'),
+        CtKeyModifiers::CONTROL | CtKeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(ke.code, KeyCode::Char('c'));
+    assert!(ke.modifiers.ctrl && ke.modifiers.shift);
+    assert!(map_key_event(CtKeyEvent::new(CtKeyCode::CapsLock, CtKeyModifiers::NONE)).is_none());
+    for code in [
+        CtKeyCode::Enter,
+        CtKeyCode::Esc,
+        CtKeyCode::Tab,
+        CtKeyCode::BackTab,
+        CtKeyCode::Backspace,
+        CtKeyCode::Insert,
+        CtKeyCode::Delete,
+        CtKeyCode::Up,
+        CtKeyCode::Down,
+        CtKeyCode::Left,
+        CtKeyCode::Right,
+        CtKeyCode::Home,
+        CtKeyCode::End,
+        CtKeyCode::PageUp,
+        CtKeyCode::PageDown,
+        CtKeyCode::F(5),
+    ] {
+        assert!(map_key_event(CtKeyEvent::new(code, CtKeyModifiers::NONE)).is_some());
+    }
+    assert!(
+        map_mouse_event(CtMouseEvent {
+            kind: CtMouseEventKind::Down(CtMouseButton::Left),
+            column: 1,
+            row: 2,
+            modifiers: CtKeyModifiers::NONE,
+        })
+        .is_some()
+    );
+    assert!(
+        map_mouse_event(CtMouseEvent {
+            kind: CtMouseEventKind::Down(CtMouseButton::Right),
+            column: 1,
+            row: 2,
+            modifiers: CtKeyModifiers::NONE,
+        })
+        .is_some()
+    );
+    assert!(
+        map_mouse_event(CtMouseEvent {
+            kind: CtMouseEventKind::Down(CtMouseButton::Middle),
+            column: 1,
+            row: 2,
+            modifiers: CtKeyModifiers::NONE,
+        })
+        .is_some()
+    );
+    assert!(
+        map_mouse_event(CtMouseEvent {
+            kind: CtMouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: CtKeyModifiers::NONE,
+        })
+        .is_some()
+    );
+    assert!(
+        map_mouse_event(CtMouseEvent {
+            kind: CtMouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: CtKeyModifiers::NONE,
+        })
+        .is_some()
+    );
+    assert!(
+        map_mouse_event(CtMouseEvent {
+            kind: CtMouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: CtKeyModifiers::NONE,
+        })
+        .is_none()
+    );
+    assert!(matches!(
+        map_crossterm_event(CrosstermEvent::Paste("hi".to_owned())),
+        Some(Msg::Paste(s)) if s == "hi"
+    ));
+    assert!(matches!(
+        map_crossterm_event(CrosstermEvent::Resize(120, 40)),
+        Some(Msg::Resize(120, 40))
+    ));
+    assert!(map_crossterm_event(CrosstermEvent::FocusGained).is_none());
+
+    // compute_osc94_state across disabled, running indeterminate, running determinate, and failed.
+    let mut state = AppState::new(
+        "test".to_owned(),
+        "pacman".to_owned(),
+        rig_tui::resolve_theme(
+            &rig_core::ThemeId::TokyoNight,
+            rig_tui::ColorDepth::Truecolor,
+        ),
+        rig_tui::ColorDepth::Truecolor,
+        rig_tui::IconSet::ASCII,
+        false,
+    );
+    state.terminal_progress = true;
+    assert_eq!(compute_osc94_state(&state), None);
+    let mut exec = rig_tui::ExecModalState::new("pacman -S x".to_owned(), false);
+    state.modal = Some(ModalState::Exec(Box::new(exec.clone())));
+    assert_eq!(compute_osc94_state(&state), Some(Osc94State::Indeterminate));
+    exec.progress.phases[0].status =
+        rig_core::PhaseStatus::Active(rig_core::ProgressSignal::Determinate {
+            done: 1,
+            total: 2,
+            bytes_done: None,
+            bytes_total: None,
+            speed_bps: None,
+            eta_secs: None,
+        });
+    state.modal = Some(ModalState::Exec(Box::new(exec.clone())));
+    assert_eq!(
+        compute_osc94_state(&state),
+        Some(Osc94State::Determinate(50))
+    );
+    exec.running = false;
+    exec.completion = Some(rig_tui::ExecCompletion {
+        exit_code: Some(1),
+        interrupted: false,
+        success: false,
+        tail_lines: vec!["boom".to_owned()],
+        applied: Vec::new(),
+        download_size: None,
+        net_size_delta: None,
+    });
+    state.modal = Some(ModalState::Exec(Box::new(exec)));
+    assert_eq!(compute_osc94_state(&state), Some(Osc94State::Failed));
+}

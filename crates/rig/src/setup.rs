@@ -1381,4 +1381,158 @@ mod tests {
         assert_eq!(plan.completions[0].0, CompletionShell::Zsh);
         assert!(plan.completions[0].2, "should flag overwrite=true");
     }
+
+    #[test]
+    fn detect_distro_family_covers_all_os_release_and_binary_fallbacks() {
+        let mk_os = |id: &str, id_like: &str| OsReleaseInfo {
+            id: id.to_owned(),
+            id_like: id_like.split_whitespace().map(str::to_owned).collect(),
+        };
+        assert_eq!(
+            detect_distro_family(&mk_os("cachyos", "arch"), false, false, false, false, false),
+            DistroFamily::Arch
+        );
+        assert_eq!(
+            detect_distro_family(&mk_os("unknown", ""), true, false, false, false, false),
+            DistroFamily::Arch
+        );
+        assert_eq!(
+            detect_distro_family(
+                &mk_os("ubuntu", "debian"),
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            DistroFamily::Debian
+        );
+        assert_eq!(
+            detect_distro_family(&mk_os("unknown", ""), false, true, false, false, false),
+            DistroFamily::Debian
+        );
+        assert_eq!(
+            detect_distro_family(&mk_os("fedora", ""), false, false, false, false, false),
+            DistroFamily::Fedora
+        );
+        assert_eq!(
+            detect_distro_family(&mk_os("rocky", "rhel"), false, false, true, false, false),
+            DistroFamily::Fedora
+        );
+        assert_eq!(
+            detect_distro_family(
+                &mk_os("opensuse-tumbleweed", "opensuse"),
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            DistroFamily::OpenSuse
+        );
+        assert_eq!(
+            detect_distro_family(&mk_os("unknown", ""), false, false, false, true, false),
+            DistroFamily::OpenSuse
+        );
+        assert_eq!(
+            detect_distro_family(&mk_os("alpine", ""), false, false, false, false, false),
+            DistroFamily::Alpine
+        );
+        assert_eq!(
+            detect_distro_family(&mk_os("unknown", ""), false, false, false, false, true),
+            DistroFamily::Alpine
+        );
+        assert_eq!(
+            detect_distro_family(&mk_os("nixos", ""), false, false, false, false, false),
+            DistroFamily::Unknown
+        );
+        assert_eq!(DistroFamily::OpenSuse.as_str(), "openSUSE");
+        assert_eq!(DistroFamily::Unknown.as_str(), "Linux (unknown)");
+    }
+
+    #[test]
+    fn setup_plan_yay_in_repo_unknown_family_and_summary_printers() {
+        let mut yay_probe = base_probe(DistroFamily::Arch);
+        yay_probe.yay_in_repo = true;
+        let yay_plan = build_setup_plan(&yay_probe);
+        assert!(yay_plan.package_labels.contains(&"yay".to_owned()));
+        assert!(yay_plan.manual_aur_note.is_none());
+        print_probe_summary(&yay_probe, true);
+        print_plan_summary(&yay_plan, true);
+
+        let mut have_yay = base_probe(DistroFamily::Arch);
+        have_yay.has_yay = true;
+        print_probe_summary(&have_yay, true);
+
+        let mut unk = base_probe(DistroFamily::Unknown);
+        unk.shells.clear();
+        let unk_plan = build_setup_plan(&unk);
+        assert!(unk_plan.package_cmd.is_none());
+        print_probe_summary(&unk, true);
+        print_plan_summary(&unk_plan, true);
+    }
+
+    #[test]
+    fn completion_file_detection_rc_scanning_and_symlink_safety() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let zsh_c = dir.path().join("_rig");
+        fs::write(&zsh_c, "#compdef rig\nrig __complete\n").unwrap();
+        assert!(is_rig_completion_file(CompletionShell::Zsh, &zsh_c));
+        let bash_c = dir.path().join("rig.bash");
+        fs::write(&bash_c, "_rig_completions() { rig __complete; }\n").unwrap();
+        assert!(is_rig_completion_file(CompletionShell::Bash, &bash_c));
+        let fish_c = dir.path().join("rig.fish");
+        fs::write(&fish_c, "function __rig_complete_args; end\n").unwrap();
+        assert!(is_rig_completion_file(CompletionShell::Fish, &fish_c));
+        let other = dir.path().join("other");
+        fs::write(&other, "# not rig\n").unwrap();
+        assert!(!is_rig_completion_file(CompletionShell::Zsh, &other));
+        assert!(!is_rig_completion_file(
+            CompletionShell::Bash,
+            &dir.path().join("missing")
+        ));
+
+        let home = dir.path().join("home");
+        let cfg = dir.path().join("cfg");
+        let zdot = dir.path().join("zdot");
+        fs::create_dir_all(cfg.join("fish")).unwrap();
+        fs::create_dir_all(&zdot).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(zdot.join(".zshrc"), ". ~/.zfunc/_rig\n").unwrap();
+        fs::write(home.join(".bashrc"), "source <(rig completions bash)\n").unwrap();
+        fs::write(
+            cfg.join("fish/config.fish"),
+            "rig completions fish | source\n",
+        )
+        .unwrap();
+        let scanned = scan_legacy_rc_lines(Some(&home), Some(&cfg), Some(&zdot));
+        assert_eq!(scanned.len(), 3);
+
+        // Preserve mode on atomic rewrite and refuse symlinks.
+        let rc = home.join(".bashrc");
+        fs::set_permissions(&rc, fs::Permissions::from_mode(0o640)).unwrap();
+        remove_lines_from_file_atomic(&rc, &[1]).unwrap();
+        assert_eq!(
+            fs::metadata(&rc).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let sym = home.join("symrc");
+        std::os::unix::fs::symlink(&rc, &sym).unwrap();
+        assert!(remove_lines_from_file_atomic(&sym, &[1]).is_err());
+
+        assert!(is_under_user_roots(
+            &home.join("x"),
+            Some(&home),
+            None,
+            None
+        ));
+        assert!(!is_under_user_roots(
+            Path::new("/usr/share/zsh/_rig"),
+            Some(&home),
+            Some(&dir.path().join("share")),
+            Some(&cfg)
+        ));
+    }
 }
