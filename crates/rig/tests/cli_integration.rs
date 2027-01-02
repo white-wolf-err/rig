@@ -388,8 +388,11 @@ fn rig_clean_removes_only_safe_user_caches_and_reports_json_plan() {
     assert!(rig_cfg.join("config.toml").exists());
     assert!(rig_data.join("apps.json").exists());
 
-    assert!(!paru_clone.join("pkg-a").exists());
-    assert!(!yay_dir.join("pkg-b").exists());
+    let has_pacman = Path::new("/usr/bin/pacman").is_file();
+    if has_pacman {
+        assert!(!paru_clone.join("pkg-a").exists());
+        assert!(!yay_dir.join("pkg-b").exists());
+    }
     assert!(paru_clone.join("packages.aur").exists());
     assert!(yay_dir.join("vcs.json").exists());
     assert!(yay_dir.join("completion.cache").exists());
@@ -424,17 +427,22 @@ fn rig_install_local_pkg_routing_dry_runs_and_validation() {
     let pb_file = src.join("custom.pkgbuild");
     fs::write(&pb_file, &pb).unwrap();
     let pb_dry = env.run(&["install", "--dry-run", pb_file.to_str().unwrap()]);
-    assert!(pb_dry.status.success(), "{}", stderr_str(&pb_dry));
-    let pb_out = stdout_str(&pb_dry);
-    assert!(pb_out.contains("network command (curl)"));
-    assert!(pb_out.contains("more lines"));
-
-    // Directory containing PKGBUILD also dry-runs cleanly.
     let pb_dir = src.join("pb-dir");
     fs::create_dir_all(&pb_dir).unwrap();
     fs::write(pb_dir.join("PKGBUILD"), "pkgname=dirpkg\npkgver=1.0\n").unwrap();
     let dir_dry = env.run(&["install", "--dry-run", pb_dir.to_str().unwrap()]);
-    assert!(dir_dry.status.success(), "{}", stderr_str(&dir_dry));
+    if Path::new("/usr/bin/pacman").is_file() {
+        assert!(pb_dry.status.success(), "{}", stderr_str(&pb_dry));
+        let pb_out = stdout_str(&pb_dry);
+        assert!(pb_out.contains("network command (curl)"));
+        assert!(pb_out.contains("more lines"));
+        assert!(dir_dry.status.success(), "{}", stderr_str(&dir_dry));
+    } else {
+        assert!(!pb_dry.status.success());
+        assert!(stderr_str(&pb_dry).contains("Arch-based host"));
+        assert!(!dir_dry.status.success());
+        assert!(stderr_str(&dir_dry).contains("Arch-based host"));
+    }
 
     // `.flatpakref` prints INI fields in dry-run (when flatpak exists on host).
     let fp_ref = src.join("demo.flatpakref");
@@ -580,16 +588,23 @@ fn rig_local_pkg_handles_corrupt_arch_pkg_wrong_backend_and_flatpak_bundle_dry_r
     ]);
     assert!(!bad_dir.status.success());
 
-    // Wrong-backend `.deb` / `.rpm` on Arch fails honestly.
+    // `.deb` fails with missing-backend message off APT, or apt-get -s error on APT hosts.
     let deb = src.join("x.deb");
     fs::write(&deb, "dummy").unwrap();
     let r_deb = env.run(&["install", "--dry-run", deb.to_str().unwrap()]);
     assert!(!r_deb.status.success());
-    assert!(
-        stderr_str(&r_deb).contains("APT/Debian/Ubuntu"),
-        "unexpected stderr: {}",
-        stderr_str(&r_deb)
-    );
+    let deb_err = stderr_str(&r_deb);
+    if Path::new("/usr/bin/apt-get").is_file() {
+        assert!(
+            deb_err.contains("APT dry-run failed"),
+            "unexpected stderr: {deb_err}"
+        );
+    } else {
+        assert!(
+            deb_err.contains("APT/Debian/Ubuntu"),
+            "unexpected stderr: {deb_err}"
+        );
+    }
 
     let rpm = src.join("x.rpm");
     fs::write(&rpm, "dummy").unwrap();
